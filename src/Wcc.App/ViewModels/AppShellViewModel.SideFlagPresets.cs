@@ -8,7 +8,7 @@ public partial class AppShellViewModel
     {
         if (!ReferenceEquals(ScenarioEditor, editor)) return "The scenario editor changed. Reopen the flag picker.";
         if (IsGlobalSaveBusy) return "Wait for the current Save to finish before choosing a flag preset.";
-        if (_campaignEditorDirty || _scenarioEditorDirty || _unitEditorDirty || _libraryUnitEditorDirty || CampaignEditor.HasCampaignSourceChanges)
+        if (_campaignEditorDirty || HasScenarioWorkingCopyChanges || _unitEditorDirty || _libraryUnitEditorDirty || CampaignEditor.HasCampaignSourceChanges)
             return "Applied RAW, structural or Unit edits use a separate source save. Save or discard them before staging a flag preset.";
         return null;
     }

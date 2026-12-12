@@ -67,7 +67,12 @@ public partial class AppShellViewModel
         ArgumentNullException.ThrowIfNull(request);
         if (_isCampaignCreationBusy || !CanInteractWithEditors) return null;
         if (!await ConfirmSourceNavigationAsync(cancellationToken)) return null;
-        if (_isCampaignCreationBusy || !CanInteractWithEditors) return null;
+        var previousProject = CampaignEditor.CurrentProject;
+        var previousInstallation = _activeWesnothInstallation;
+        if (!await EnsureStandaloneLibraryCurrentAsync().WaitAsync(cancellationToken) ||
+            _isCampaignCreationBusy || !CanInteractWithEditors || HasPendingEditorChanges ||
+            !ReferenceEquals(previousProject, CampaignEditor.CurrentProject) ||
+            !ReferenceEquals(previousInstallation, _activeWesnothInstallation)) return null;
         if (!TryGetCampaignCreationCorePin(out var pin)) return null;
         if (request.CoreRevision != pin)
         {
@@ -82,8 +87,6 @@ public partial class AppShellViewModel
             Status = "Cannot create: this campaign ID is already used in the active installation. Choose another ID.";
             return null;
         }
-        var previousProject = CampaignEditor.CurrentProject;
-        var previousInstallation = _activeWesnothInstallation;
         WccCampaignCreationResult? created = null;
         _isCampaignCreationBusy = true;
         OnPropertyChanged(nameof(IsCampaignCreationBusy));
@@ -91,6 +94,13 @@ public partial class AppShellViewModel
         try
         {
             Status = "Creating campaign files...";
+            if (IsOpenCampaignPath(request.ParentDirectory))
+            {
+                if (!ProjectSession.CanWrite)
+                { Status = "Choose a campaign location outside the open read-only project."; return null; }
+                if (await CheckOpenPackageFreshnessAsync(cancellationToken) is { } change)
+                { Status = change; return null; }
+            }
             if (!ReferenceEquals(previousProject, CampaignEditor.CurrentProject) || HasPendingEditorChanges ||
                 !ReferenceEquals(previousInstallation, _activeWesnothInstallation))
                 return null;

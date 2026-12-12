@@ -64,13 +64,15 @@ public partial class ScenarioWindowViewModel
             // A literal graph needs only current Scenario evidence here; capture
             // the Unit catalog only when an editor is actually opened.
             lock (_wccInitialFieldRefreshGate)
-                return BeginWccNewEventDraft() is { CanEdit: true } token &&
-                    HasCurrentStaticScalarProjection && _staticScenarioOwner is not null &&
-                    EventTokenProblem(token) is null && !IsSynchronizingUi && !_changingWccDifficultyDrafts &&
-                    _fieldDisplayDeferralDepth == 0 && !_flushingFieldDisplay;
+                return !IsSynchronizingUi && !_changingWccDifficultyDrafts && _fieldDisplayDeferralDepth == 0 &&
+                    !_flushingFieldDisplay && HasCurrentStaticScalarProjection && _staticScenarioOwner is not null &&
+                    CanStageWccEvents && EventBindingProblem(EventInspectionBinding()) is null;
         }
     }
-    internal IReadOnlyList<string> EventDeclaredDifficultyDefines => CaptureDeclaredEventDifficulties(_sourceEvaluationPlan);
+    private WmlCampaignEvaluationPlan? EventDifficultyPlan => _sourceEvaluationPlan is { IsContextDiscoveryComplete: true } complete
+        ? complete : _campaignPresetHost?.CapturedEventDifficultyPlan(_sourceEvaluationPlan, _macroLibrarySnapshot,
+            _staticRootRevisionSelection?.RootRevisionId, _wesnothSourceAddonsPath, _wesnothSourceProfileIdentity);
+    internal IReadOnlyList<string> EventDeclaredDifficultyDefines => CaptureDeclaredEventDifficulties(EventDifficultyPlan);
     internal IReadOnlyList<WccCampaignLocalPresetEntry> EventUnitPresets => _campaignPresetHost?.AvailableCampaignPresets(WccCampaignLocalPresetRole.Unit) ?? [];
 
     internal static IReadOnlyList<string> CaptureDeclaredEventDifficulties(WmlCampaignEvaluationPlan? plan)
@@ -149,7 +151,8 @@ public partial class ScenarioWindowViewModel
         var leaderVersion = _leaderAdditionVersion;
         var unitVersion = WccInitialUnitDraftVersion;
         var speakers = Array.AsReadOnly(CaptureDialogueSpeakerIds().ToArray());
-        var declaredDifficulties = EventDeclaredDifficultyDefines;
+        var difficultyPlan = EventDifficultyPlan;
+        var declaredDifficulties = CaptureDeclaredEventDifficulties(difficultyPlan);
         // The exact binding was captured before entering the Scenario gate.
         var unitPresets = unitPresetBinding?.Entries ?? [];
         var previousSeed = token.Target is { } target
@@ -163,7 +166,7 @@ public partial class ScenarioWindowViewModel
         {
             lock (_wccInitialFieldRefreshGate)
             {
-                if (!ReferenceEquals(presetHost, _campaignPresetHost) ||
+                if (!ReferenceEquals(presetHost, _campaignPresetHost) || !ReferenceEquals(difficultyPlan, EventDifficultyPlan) ||
                     hostGeneration != _sourceHostGeneration || displayGeneration != _staticInitialValuesGeneration ||
                     selectionVersion != _dialogueGraphSelectionVersion || sideVersion != _sideTopologyDraftVersion ||
                     inlineVersion != _dialogueGraphInlineDraftVersion ||
@@ -239,6 +242,7 @@ public partial class ScenarioWindowViewModel
                 Add(side);
             foreach (var leader in side.DirectChildren.Where(owner => owner.TagName == "leader" &&
                          ReferenceEquals(owner.Parent, side) && owner.OpeningOutputOffset is not null)) Add(leader);
+            foreach (var leader in GetWccPendingLeaderRows(side)) Add(leader.Owner);
         }
         var pending = new Stack<WmlStaticScalarOwner>(scenario.DirectChildren.Where(owner => owner.TagName == "event"));
         for (var observed = 0; pending.Count != 0 && observed < 4096; observed++)

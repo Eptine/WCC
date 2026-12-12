@@ -13,7 +13,7 @@ internal static partial class WccScenarioFieldStaticReviewer
 
     private static async Task<WccProjectPreparedReview> ReviewPackageRawProjectAsync(
         IReadOnlyList<WccScenarioFieldEditSessionState> states, IReadOnlyList<WccProjectSourceEditRequest> requests,
-        CancellationToken cancellationToken, WccSourceSaveDiagnosticCollector? diagnostics)
+        CancellationToken cancellationToken, WccSourceSaveDiagnosticCollector? diagnostics, IProgress<string>? progress)
     {
         var primary = states[0];
         foreach (var state in states)
@@ -26,6 +26,12 @@ internal static partial class WccScenarioFieldStaticReviewer
             if (CheckCapture(state, capture) is { } refusal) throw new InvalidOperationException(refusal);
         var catalog = RequirePackageRawCatalog(capture, primary, cancellationToken);
         var selected = catalog.Entries.Single(entry => entry.Identity == intent.SelectedEntryIdentity);
+        if (states.Count == 1 && requests.Count == 1 && primary.ReviewScope == WccScenarioFieldReviewScope.Scenario &&
+            !PathComparer.Equals(primary.Source.Path, intent.CampaignMainSource.Path) &&
+            !catalog.Entries.Any(entry => PathComparer.Equals(entry.OwnerSource?.Path, primary.Source.Path)) &&
+            await TryReviewPhysicalScenarioRawAsync(primary, requests[0], catalog, selected, cancellationToken, diagnostics)
+                .ConfigureAwait(false) is { } local)
+            return local;
         if (!WmlStaticSingleplayerEnvironment.TryCreate(capture.CoreVersion, out var environment))
             throw new InvalidOperationException("The pinned Core cannot provide the exact singleplayer environment.");
         var menuContext = catalog.Menu.Context;
@@ -36,6 +42,7 @@ internal static partial class WccScenarioFieldStaticReviewer
         var baselines = new Dictionary<string, PairedEvaluation>(StringComparer.Ordinal);
         foreach (var phase in phases)
         {
+            ReportSourceReviewContext(progress, "Checking original source", phase.Context, phase.Identity == "menu");
             cancellationToken.ThrowIfCancellationRequested();
             var baseline = EvaluateWithDiagnostics(capture, phase.Context, phase.Plan, environment!, null, cancellationToken, diagnostics);
             RequireComplete(baseline, phase.Context, phase.Label);
@@ -62,6 +69,7 @@ internal static partial class WccScenarioFieldStaticReviewer
                 throw new InvalidOperationException("RAW editing is limited to the package main or the selected owner's physical source file.");
             selectedOwners.Add(state.Source.Path, owner);
         }
+        progress?.Report("Composing the proposed source changes…");
         var files = requests.Select(ComposePackageRawFile).ToArray();
         var change = new WccScenarioFieldSourceChange(files.Select(file => file.Candidate));
         var candidateCapture = await WccStaticSourceCapture.CaptureAsync(primary.Snapshot, primary.RootRevisionId,
@@ -78,11 +86,14 @@ internal static partial class WccScenarioFieldStaticReviewer
         foreach (var state in states) Add(identity, ScopeIdentity(state));
         foreach (var phase in phases)
         {
+            ReportSourceReviewContext(progress, "Checking proposed changes", phase.Context, phase.Identity == "menu");
             cancellationToken.ThrowIfCancellationRequested();
             var before = baselines[phase.Identity];
-            var after = EvaluateWithDiagnostics(candidateCapture, phase.Context, phase.Plan, environment!, null, cancellationToken, diagnostics);
+            var after = EvaluateCapturedCandidate(candidateCapture, phase.Context, phase.Plan, environment!, cancellationToken,
+                diagnostics, change, before, selected.Owner);
             RequireComplete(after, phase.Context, phase.Label + " proposed RAW source");
-            after = ScopeSelectedCampaignMenu(after, selected.Owner, change);
+            if (after.Evaluation.MaskedOriginalEvaluation is null)
+                after = ScopeSelectedCampaignMenu(after, selected.Owner, change);
             // Translation directives are stateful across output regions. Do not mask a domain change
             // and thereby mistake unchanged spelling in a later file for unchanged translated text.
             if (!PackageRawTextDomains(before.Evaluation).SequenceEqual(PackageRawTextDomains(after.Evaluation), StringComparer.Ordinal))
@@ -91,8 +102,8 @@ internal static partial class WccScenarioFieldStaticReviewer
             var newMasked = MaskProjectRegionsWithDiagnostics(after, files.SelectMany(file => file.Regions).Select(region => region.After).ToArray(), diagnostics);
             RequireComplete(oldMasked, phase.Context, phase.Label + " outside RAW source");
             RequireComplete(newMasked, phase.Context, phase.Label + " proposed outside RAW source");
-            CompareOwners(oldMasked.Projection, newMasked.Projection, [], change,
-                oldMasked.Evaluation.Text, newMasked.Evaluation.Text, out var ownerRefusal);
+            CompareOwnersWithDiagnostics(oldMasked.Projection, newMasked.Projection, [], change,
+                oldMasked.Evaluation.Text, newMasked.Evaluation.Text, out var ownerRefusal, diagnostics);
             if (ownerRefusal is not null) throw new InvalidOperationException(phase.Label + ": " + ownerRefusal);
             if (CheckProjectFieldHistories(oldMasked, newMasked, [], change) is { } historyRefusal)
                 throw new InvalidOperationException(phase.Label + ": " + historyRefusal);
@@ -101,6 +112,7 @@ internal static partial class WccScenarioFieldStaticReviewer
             Add(identity, phase.Identity); Add(identity, phase.Context.SemanticKey);
             Add(identity, WccContentHash.ComputeText(before.Evaluation.Text)); Add(identity, WccContentHash.ComputeText(after.Evaluation.Text));
         }
+        progress?.Report("Rechecking campaign sources on disk…");
         var finalCapture = await CapturePackageRawAsync(primary, [], cancellationToken, diagnostics).ConfigureAwait(false);
         foreach (var state in states)
             if (CheckCapture(state, finalCapture) is { } refusal) throw new InvalidOperationException(refusal);
@@ -109,10 +121,11 @@ internal static partial class WccScenarioFieldStaticReviewer
                 finalCatalog.Entries.Single(entry => entry.Identity == intent.SelectedEntryIdentity)) != catalogIdentity)
             throw new InvalidOperationException("The package source closure or campaign-entry scope changed during RAW review.");
         foreach (var file in files) { Add(identity, file.Candidate.Source.Path); Add(identity, file.Candidate.CandidateSource.ContentHash); }
-        return new(new WccProjectSourceEditCandidate(files.Select(file => new WccProjectSourceFileCandidate(
+        return WithWriterInputs(new(new WccProjectSourceEditCandidate(files.Select(file => new WccProjectSourceFileCandidate(
                 file.Candidate.Source, file.Candidate.CandidateSource, file.Candidate.Patches))),
             Array.AsReadOnly(files), closure, Array.AsReadOnly(states.Select(ScopeIdentity).ToArray()))
-        { PackageRawCatalogIdentity = catalogIdentity, PackageRawReviewIdentity = WccContentHash.ComputeText(identity.ToString()) };
+        { PackageRawCatalogIdentity = catalogIdentity, PackageRawReviewIdentity = WccContentHash.ComputeText(identity.ToString()) },
+            capture, cancellationToken, candidateCapture);
     }
 
     private static async Task<string?> VerifyPackageRawProjectPreparedAsync(IReadOnlyList<WccScenarioFieldEditSessionState> states,
@@ -204,7 +217,10 @@ internal static partial class WccScenarioFieldStaticReviewer
         && request.RawPatches[0] is { Range.StartOffset: 0 } patch && patch.Range.Length == request.Source.Text.Length
         && WccScenarioFieldRouteAnalyzer.SameSource(patch.Range.Source, request.Source)
         && patch.ReplacementText is not null && patch.ReplacementText.Length <= 8 * 1024 * 1024
-        && request.Fields.Count == 0 && request.InitialSettings is null && request.CampaignStructure is null
+        && request.InitialSettings is null && HasNoStructuredOperationsOutsideInitialSettings(request);
+
+    private static bool HasNoStructuredOperationsOutsideInitialSettings(WccProjectSourceEditRequest request) =>
+        request.Fields.Count == 0 && request.CampaignStructure is null
         && request.CampaignCredits is null && request.DifficultyFields.Count == 0 && request.SideTopology is null
         && request.LeaderAdditions.Count == 0 && request.PresetStorage is null
         && request.ScenarioCreation is null && request.UnitTypeCreation is null && request.UnitTypeUpdate is null
@@ -225,6 +241,12 @@ internal static partial class WccScenarioFieldStaticReviewer
                         && token.StartOffset + token.Length > (proposed ? hunk.AfterStart : hunk.BeforeStart))))
                 throw new InvalidOperationException("RAW changes crossing preprocessor directives require a separate state/context-topology contract.");
         }
+        return ComposePackageRawHunks(request, hunks);
+    }
+
+    private static WccProjectComposedFile ComposePackageRawHunks(WccProjectSourceEditRequest request, IReadOnlyList<PackageRawHunk> hunks)
+    {
+        var after = request.RawPatches[0].ReplacementText;
         // Keep untouched tags and invocations between edits in the outside-output proof. A single
         // first-to-last bounding patch can otherwise hide only one end of an expanded nested owner.
         var composed = WccProjectSourceEditComposer.Compose(new(request.Source,

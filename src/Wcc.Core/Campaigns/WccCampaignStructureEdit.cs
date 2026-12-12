@@ -53,6 +53,11 @@ public sealed class WccCampaignStructureEdit
     public WmlStaticSource Source => Snapshot.Source;
     public IReadOnlyList<WccCampaignDifficultyPresentation> DifficultyRows { get; }
     public IReadOnlyList<WccCampaignPathReference> PathRows { get; }
+    // With fixed rows and exactly one default on either side, changing the default
+    // necessarily clears one flag and sets another in the same structure request.
+    internal bool ChangesOnlyDifficultyCards => PathRows.SequenceEqual(Snapshot.PathRows) &&
+        DifficultyRows.Select(row => row.Define).SequenceEqual(Snapshot.DifficultyRows.Select(row => row.Define), StringComparer.Ordinal) &&
+        Snapshot.DifficultyRows.Count(row => row.IsDefault) == 1 && DifficultyRows.Count(row => row.IsDefault) == 1;
     public bool AuthorizesPersistence => false;
 }
 

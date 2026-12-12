@@ -126,11 +126,17 @@ internal sealed record WmlMacroDefinitionTemplate(
     {
         var result = text;
         var parameterNames = Parameters.Concat(OptionalParameters.Select(x => x.Name)).ToArray();
+        WmlMacroInvocationInfo? nested = null;
+        if (resolvedArguments.Any(value => value.StartsWith('(')) && text.TrimStart().StartsWith('{'))
+            WmlMacroInvocationParser.TryParseWholeInvocation(text, out nested);
         for (var i = 0; i < parameterNames.Length; i++)
         {
+            var placeholder = "{" + parameterNames[i] + "}";
+            // Keep a grouped argument grouped when forwarding it to a nested call.
+            var unwrap = i < Parameters.Count && nested?.Arguments.Contains(placeholder) != true;
             result = result.Replace(
-                "{" + parameterNames[i] + "}",
-                NormalizeArgumentForSubstitution(resolvedArguments[i]),
+                placeholder,
+                NormalizeArgumentForSubstitution(resolvedArguments[i], unwrap),
                 StringComparison.Ordinal);
         }
 
@@ -267,9 +273,11 @@ internal sealed record WmlMacroDefinitionTemplate(
         return true;
     }
 
-    private static string NormalizeArgumentForSubstitution(string argument)
+    private static string NormalizeArgumentForSubstitution(string argument, bool unwrapGrouping)
     {
         var value = argument.Trim();
+        if (unwrapGrouping && value.Length >= 2 && value[0] == '(' && value[^1] == ')')
+            value = value[1..^1].Trim();
         if (value.Length >= 2 &&
             ((value[0] == '"' && value[^1] == '"') ||
              (value[0] == '\'' && value[^1] == '\'')) &&

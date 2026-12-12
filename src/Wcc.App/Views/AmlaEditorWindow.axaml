@@ -1,0 +1,61 @@
+<Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:icons="using:Wcc.App.Views.Controls" x:Class="Wcc.App.Views.AmlaEditorWindow" x:CompileBindings="False"
+        Classes="wccShell" Width="980" Height="750" MinWidth="700" MinHeight="480"
+        Title="AMLA editor" WindowStartupLocation="CenterOwner">
+  <Window.Styles>
+    <Style Selector="TextBlock.caption"><Setter Property="FontSize" Value="12"/><Setter Property="Opacity" Value="0.85"/></Style>
+    <Style Selector="Border.divider"><Setter Property="Background" Value="#8D7446"/></Style>
+  </Window.Styles>
+  <Grid RowDefinitions="*,Auto,Auto" Margin="16" RowSpacing="10">
+    <Grid ColumnDefinitions="0.9*,1,1.1*" ColumnSpacing="16">
+      <ScrollViewer Grid.Column="0" HorizontalScrollBarVisibility="Disabled">
+        <StackPanel Spacing="8" Margin="0,0,6,0">
+          <Grid ColumnDefinitions="*,Auto">
+            <TextBlock Text="General settings" Classes="sectionHeading" VerticalAlignment="Center"/>
+            <Button x:Name="AdvancementWml" Grid.Column="1" Content="Advancement WML" icons:WccButtonIcon.Action="ViewCode"
+                    ToolTip.Tip="Open advancement WML" Click="AdvancementWmlClicked"/>
+          </Grid>
+          <StackPanel x:Name="PresetField" Spacing="3" IsVisible="False">
+            <TextBlock Text="Preset macro" Classes="caption"/>
+            <TextBox x:Name="PresetMacro" Watermark="AMLA_MY_ADVANCEMENT"/>
+          </StackPanel>
+          <StackPanel x:Name="GeneralFields" Spacing="6"/>
+          <WrapPanel x:Name="GeneralNested"/>
+          <Border Classes="divider" Height="1" Margin="0,6"/>
+          <TextBlock Text="Preset effects" Classes="sectionHeading"/>
+          <StackPanel x:Name="PresetEffects" Spacing="6"/>
+        </StackPanel>
+      </ScrollViewer>
+      <Border Grid.Column="1" Classes="divider"/>
+      <Grid Grid.Column="2" RowDefinitions="Auto,Auto,Auto,1,Auto,*" RowSpacing="8">
+        <TextBlock Text="Effects" Classes="sectionHeading"/>
+        <ListBox x:Name="EffectList" Grid.Row="1" MinHeight="62" MaxHeight="160"
+                 SelectionChanged="EffectSelectionChanged" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+          <ListBox.ItemTemplate>
+            <DataTemplate><TextBlock Text="{Binding}" TextWrapping="Wrap" Margin="2"/></DataTemplate>
+          </ListBox.ItemTemplate>
+        </ListBox>
+        <Grid Grid.Row="2" ColumnDefinitions="Auto,Auto,Auto,Auto,*,Auto,Auto" ColumnSpacing="5">
+          <Button x:Name="AddEffect" Content="Add effect" icons:WccButtonIcon.Action="Add" icons:WccButtonIcon.ShowLabel="True" ToolTip.Tip="Add an effect" Click="AddClicked"/>
+          <Button x:Name="RemoveEffect" Grid.Column="1" Content="Remove effect" icons:WccButtonIcon.Action="Remove" ToolTip.Tip="Remove selected effect" Click="RemoveClicked"/>
+          <Button x:Name="Earlier" Grid.Column="2" Content="Earlier" icons:WccButtonIcon.Action="Up" ToolTip.Tip="Move earlier" Click="EarlierClicked"/>
+          <Button x:Name="Later" Grid.Column="3" Content="Later" icons:WccButtonIcon.Action="Down" ToolTip.Tip="Move later" Click="LaterClicked"/>
+          <Border Grid.Column="5" ToolTip.Tip="Saved effect presets will be available with the Library update.">
+            <Button Content="Presets" IsEnabled="False" icons:WccButtonIcon.Action="Preset"/>
+          </Border>
+          <Button x:Name="EffectWml" Grid.Column="6" Content="Effect WML" icons:WccButtonIcon.Action="ViewCode" ToolTip.Tip="Open selected effect WML" Click="EffectWmlClicked"/>
+        </Grid>
+        <Border Grid.Row="3" Classes="divider"/>
+        <TextBlock x:Name="EffectTitle" Grid.Row="4" Classes="sectionHeading"/>
+        <ScrollViewer x:Name="EffectScroll" Grid.Row="5" HorizontalScrollBarVisibility="Disabled">
+          <StackPanel x:Name="EffectFields" Spacing="6" Margin="0,0,6,0"/>
+        </ScrollViewer>
+      </Grid>
+    </Grid>
+    <TextBlock x:Name="Issue" Grid.Row="1" TextWrapping="Wrap" Foreground="Tomato" IsVisible="False"/>
+    <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
+      <Button x:Name="CancelEditor" Content="Cancel" Click="CancelClicked"/>
+      <Button x:Name="ApplyEditor" Content="Apply" icons:WccButtonIcon.Action="Accept" icons:WccButtonIcon.ShowLabel="True" Click="ApplyClicked"/>
+    </StackPanel>
+  </Grid>
+</Window>

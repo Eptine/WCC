@@ -71,7 +71,7 @@ public static class ScenarioInitialMusicEditor
         var newline = scenarioRaw.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : scenarioRaw.Contains('\r') ? "\r" : "\n";
         var indent = music.Length != 0 ? LeadingIndent(scenarioRaw, music[0].StartOffset)
             : root is not null ? LeadingIndent(scenarioRaw, structure.Lines[root.StartLine].StartOffset) + "    " : "    ";
-        string? problem = capturedProblem ?? WmlSingleBlockValidator.Validate(scenarioRaw, "scenario").Problem;
+        string? problem = capturedProblem ?? WmlSingleBlockValidator.ValidateStructuredBlock(scenarioRaw, "scenario").Problem;
         var capturedUnrepresentedMusic = false;
         var intro = false;
         var finish = false;
@@ -235,10 +235,7 @@ public static class ScenarioInitialMusicEditor
             return new(projection.SourceText, null);
         var useLiterals = (projection.Representation is ScenarioInitialMusicRepresentation.Literal or ScenarioInitialMusicRepresentation.None)
                           && !makeFirstIntro && !letFinish;
-        string replacement;
-        if (useLiterals)
-            replacement = RenderLiterals(projection, tracks);
-        else
+        if (!useLiterals)
         {
             if (projection.TrackSources.Values.Any(track => track.HasAncillaryAttributes))
                 return new(null, "Literal track attributes cannot be transferred faithfully to intro macros. Keep them as literal music or use RAW source.");
@@ -248,22 +245,8 @@ public static class ScenarioInitialMusicEditor
             if (letFinish && projection.PreservedMusicEntries.Count == 0) names.Add("LET_INTRO_MUSIC_FINISH");
             if (names.Any(name => !projection.TrustedDefinitions.ContainsKey(name)))
                 return new(null, "The required music macros do not have exact captured Core definitions. Use literal music or RAW source.");
-            replacement = RenderMacros(projection, tracks, makeFirstIntro, letFinish);
         }
-
-        if (projection.CapturedContext is not null)
-            return ComposeCaptured(projection, tracks, makeFirstIntro, letFinish, useLiterals);
-        var candidate = ReplaceOwnedSource(projection, replacement);
-        var validation = WmlSingleBlockValidator.Validate(candidate, "scenario");
-        if (!validation.IsValid) return new(null, validation.Problem);
-        var patches = projection.SourceEntries.Count == 0
-            ? replacement.Length == 0 ? Array.Empty<WccScenarioFieldSourcePatch>()
-                : [new WccScenarioFieldSourcePatch(projection.InsertionOffset, 0, replacement + projection.Newline)]
-            : projection.SourceEntries.Select((entry, index) => new WccScenarioFieldSourcePatch(
-                entry.StartOffset, entry.EndOffsetExclusive - entry.StartOffset,
-                index != 0 ? "" : replacement.Length != 0 && entry.Kind == ScenarioContentSourceKind.MacroInvocation
-                    ? replacement[projection.Indent.Length..] : replacement)).ToArray();
-        return new(candidate, null) { SourcePatches = Array.AsReadOnly(patches) };
+        return ComposeAtSourceEntries(projection, tracks, makeFirstIntro, letFinish, useLiterals);
     }
 
     private static bool IsPlaylistSource(ScenarioContentSourceEntry entry)
@@ -285,6 +268,7 @@ public static class ScenarioInitialMusicEditor
         ScenarioContentSourceEntry entry, string role, IReadOnlyList<ScenarioContentSourceEntry> entries)
     {
         if (context.Capture(entry) is not { HasStatefulEffects: false } fragment || entry.IsConditional) return false;
+        if (context.Projection.HasOmittedOwnerOutputOverlap(fragment.Spans)) return false;
         var mainEntry = entries.FirstOrDefault(candidate => candidate.Name is "SCENARIO_MUSIC" or "INTRO_AND_SCENARIO_MUSIC");
         if (mainEntry is null || context.Capture(mainEntry) is not { } main) return false;
         var events = context.Scenario.DirectChildren.Where(owner => owner.TagName == "event" &&
@@ -292,6 +276,11 @@ public static class ScenarioInitialMusicEditor
         if (events.Length != 1 || WccScenarioFieldValueCodec.DecodeLiteral(events[0].GetKnownValue("name") ?? "") != "prestart") return false;
         var initialEvent = events[0];
         if (context.Scenario.Fields.Values.SelectMany(field => field.Contributions).Any(fragment.Touches)) return false;
+        var finish = role == "LET_INTRO_MUSIC_FINISH";
+        var firstMusic = finish ? initialEvent.DirectChildren.FirstOrDefault(owner => owner.TagName == "music") : null;
+        if (finish && (firstMusic?.OpeningOutputOffset is not { } firstOpening || !main.Contains(firstOpening) ||
+            WccScenarioFieldValueCodec.DecodeLiteral(firstMusic.GetKnownValue("immediate") ?? "") != "no")) return false;
+        var finishAssignments = 0;
         foreach (var owner in context.Projection.Owners.Where(fragment.Touches))
         {
             if (ReferenceEquals(owner, context.Scenario)) continue;
@@ -302,16 +291,14 @@ public static class ScenarioInitialMusicEditor
                 owner.TagName is not ("music" or "event") ||
                 owner.TagName == "event" && owner.Fields.Keys.Any(key => key != "name") ||
                 owner.TagName == "music" && owner.Fields.Keys.Any(key => !LiteralKeys.Contains(key))) return false;
+            if (finish)
+                foreach (var field in owner.Fields)
+                foreach (var contribution in field.Value.Contributions)
+                    if (fragment.Touches(contribution) &&
+                        (!ReferenceEquals(owner, firstMusic) || field.Key != "immediate" || ++finishAssignments != 1))
+                        return false;
         }
-        if (role == "LET_INTRO_MUSIC_FINISH")
-        {
-            var first = initialEvent.DirectChildren.FirstOrDefault(owner => owner.TagName == "music");
-            return first is not null && first.OpeningOutputOffset is { } opening && main.Contains(opening) &&
-                WccScenarioFieldValueCodec.DecodeLiteral(first.GetKnownValue("immediate") ?? "") == "no" &&
-                context.Projection.Owners.SelectMany(owner => owner.Fields.SelectMany(pair => pair.Value.Contributions
-                    .Where(fragment.Touches).Select(contribution => (Owner: owner, Key: pair.Key))))
-                    .SequenceEqual(new[] { (Owner: first, Key: "immediate") });
-        }
+        if (finish) return finishAssignments == 1;
         return role != "EXTRA_SCENARIO_MUSIC" || initialEvent.DirectChildren.Count(owner =>
             owner.TagName == "music" && owner.OpeningOutputOffset is { } opening && fragment.Contains(opening)) == 1;
     }
@@ -322,19 +309,31 @@ public static class ScenarioInitialMusicEditor
         projection.CanEdit && projection.CapturedContext is { } context && projection.PreservedMusicEntries.All(entry =>
             CapturedMusicFragmentIsPure(context, entry, "LET_INTRO_MUSIC_FINISH", projection.SourceEntries));
 
-    private static ScenarioInitialMusicComposeResult ComposeCaptured(ScenarioInitialMusicProjection projection,
+    private static ScenarioInitialMusicComposeResult ComposeAtSourceEntries(ScenarioInitialMusicProjection projection,
         IReadOnlyList<ScenarioInitialMusicTrack> tracks, bool intro, bool finish, bool literals)
     {
         var pieces = new List<(string Role, string Text)>();
-        string File(int index) => WccScenarioFieldValueCodec.EncodeLiteral(NameDefinition, tracks[index].Name);
         if (literals) pieces.AddRange(RenderLiteralBlocks(projection, tracks).Select(text => ("literal", text)));
         else if (tracks.Count != 0)
         {
-            pieces.Add(("main", projection.Indent + (intro ? "{INTRO_AND_SCENARIO_MUSIC " + File(0) + " " + File(1) + "}"
-                : "{SCENARIO_MUSIC " + File(0) + "}")));
-            if (finish && projection.PreservedMusicEntries.Count == 0) pieces.Add(("finish", projection.Indent + "{LET_INTRO_MUSIC_FINISH}"));
+            // Reordering an existing call preserves its own quoting, spaces and
+            // argument syntax. Newly requested calls use ordinary literal encoding.
+            var originalCalls = new Dictionary<(string Macro, string? First, string? Second), string>();
+            foreach (var entry in projection.SourceEntries.Where(entry => entry.Kind == ScenarioContentSourceKind.MacroInvocation))
+                if (WmlMacroInvocationSyntaxScanner.TryParseSingle(entry.Text, out var call) && call is not null)
+                    originalCalls[(entry.Name, call.Arguments.Count > 0 ? ReadTrackName(call.Arguments[0].RawText) : null,
+                        call.Arguments.Count > 1 ? ReadTrackName(call.Arguments[1].RawText) : null)] = entry.Text;
+            string Call(string name, string? first = null, string? second = null)
+            {
+                if (originalCalls.TryGetValue((name, first, second), out var raw)) return projection.Indent + raw;
+                return projection.Indent + "{" + name + Argument(first) + Argument(second) + "}";
+            }
+            static string Argument(string? value) => value is null ? "" : " " + WccScenarioFieldValueCodec.EncodeLiteral(NameDefinition, value);
+            pieces.Add(("main", intro ? Call("INTRO_AND_SCENARIO_MUSIC", tracks[0].Name, tracks[1].Name)
+                : Call("SCENARIO_MUSIC", tracks[0].Name)));
+            if (finish && projection.PreservedMusicEntries.Count == 0) pieces.Add(("finish", Call("LET_INTRO_MUSIC_FINISH")));
             for (var index = intro ? 2 : 1; index < tracks.Count; index++)
-                pieces.Add(("extra", projection.Indent + "{EXTRA_SCENARIO_MUSIC " + File(index) + "}"));
+                pieces.Add(("extra", Call("EXTRA_SCENARIO_MUSIC", tracks[index].Name)));
         }
         if (tracks.Count == 0 && projection.PreservedMusicEntries.Count != 0)
             return new(null, "The playlist owns unchanged finish plumbing. Keep its main track or edit the complete source in RAW.");
@@ -345,19 +344,34 @@ public static class ScenarioInitialMusicEditor
             if (projection.PreservedMusicEntries.Contains(entry)) continue;
             var role = entry.Kind == ScenarioContentSourceKind.ChildTag ? "literal" : entry.Name switch
             { "SCENARIO_MUSIC" or "INTRO_AND_SCENARIO_MUSIC" => "main", "LET_INTRO_MUSIC_FINISH" => "finish", _ => "extra" };
-            var position = pieces.FindIndex(piece => piece.Role == role);
+            // Chronological captures can interleave other WML with these roles.
+            // Lexical authoring already requires contiguous playlist slots.
+            var position = projection.CapturedContext is not null ? pieces.FindIndex(piece => piece.Role == role)
+                : pieces.Count > 0 ? 0 : -1;
             var text = position < 0 ? "" : pieces[position].Text;
             if (position >= 0) pieces.RemoveAt(position);
             if (text.Length != 0 && entry.Kind == ScenarioContentSourceKind.MacroInvocation) text = text[projection.Indent.Length..];
-            patches.Add(new(entry.StartOffset, entry.EndOffsetExclusive - entry.StartOffset, text));
+            if (text != entry.Text) patches.Add(new(entry.StartOffset, entry.EndOffsetExclusive - entry.StartOffset, text));
         }
+        var sharedLineEnds = new HashSet<int>();
         foreach (var piece in pieces)
         {
-            var anchor = piece.Role == "finish" ? mainAnchor : projection.SourceEntries.LastOrDefault();
+            var anchor = piece.Role == "finish" && projection.CapturedContext is not null ? mainAnchor : projection.SourceEntries.LastOrDefault();
             if (anchor is null)
                 patches.Add(new(projection.InsertionOffset, 0, piece.Text + projection.Newline));
-            else patches.Add(new(anchor.EndOffsetExclusive, 0, projection.Newline + piece.Text));
+            else
+            {
+                var end = anchor.EndOffsetExclusive;
+                var lineEnd = end;
+                while (lineEnd < projection.SourceText.Length && projection.SourceText[lineEnd] is not ('\r' or '\n')) lineEnd++;
+                var suffix = projection.SourceText.AsSpan(end, lineEnd - end).TrimStart();
+                if (suffix.IsEmpty || suffix[0] == '#') end = lineEnd;
+                else sharedLineEnds.Add(end);
+                patches.Add(new(end, 0, projection.Newline + piece.Text));
+            }
         }
+        foreach (var end in sharedLineEnds) patches.Add(new(end, 0, projection.Newline));
+        ScenarioContentSourceInventory.IncludeStandaloneRemovalLines(projection.SourceText, patches);
         var ordered = patches.GroupBy(patch => (patch.Start, patch.Length)).OrderBy(group => group.Key.Start)
             .ThenBy(group => group.Key.Length).Select(group => new WccScenarioFieldSourcePatch(group.Key.Start,
                 group.Key.Length, string.Concat(group.Select(patch => patch.ReplacementText)))).ToArray();
@@ -371,7 +385,7 @@ public static class ScenarioInitialMusicEditor
         }
         builder.Append(projection.SourceText, cursor, projection.SourceText.Length - cursor);
         var candidate = builder.ToString();
-        var validation = WmlSingleBlockValidator.Validate(candidate, "scenario");
+        var validation = WmlSingleBlockValidator.ValidateStructuredBlock(candidate, "scenario");
         return validation.IsValid ? new(candidate, null) { SourcePatches = Array.AsReadOnly(ordered) }
             : new(null, validation.Problem);
     }
@@ -514,23 +528,6 @@ public static class ScenarioInitialMusicEditor
         return names.Distinct(StringComparer.Ordinal).Count() != names.Length;
     }
 
-    private static string RenderMacros(ScenarioInitialMusicProjection projection, IReadOnlyList<ScenarioInitialMusicTrack> tracks,
-        bool intro, bool finish)
-    {
-        if (tracks.Count == 0) return "";
-        var lines = new List<string>();
-        string File(int index) => WccScenarioFieldValueCodec.EncodeLiteral(NameDefinition, tracks[index].Name);
-        lines.Add(projection.Indent + (intro ? "{INTRO_AND_SCENARIO_MUSIC " + File(0) + " " + File(1) + "}"
-            : "{SCENARIO_MUSIC " + File(0) + "}"));
-        if (finish) lines.Add(projection.Indent + "{LET_INTRO_MUSIC_FINISH}");
-        for (var index = intro ? 2 : 1; index < tracks.Count; index++)
-            lines.Add(projection.Indent + "{EXTRA_SCENARIO_MUSIC " + File(index) + "}");
-        return string.Join(projection.Newline, lines);
-    }
-
-    private static string RenderLiterals(ScenarioInitialMusicProjection projection, IReadOnlyList<ScenarioInitialMusicTrack> tracks)
-        => string.Join(projection.Newline, RenderLiteralBlocks(projection, tracks));
-
     private static IReadOnlyList<string> RenderLiteralBlocks(ScenarioInitialMusicProjection projection, IReadOnlyList<ScenarioInitialMusicTrack> tracks)
     {
         var blocks = new List<string>();
@@ -582,22 +579,6 @@ public static class ScenarioInitialMusicEditor
         var indent = firstField.ContentEndOffset > firstField.StartOffset ? LeadingIndent(raw, firstField.StartOffset)
             : LeadingIndent(raw, closing.StartOffset) + "    ";
         return raw[..closing.StartOffset] + indent + key + "=" + value + newline + raw[closing.StartOffset..];
-    }
-
-    private static string ReplaceOwnedSource(ScenarioInitialMusicProjection projection, string replacement)
-    {
-        var source = projection.SourceText;
-        if (projection.SourceEntries.Count == 0)
-            return replacement.Length == 0 ? source : source[..projection.InsertionOffset] + replacement + projection.Newline + source[projection.InsertionOffset..];
-        for (var index = projection.SourceEntries.Count - 1; index >= 0; index--)
-        {
-            var entry = projection.SourceEntries[index];
-            var text = index == 0 ? replacement : "";
-            if (index == 0 && text.Length != 0 && entry.Kind == ScenarioContentSourceKind.MacroInvocation)
-                text = text[projection.Indent.Length..]; // Original leading indentation is outside the brace span.
-            source = source[..entry.StartOffset] + text + source[entry.EndOffsetExclusive..];
-        }
-        return source;
     }
 
     private static bool OnlyWhitespaceAndComments(string text)

@@ -8,11 +8,20 @@ using Avalonia.Platform.Storage;
 using Wcc.App.ViewModels;
 using Wcc.App.ViewModels.Wcc;
 using Wcc.App.Services;
+using Wcc.App.Views.Controls;
 
 namespace Wcc.App.Views;
 
 public partial class AppShellWindow : Window
 {
+    private readonly WccPreviewContextSelection _previewContextSelection = new();
+    private void PreviewContextSelectionChanged(object? sender, SelectionChangedEventArgs args)
+    {
+        if (sender is ComboBox selector && DataContext is AppShellViewModel shell)
+            _previewContextSelection.RestoreAfterSelectionChanged(selector, shell.ScenarioEditor, shell,
+                () => ReferenceEquals(DataContext, shell));
+    }
+
     private void EditPackageScenarioRawClicked(object? sender, RoutedEventArgs args)
     {
         if (DataContext is not AppShellViewModel vm || vm.BeginPackageScenarioRawEdit() is not { } draft) return;
@@ -30,6 +39,8 @@ public partial class AppShellWindow : Window
     private async void CreateProjectUnitTypeClicked(object? sender, RoutedEventArgs args)
     {
         if (DataContext is not AppShellViewModel vm || vm.CreateProjectUnitTypeWizardModel() is not { } model) return;
+        if (sender is MenuItem { Tag: "Core" }) model.IsCopyCoreMode = true;
+        if (sender is MenuItem { Tag: "Library" }) model.IsCopyLibraryMode = true;
         var window = new UnitTypeCreationWindow(model);
         var request = await window.ShowDialog<UnitTypeCreationRequest?>(this);
         if (request is not null) await vm.CreateProjectUnitTypeAsync(request);
@@ -39,6 +50,36 @@ public partial class AppShellWindow : Window
     private bool _closingAfterSave;
     private bool _closingSavePending;
     private WmlTesterWindow? _wmlTester;
+
+    private async void CheckCampaignProblemsClicked(object? sender, RoutedEventArgs args)
+    {
+        if (DataContext is AppShellViewModel shell) await shell.CheckCampaignProblemsAsync();
+    }
+
+    private async void OpenProblemInEditorClicked(object? sender, RoutedEventArgs args)
+    {
+        if (DataContext is AppShellViewModel shell && await shell.OpenSelectedProblemInEditorAsync() &&
+            shell.SelectedTabIndex == 2 && shell.UnitEditor.ProblemAttackTarget is { } target)
+            StandaloneUnitEditorView.RevealProblemAttack(target.Row, target.Field);
+    }
+
+    private async void ViewProblemSourceClicked(object? sender, RoutedEventArgs args)
+    {
+        if (DataContext is not AppShellViewModel shell || shell.Problems.SelectedLocation is not { } selected) return;
+        if (shell.Problems.HasEditableRawLocation)
+        {
+            if (await shell.OpenSelectedProblemRawAsync() is not { } draft || !ReferenceEquals(DataContext, shell)) return;
+            await new RawCodeEditorWindow(draft.SourcePath, draft.Text, descriptionText: "Save writes this full campaign source file and refreshes its checks.",
+                initialSelectionStart: draft.Start, initialSelectionLength: draft.Length, onSaveAsync: draft.SaveAsync, asyncApplyLabel: "Save").ShowDialog(this);
+            return;
+        }
+        if (await shell.ReadSelectedProblemSourceAsync() is not { } text || !ReferenceEquals(DataContext, shell)) return;
+        var location = selected.Location;
+        var reason = !selected.External && shell.HasPendingEditorChanges
+            ? "Showing the saved source. Save or discard the pending campaign edits to enable RAW editing." : null;
+        await new RawCodeEditorWindow(location.Path, text, isReadOnly: true, descriptionText: reason, initialSelectionStart: location.StartOffset,
+            initialSelectionLength: location.Length).ShowDialog(this);
+    }
 
     private void OpenWmlTesterClicked(object? sender, RoutedEventArgs args)
     {
@@ -60,7 +101,8 @@ public partial class AppShellWindow : Window
                 (profile.LastDetectedInstallation?.ExactVersion is { } version ? $" ({version})" : string.Empty);
             return new WmlTesterCampaignContextRunner(profile?.InstallPath, label, options).CheckCaptured;
         });
-        tester.AddonsNamespacePath = (DataContext as AppShellViewModel)?.ActiveWesnothInstallationProfile?.AddonsPath ?? string.Empty;
+        tester.CampaignHost = DataContext as AppShellViewModel;
+        tester.AddonsNamespacePath = tester.CampaignHost?.ActiveWesnothInstallationProfile?.AddonsPath ?? string.Empty;
         var window = new WmlTesterWindow(tester);
         _wmlTester = window;
         window.Closed += (_, _) => { if (ReferenceEquals(_wmlTester, window)) _wmlTester = null; };
@@ -72,6 +114,16 @@ public partial class AppShellWindow : Window
     internal AppShellWindow(AppShellViewModel shell)
     {
         InitializeComponent();
+        var statusFlyout = (Flyout)ShellStatusDisplay.Flyout!;
+        // Keep the normal hover delay and editor focus until the user clicks the report.
+        ToolTip.AddToolTipOpeningHandler(ShellStatusDisplay, (_, args) =>
+        {
+            args.Cancel = true;
+            if (statusFlyout.IsOpen) return;
+            statusFlyout.ShowMode = FlyoutShowMode.TransientWithDismissOnPointerMoveAway;
+            statusFlyout.ShowAt(ShellStatusDisplay);
+        });
+        statusFlyout.Closed += (_, _) => statusFlyout.ShowMode = FlyoutShowMode.Standard;
         shell.PendingNavigationDecisionAsync = request =>
             new PendingChangesWindow(request).ShowDialog<PendingNavigationDecision>(this);
         Opened += (_, _) => shell.CampaignDependencyNoticeAsync = async request =>
@@ -93,7 +145,9 @@ public partial class AppShellWindow : Window
                 if (!IsCurrent()) return;
                 // Keep the acknowledgement open behind its own Tester child. A
                 // general modeless Tester may already have unrelated unsaved work.
-                var tester = new WmlTesterWindow(CampaignReadIssueTester.CreateViewModel(request))
+                var model = CampaignReadIssueTester.CreateViewModel(request);
+                model.CampaignHost = shell;
+                var tester = new WmlTesterWindow(model)
                 { WindowStartupLocation = WindowStartupLocation.CenterOwner };
                 await tester.ShowDialog(owner);
             });
@@ -114,6 +168,7 @@ public partial class AppShellWindow : Window
             if (DataContext is AppShellViewModel vm)
             {
                 vm.PendingNavigationDecisionAsync = null;
+                vm.Problems.Dispose();
                 vm.ScenarioEditor.CancelBackgroundOperations();
                 vm.CampaignEditor.CancelCampaignFieldEditing();
             }
@@ -202,6 +257,7 @@ public partial class AppShellWindow : Window
 
         try
         {
+            if (vm.IsLibraryWorkspace && (!await vm.EnsureStandaloneLibraryCurrentAsync() || !vm.IsLibraryWorkspace)) return;
             var source = await vm.BuildCurrentSourceWmlViewAsync(_libraryRefreshCancellation.Token);
             if (source is null)
             {
@@ -238,6 +294,7 @@ public partial class AppShellWindow : Window
 
         try
         {
+            if (vm.IsLibraryWorkspace && (!await vm.EnsureStandaloneLibraryCurrentAsync() || !vm.IsLibraryWorkspace)) return;
             vm.Status = "Building connected macro source graph...";
             var source = await vm.BuildCurrentMacroConnectionsViewAsync(
                 _libraryRefreshCancellation.Token);
@@ -359,19 +416,14 @@ public partial class AppShellWindow : Window
         var file = files.Count > 0 ? files[0] : null;
         if (file is null) return;
 
-        if (!await vm.ConfirmSourceNavigationAsync())
-            return;
-
         var path = file.Path.LocalPath;
         var text = await File.ReadAllTextAsync(path);
+        await vm.AttachProjectSidebarUnitAsync(path, text);
+    }
 
-        vm.CampaignEditor.AddUnitFile(path, text);
-        vm.RefreshProjectUnitWorkspaceEntries();
-        var addedAsset = vm.CampaignEditor.SelectedUnitFile?.Asset;
-        var addedEntry = vm.ProjectOwnedUnitEntries.FirstOrDefault(entry =>
-            ReferenceEquals(entry.OwnedAsset, addedAsset));
-        if (addedEntry is not null)
-            await vm.OpenProjectUnitEntryAsync(addedEntry);
+    private async void DetachSidebarUnitClicked(object? sender, RoutedEventArgs args)
+    {
+        if (DataContext is AppShellViewModel vm) await vm.DetachProjectSidebarUnitAsync();
     }
 
     private async void RemoveCampaignScenarioClicked(object? sender, RoutedEventArgs e)
@@ -467,7 +519,6 @@ public partial class AppShellWindow : Window
         }
 
         await vm.OpenProjectUnitEntryAsync(selected);
-        ScrollCurrentUnitEditorToTop();
     }
 
     private void StandaloneUnitSelectionChanged(object? sender, SelectionChangedEventArgs e)
@@ -482,7 +533,6 @@ public partial class AppShellWindow : Window
         }
 
         vm.OpenUnitAssetInShell(vm.SelectedStandaloneUnitFile.Asset);
-        ScrollCurrentUnitEditorToTop();
     }
 
     private void ShowProjectUnitWorkspaceClicked(object? sender, RoutedEventArgs e)
@@ -540,7 +590,6 @@ public partial class AppShellWindow : Window
         if (!vm.AddStandaloneUnitFromText(path, text))
             return;
 
-        ScrollCurrentUnitEditorToTop();
     }
 
     private async void SaveCurrentUnitFromShellClicked(object? sender, RoutedEventArgs e)
@@ -572,14 +621,22 @@ public partial class AppShellWindow : Window
         if (file is null)
             return;
 
-        await File.WriteAllTextAsync(file.Path.LocalPath, patched);
+        if (vm.IsOpenCampaignPath(file.Path.LocalPath))
+        {
+            if (await vm.WriteOpenCampaignExportAsync(file.Path.LocalPath, patched) is { } problem)
+            { vm.Status = problem; return; }
+        }
+        else await File.WriteAllTextAsync(file.Path.LocalPath, patched);
         vm.Status = "Saved patched file.";
     }
 
     private void AddCurrentUnitToLibraryClicked(object? sender, RoutedEventArgs e)
     {
         if (DataContext is AppShellViewModel vm)
-            vm.AddCurrentUnitToLibrary();
+        {
+            if (vm.UnitEditor.SelectedUnitNeedsCopyConditions()) CloneCurrentUnitClicked(sender, e);
+            else vm.AddCurrentUnitToLibrary();
+        }
     }
 
     private void RemoveStandaloneScenarioClicked(object? sender, RoutedEventArgs e)
@@ -600,7 +657,6 @@ public partial class AppShellWindow : Window
             return;
 
         await vm.OpenUnitCatalogEntryInShellAsync(entryVm);
-        ScrollCurrentUnitEditorToTop();
     }
     private async void CloneCurrentUnitClicked(object? sender, RoutedEventArgs e)
     {
@@ -610,11 +666,14 @@ public partial class AppShellWindow : Window
         var request = await new UnitTypeCreationWindow(model).ShowDialog<UnitTypeCreationRequest?>(this);
         if (request is not null) await vm.CreateLibraryUnitTypeAsync(request);
     }
-    private void OpenRaceManagerClicked(object? sender, RoutedEventArgs e)
+    private async void OpenRaceManagerClicked(object? sender, RoutedEventArgs e)
     {
         if (DataContext is not AppShellViewModel vm)
             return;
 
+        var tab = vm.SelectedTabIndex;
+        if (!await vm.EnsureStandaloneLibraryCurrentAsync() || !IsVisible ||
+            !ReferenceEquals(vm, DataContext) || !vm.IsProjectWorkspace || vm.SelectedTabIndex != tab) return;
         vm.EnsureDirectPresetCatalogsReady();
 
         var window = new PresetManagerWindow(vm, new RacePresetManagerAdapter());
@@ -630,10 +689,5 @@ public partial class AppShellWindow : Window
     {
         if (DataContext is AppShellViewModel vm)
             vm.DeleteCurrentUnitFromLibrary();
-    }
-    private void ScrollCurrentUnitEditorToTop()
-    {
-        if (StandaloneUnitEditorView?.IsVisible == true)
-            StandaloneUnitEditorView.ScrollToTop();
     }
 }

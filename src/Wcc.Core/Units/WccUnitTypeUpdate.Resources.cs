@@ -8,6 +8,7 @@ namespace Wcc.Core.Units;
 
 public static partial class WccUnitTypeUpdatePlanner
 {
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
     private static IReadOnlyList<WccContentResourceTransferReceipt> CaptureHelperResources(WmlStaticSource candidate,
         IReadOnlyList<(WccContentHelperReceipt Receipt, string Root, WccPackageRevisionId Revision)> helpers,
         IReadOnlyList<(WccContentRegistryReceipt Receipt, string Root, WccPackageRevisionId Revision)> registries,

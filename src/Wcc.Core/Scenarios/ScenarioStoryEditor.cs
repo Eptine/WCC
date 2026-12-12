@@ -72,8 +72,10 @@ public static class ScenarioStoryEditor
         if (fromIndex == toIndex)
             return;
 
-        var currentPartSpans = WmlLineBlockScanner.FindSpans(storyDocument.EditableBlock.Lines, "part");
+        var currentPartSpans = WmlDirectChildBlockScanner.FindSpans(storyDocument.EditableBlock, "part");
         var movingSpan = currentPartSpans[fromIndex];
+        if (toIndex == currentPartSpans.Count - 1)
+            storyDocument.EditableBlock.GetClosingLineInsertionIndex();
 
         var movingLines = storyDocument.EditableBlock.Lines
             .Skip(movingSpan.StartLineIndex)
@@ -95,7 +97,7 @@ public static class ScenarioStoryEditor
 
         int insertLineIndex =
             toIndex >= spansAfterRemoval.Count
-                ? storyDocument.EditableBlock.ClosingTagLineIndex
+                ? storyDocument.EditableBlock.GetClosingLineInsertionIndex()
                 : spansAfterRemoval[toIndex].StartLineIndex;
 
         InsertLines(storyDocument.EditableBlock, insertLineIndex, movingLines);

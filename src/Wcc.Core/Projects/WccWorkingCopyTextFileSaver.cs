@@ -1,4 +1,7 @@
 using System.Text;
+using Wcc.Core.Library;
+using Wcc.Core.Scenarios;
+using Wcc.Core.Wml;
 
 namespace Wcc.Core.Projects;
 
@@ -25,6 +28,8 @@ public sealed record WccWorkingCopyTextSaveResult(
         Status is WccWorkingCopyTextSaveStatus.Saved or WccWorkingCopyTextSaveStatus.Unchanged;
 
     public bool Changed => Status == WccWorkingCopyTextSaveStatus.Saved;
+    public string? WrittenText { get; init; }
+    public WccCommittedSourceChangeSet? CommittedChanges { get; init; }
 }
 
 /// <summary>
@@ -95,6 +100,33 @@ public static class WccWorkingCopyTextFileSaver
                 "WCC has no loaded-file snapshot to verify before saving.");
         }
 
+        if (OperatingSystem.IsWindows() || OperatingSystem.IsLinux())
+        {
+            var capture = WccTextDiskRevisionCapture.Capture(normalizedRoot, normalizedSource, expectedText);
+            if (capture.Revision is not { } revision)
+            {
+                var status = capture.Status switch
+                {
+                    WccTextDiskRevisionCaptureStatus.BaselineMismatch or WccTextDiskRevisionCaptureStatus.ChangedDuringCapture
+                        => WccWorkingCopyTextSaveStatus.ExternalChangeDetected,
+                    WccTextDiskRevisionCaptureStatus.OutsideProjectRoot or WccTextDiskRevisionCaptureStatus.ReparsePointRejected
+                        => WccWorkingCopyTextSaveStatus.OutsideProjectRoot,
+                    WccTextDiskRevisionCaptureStatus.SourceMissing => WccWorkingCopyTextSaveStatus.SourceMissing,
+                    _ => WccWorkingCopyTextSaveStatus.IoFailure
+                };
+                return new(status, normalizedSource, capture.ErrorMessage);
+            }
+            if (expectedText == updatedText) return new(WccWorkingCopyTextSaveStatus.Unchanged, normalizedSource);
+            if (WmlSingleBlockValidator.ValidateSourceStructure(updatedText) is { IsValid: false } invalid)
+                return new(WccWorkingCopyTextSaveStatus.RenderFailure, normalizedSource, invalid.Problem);
+            var committed = WccTextAtomicReplacer.Replace(revision, updatedText, WccContentHash.ComputeText(updatedText));
+            if (committed.IsSuccess)
+                return new(WccWorkingCopyTextSaveStatus.Saved, normalizedSource, committed.ErrorMessage) { WrittenText = updatedText };
+            return new(committed.Status == WccTextAtomicReplaceStatus.StaleRevision
+                ? WccWorkingCopyTextSaveStatus.ExternalChangeDetected : WccWorkingCopyTextSaveStatus.IoFailure,
+                normalizedSource, committed.ErrorMessage);
+        }
+
         string? temporaryPath = null;
         try
         {
@@ -117,6 +149,9 @@ public static class WccWorkingCopyTextFileSaver
                     normalizedSource);
             }
 
+            if (WmlSingleBlockValidator.ValidateSourceStructure(updatedText) is { IsValid: false } invalid)
+                return new(WccWorkingCopyTextSaveStatus.RenderFailure, normalizedSource, invalid.Problem);
+
             var directory = Path.GetDirectoryName(normalizedSource)!;
             temporaryPath = Path.Combine(
                 directory,
@@ -128,7 +163,7 @@ public static class WccWorkingCopyTextFileSaver
 
             return new WccWorkingCopyTextSaveResult(
                 WccWorkingCopyTextSaveStatus.Saved,
-                normalizedSource);
+                normalizedSource) { WrittenText = updatedText };
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {

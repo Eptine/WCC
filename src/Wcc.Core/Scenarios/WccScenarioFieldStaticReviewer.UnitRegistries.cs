@@ -9,8 +9,10 @@ internal static partial class WccScenarioFieldStaticReviewer
     private static IReadOnlyList<WmlStaticSourceRange> ValidateUnitRegistrySources(
         IReadOnlyList<WccContentRegistryReceipt> receipts, string root, string domain,
         PairedEvaluation baseline, PairedEvaluation proposed, WccStaticSourceCaptureResult capture,
-        WmlEvaluationContext context, string editedOrCreatedUnitPath, IReadOnlyList<WmlStaticSource> helperSources)
+        WmlEvaluationContext context, string editedOrCreatedUnitPath, IReadOnlyList<WmlStaticSource> helperSources,
+        out WmlStaticScalarProjection? sharedUpdateRegistry)
     {
+        sharedUpdateRegistry = null;
         if (receipts.Count == 0) return [];
         if (!capture.IsCaptureComplete || !capture.HasCompleteCoreUnitPrelude
             || !WmlStaticSingleplayerEnvironment.TryCreate(capture.CoreVersion, out var environment))
@@ -30,6 +32,10 @@ internal static partial class WccScenarioFieldStaticReviewer
             if (!registered.IsComplete)
                 throw new InvalidOperationException("Shared registry review needs a complete actual Core and campaign registration inventory.");
             registeredProjection = WmlStaticScalarProjection.Create(registered, proposed.CancellationToken);
+            // The update request explicitly undefines both symbols. Only lend the
+            // result when the registry request above used that same environment.
+            if (!context.DefinedSymbols.Contains("EDITOR") && !context.DefinedSymbols.Contains("MULTIPLAYER"))
+                sharedUpdateRegistry = registeredProjection;
         }
         var allowed = new List<WmlStaticSourceRange>();
         var registryEntries = new List<WmlStaticSourceRange>();

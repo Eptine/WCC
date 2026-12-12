@@ -17,9 +17,8 @@ internal sealed record WccSideFlagResourceBinding(CatalogPickerSelection Selecti
 public sealed class WccSideFlagPresetDraft
 {
     internal WccSideFlagPresetDraft(string identity, string label, WccScenarioSideFlagPresetEdit recipe,
-        WccSideFlagPresetSourcePlan plan, IReadOnlyList<WmlMacroExpansionDefinition> definitions,
-        WccSideFlagResourceBinding resources)
-    { Identity = identity; Label = label; Recipe = recipe; Plan = plan; Definitions = definitions; Resources = resources; }
+        WccSideFlagPresetSourcePlan plan, IReadOnlyList<WmlMacroExpansionDefinition> definitions)
+    { Identity = identity; Label = label; Recipe = recipe; Plan = plan; Definitions = definitions; }
     public string Identity { get; }
     public string Label { get; }
     public string BeforeInvocation => Plan.BaselineInvocation?.Text ?? "Absent flag pair";
@@ -28,7 +27,6 @@ public sealed class WccSideFlagPresetDraft
     internal WccScenarioSideFlagPresetEdit Recipe { get; }
     internal WccSideFlagPresetSourcePlan Plan { get; }
     internal IReadOnlyList<WmlMacroExpansionDefinition> Definitions { get; }
-    internal WccSideFlagResourceBinding Resources { get; }
 }
 
 public sealed class WccSideFlagPresetSelectionContext
@@ -125,7 +123,7 @@ public partial class ScenarioWindowViewModel
             if (!plan.IsNoOp)
             {
                 var label = "Side " + (selection.Side.DisplayNumber ?? "?") + " flag preset";
-                remaining.Add(new(identity, label, recipe, plan, Array.AsReadOnly(definitions), resources));
+                remaining.Add(new(identity, label, recipe, plan, Array.AsReadOnly(definitions)));
             }
             _sideFlagSourceBinding = remaining.Count == 0 ? null : binding;
             _sideFlagDrafts = remaining.AsReadOnly();
@@ -192,7 +190,8 @@ public partial class ScenarioWindowViewModel
             contribution = null;
             if (!HasWccSideFlagDrafts || _sideFlagSourceBinding is not { } binding)
             { problem = "There are no pending flag preset changes."; return false; }
-            problem = GetSideFlagBindingProblem(binding) ?? CheckSideFlagDefinitions() ?? CheckSideFlagResources();
+            // The staged invocation owns WML. Picker image bytes can change independently.
+            problem = GetSideFlagBindingProblem(binding) ?? CheckSideFlagDefinitions();
             if (problem is not null) return false;
             var definitions = _sideFlagDrafts.SelectMany(draft => draft.Definitions).Distinct().ToArray();
             contribution = new(this, binding, _sideFlagDraftVersion, new(binding.Range, definitions, binding.TextDomain,
@@ -204,10 +203,15 @@ public partial class ScenarioWindowViewModel
     internal bool IsCurrentWccSideFlagContribution(WccSideFlagDraftContribution contribution)
     {
         lock (_wccInitialFieldRefreshGate)
+            return OwnsWccSideFlagContribution(contribution) && CheckSideFlagDefinitions() is null;
+    }
+
+    private bool OwnsWccSideFlagContribution(WccSideFlagDraftContribution contribution)
+    {
+        lock (_wccInitialFieldRefreshGate)
             return ReferenceEquals(contribution.Editor, this) && HasWccSideFlagDrafts &&
                 ReferenceEquals(contribution.Binding, _sideFlagSourceBinding) && contribution.Version == _sideFlagDraftVersion &&
-                _sideFlagSourceBinding is { } binding && GetSideFlagBindingProblem(binding) is null &&
-                CheckSideFlagDefinitions() is null && CheckSideFlagResources() is null;
+                _sideFlagSourceBinding is { } binding && GetSideFlagBindingProblem(binding) is null;
     }
 
     internal bool CompleteWccSideFlagContribution(WccSideFlagDraftContribution contribution)
@@ -273,18 +277,6 @@ public partial class ScenarioWindowViewModel
                 Array.AsReadOnly(paths.Select(path => (path, SideFlagResourceHash(path))).ToArray()));
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return null; }
-    }
-
-    private string? CheckSideFlagResources()
-    {
-        var options = GetWccSideFlagPresetOptions();
-        foreach (var draft in _sideFlagDrafts)
-        {
-            var resource = draft.Resources;
-            if (!IsCurrentSideFlagResource(resource, options))
-                return "The selected flag image family changed, disappeared or its resource origin changed. Flag preset drafts are retained; reopen the picker.";
-        }
-        return null;
     }
 
     private static bool IsCurrentSideFlagResource(WccSideFlagResourceBinding resource, IReadOnlyList<CatalogPickerOptionVm> options)

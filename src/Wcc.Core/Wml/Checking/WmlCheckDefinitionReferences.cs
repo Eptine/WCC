@@ -46,22 +46,23 @@ public static class WmlCheckDefinitionReferences
         foreach (var document in documents.Where(document => !selected.ContainsKey(Key(document.Source.Path))))
             Add("refs.definition.source-unmatched", WmlCheckSeverity.Information, WmlCheckConfidence.NeedsContext,
                 document.Locate(0), "Definition-reference checks need a unique matching captured source.",
-                "The selected text does not match this immutable campaign capture. No declaration or missing-ID evidence was applied.", "", []);
+                "The selected text does not match this immutable campaign capture. No declaration or missing-ID evidence was applied.", null, []);
 
         var correlated = new HashSet<(WmlCheckCampaignEvaluation Menu, WmlDefinitionReference Reference)>();
         foreach (var environment in games)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var evaluation = environment.Evaluation;
-            if (!evaluation.IsComplete)
+            var scalar = evaluation.IsComplete || evaluation.HasOnlyLocalInvocationFailures ? project(evaluation, cancellationToken) : null;
+            if (scalar is null || (!evaluation.IsComplete && scalar.Diagnostics.Count != 0))
             {
                 foreach (var source in evaluation.Sources.Where(Matches).Where(source => selected.ContainsKey(Key(source.Path))).Distinct())
                     Add("refs.definition.evaluation-deferred", WmlCheckSeverity.Information, WmlCheckConfidence.NeedsContext,
                         selected[Key(source.Path)].Locate(0), "Definition-reference checks were deferred for an incomplete gameplay context.",
-                        "Partial preprocessing can change active races, movement types and scenarios. No missing declaration was inferred.", environment.Label, []);
+                        "Partial preprocessing can change active races, movement types and scenarios. No missing declaration was inferred.", environment, []);
                 continue;
             }
-            var projection = WmlDefinitionReferenceProjection.Create(evaluation, project(evaluation, cancellationToken), cancellationToken);
+            var projection = WmlDefinitionReferenceProjection.Create(evaluation, scalar, cancellationToken);
             var origins = new WmlCheckResourceValueOrigins(evaluation, cancellationToken);
             var composites = new Lazy<WmlCheckResourceCompositeAssignments>(() => new(evaluation, cancellationToken));
             var fresh = evaluation.Sources.Where(source => source.IsAuthored).All(Matches);
@@ -86,7 +87,7 @@ public static class WmlCheckDefinitionReferences
             // this gameplay inventory; MENU's own empty scenario list is unused.
             foreach (var menu in menus)
             {
-                if (!menu.Environment.Evaluation.IsComplete || context.Problems.Count != 0 ||
+                if (context.Problems.Count != 0 ||
                     !menu.Projection.HasCompleteInventory(WmlDefinitionReferenceKind.Scenario) ||
                     !menu.Environment.Evaluation.Sources.Where(source => source.IsAuthored).All(Matches)) continue;
                 var campaigns = menu.Campaigns.Where(owner => CouldMatchCampaign(owner, menu.Projection,
@@ -130,7 +131,7 @@ public static class WmlCheckDefinitionReferences
                         "This " + Name(reference.Kind) + " reference has no proven evaluated value.",
                         "Field: " + site + "\nCaptured value: " + (field.ValueText ?? "(unavailable)") +
                         "\nThe exact owner/value mapping or engine-merged scenario content is unresolved. No missing declaration was inferred.",
-                        game.Label, related);
+                        game, related);
                     return;
                 }
                 if (literal.Length == 0 || reference.Kind == WmlDefinitionReferenceKind.Scenario && literal == "null") return;
@@ -140,7 +141,7 @@ public static class WmlCheckDefinitionReferences
                     if (!runtime.TryGetValue(key, out var group)) runtime.Add(key, group = new(location!));
                     group.Sites.Add(location!);
                     group.Examples.Add(site + " = " + literal);
-                    group.Labels.Add(game.Label);
+                    group.Contexts.Add(game);
                     group.Related.UnionWith(related);
                     return;
                 }
@@ -158,7 +159,7 @@ public static class WmlCheckDefinitionReferences
                     "\n" + (complete ? "The complete fresh gameplay inventory has no matching declaration."
                         : "The declaration inventory, captured snapshots or engine Core activation could not be proven. This is a coverage notice.") +
                     "\nMatching is case-sensitive. Optional defaults, inheritance, runtime state, game validity and edit safety remain unvalidated.",
-                    game.Label, related);
+                    game, related);
             }
         }
         foreach (var menu in menus)
@@ -169,18 +170,23 @@ public static class WmlCheckDefinitionReferences
                 MenuDeferred(reference, menu.Environment, origins);
             }
         foreach (var finding in findings.Values)
+        {
+            var affected = WmlCheckDiagnosticContexts.From(finding.Contexts);
             diagnostics.Add(finding.Diagnostic with
             {
-                Details = finding.Diagnostic.Details + (finding.Labels.Count == 0 ? "" : "\nContexts: " + string.Join(", ", finding.Labels.Order(StringComparer.Ordinal))),
+                Details = finding.Diagnostic.Details + (affected.Labels.Count == 0 ? "" : "\nContexts: " + string.Join(", ", affected.Labels)),
+                AffectedContexts = affected.Labels.Count == 0 ? null : affected,
                 RelatedLocations = Array.AsReadOnly(finding.Related.Distinct().ToArray())
             });
+        }
         foreach (var (key, group) in runtime)
             diagnostics.Add(new(Prefix(key.Kind) + ".dynamic", WmlCheckModuleId.References,
                 WmlCheckSeverity.Information, WmlCheckConfidence.NeedsContext, group.Location,
                 Name(key.Kind, capital: true) + " expressions at " + group.Sites.Count + " source site(s) were not checked statically.",
                 "Static definition-reference coverage\nNo missing declaration was established. Runtime variables and formulas are not executed.\nExpressions:\n" +
-                string.Join("\n", group.Examples.Order(StringComparer.Ordinal)) + "\nContexts: " + string.Join(", ", group.Labels.Order(StringComparer.Ordinal)))
-            { RelatedLocations = Array.AsReadOnly(group.Related.Concat(group.Sites).Where(item => item != group.Location).Distinct().ToArray()) });
+                string.Join("\n", group.Examples.Order(StringComparer.Ordinal)) + "\nContexts: " + string.Join(", ", group.Contexts.Select(item => item.Label).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)))
+            { AffectedContexts = WmlCheckDiagnosticContexts.From(group.Contexts),
+              RelatedLocations = Array.AsReadOnly(group.Related.Concat(group.Sites).Where(item => item != group.Location).Distinct().ToArray()) });
 
         bool DeclarationFresh(WmlObservedDefinition declaration) => OwnerFresh(declaration.Owner) &&
             declaration.Field.Origins.All(origin => Valid(origin) && Matches(origin.Source));
@@ -210,7 +216,7 @@ public static class WmlCheckDefinitionReferences
             Add("refs.scenario.menu-deferred", WmlCheckSeverity.Information, WmlCheckConfidence.NeedsContext, location!,
                 "This first-scenario link needs a unique matching gameplay inventory.",
                 "The selected MENU campaign metadata supplies first_scenario. A unique, fresh, exactly captured campaign define must match a complete gameplay inventory before this link can be checked. Gameplay metadata alone does not prove the selected launch value.",
-                environment.Label, []);
+                environment, []);
         }
         bool Matches(WmlStaticSource source) => source.IsAuthored && captured.TryGetValue(Key(source.Path), out var sources) &&
             sources.Length == 1 && sources[0].Text == source.Text;
@@ -242,12 +248,12 @@ public static class WmlCheckDefinitionReferences
             return document.Locate(origin.StartOffset, origin.Length);
         }
         void Add(string code, WmlCheckSeverity severity, WmlCheckConfidence confidence, WmlCheckLocation location,
-            string message, string details, string label, IEnumerable<WmlCheckLocation> related)
+            string message, string details, WmlCheckCampaignEvaluation? affectedContext, IEnumerable<WmlCheckLocation> related)
         {
             var key = (code, location, message);
             if (!findings.TryGetValue(key, out var finding)) findings.Add(key, finding = new(new(code,
                 WmlCheckModuleId.References, severity, confidence, location, message, details)));
-            if (label.Length != 0) finding.Labels.Add(label);
+            if (affectedContext is not null) finding.Contexts.Add(affectedContext);
             finding.Related.UnionWith(related);
         }
     }
@@ -267,7 +273,7 @@ public static class WmlCheckDefinitionReferences
     private sealed class Finding(WmlCheckDiagnostic diagnostic)
     {
         public WmlCheckDiagnostic Diagnostic { get; } = diagnostic;
-        public HashSet<string> Labels { get; } = new(StringComparer.Ordinal);
+        public HashSet<WmlCheckCampaignEvaluation> Contexts { get; } = [];
         public HashSet<WmlCheckLocation> Related { get; } = [];
     }
     private sealed class RuntimeFinding(WmlCheckLocation location)
@@ -275,7 +281,7 @@ public static class WmlCheckDefinitionReferences
         public WmlCheckLocation Location { get; } = location;
         public HashSet<WmlCheckLocation> Sites { get; } = [];
         public HashSet<string> Examples { get; } = new(StringComparer.Ordinal);
-        public HashSet<string> Labels { get; } = new(StringComparer.Ordinal);
+        public HashSet<WmlCheckCampaignEvaluation> Contexts { get; } = [];
         public HashSet<WmlCheckLocation> Related { get; } = [];
     }
 }

@@ -18,24 +18,27 @@ public static class WmlTopLevelCodeScanner
         int endExclusive = block.ClosingTagLineIndex;
 
         int tagDepth = 0;
+        var closingDepth = new WmlClosingLineDepth();
+        var syntaxLines = WmlInvocationLineMask.Create(block.Lines);
 
         for (int i = start; i < endExclusive; i++)
         {
             var raw = block.Lines[i];
-            var trimmed = raw.Trim();
+            var trimmed = syntaxLines[i].Trim();
 
             if (trimmed.Length == 0)
                 continue;
 
-            if (IsAnyOpeningTagLine(trimmed))
+            var tagCode = trimmed.StartsWith('[') ? WmlInlineCommentSplitter.Split(trimmed).Value : trimmed;
+            if (IsAnyOpeningTagLine(tagCode))
             {
                 tagDepth++;
                 continue;
             }
 
-            if (IsAnyClosingTagLine(trimmed))
+            if (IsAnyClosingTagLine(tagCode))
             {
-                tagDepth = Math.Max(0, tagDepth - 1);
+                tagDepth = closingDepth.AfterClose(tagCode, block.Lines, i, tagDepth);
                 continue;
             }
 

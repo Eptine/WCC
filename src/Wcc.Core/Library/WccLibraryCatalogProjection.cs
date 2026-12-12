@@ -152,9 +152,10 @@ public static class WccLibraryEntityContentLoader
         if (string.IsNullOrWhiteSpace(sourceFile.StoragePath))
             throw new FileNotFoundException("The source file has no available storage path.");
 
-        var sourceText = await File
-            .ReadAllTextAsync(sourceFile.StoragePath, cancellationToken)
-            .ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        string sourceText;
+        using (var reader = OpenSourceReader(sourceFile.StoragePath))
+            sourceText = await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
         var currentHash = WccContentHash.ComputeText(sourceText);
         var rawEntityText = TrySliceEntityText(sourceText, entity.SourceSpan) ?? sourceText;
 
@@ -170,6 +171,11 @@ public static class WccLibraryEntityContentLoader
                 StringComparison.OrdinalIgnoreCase)
         };
     }
+
+    // A preview reads one version. A managed Save can replace its directory entry
+    // while that stream is open, and the indexed hash still identifies its bytes.
+    private static StreamReader OpenSourceReader(string path) =>
+        new(WccLibraryFilePublication.OpenForRead(path, 4096, FileOptions.Asynchronous | FileOptions.SequentialScan));
 
     private static string? TrySliceEntityText(string sourceText, WccSourceSpan? span)
     {

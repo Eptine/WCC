@@ -6,9 +6,9 @@
 
 **Create or edit Wesnoth packages with visual editors or WML.**
 
-### [⬇ Download Build here](https://github.com/Eptine/WCC/releases/tag/Build)
+### [⬇ Download WCC for Windows or Linux](https://github.com/Eptine/WCC/releases)
 
-**Windows & Linux x64 · Preview · Singleplayer**
+**WCC 0.3 · Windows & Linux x64 · Singleplayer**
 
 [Features](#features) · [Planned features](#planned-features) · [Getting started](#getting-started) · [Build from source](#build-from-source) · [Feedback](#feedback)
 
@@ -28,20 +28,24 @@ important campaigns and Library content while testing.
 | Scenarios | Edit settings, difficulties, sides, leaders, placed units, music, schedules and story slides. |
 | Events | Build supported event graphs with dialogue, unit spawning/movement, gold, camera actions and victory/defeat behavior. |
 | Presets | Reuse Side, Leader, Unit and Event presets across a package or within a chapter. |
-| Units & Library | Browse Core/add-on content; create and edit unit types, attacks and basic animations with previews. |
+| Units & Library | Find units by name, ID or add-on. Choose a base unit, see where traits and movement values come from, and override stats, abilities or attacks for a selected difficulty. |
+| Animation Editor | Import a sequence, drag and resize poses on the timeline, and preview sprites, halos, missiles and sounds together. Expand a track to edit its conditional variations. |
+| Advancements (AMLA) | See which upgrades a unit can earn. Create inline advancements and reusable presets with prerequisites and ordered effects, such as improving an existing attack or adding an ability. |
 | Maps & WML | Preview maps, pick coordinates, inspect source and use WML checks and diagnostic reports. |
-| WML Editor | Texteditor designed for WML Syntax, autodetects and resolves macros if context is provided
-| WML Test | Test tools designed as alternative to WMLlint, -indent, -scope
+| WML Editor | Edit WML in a dedicated text editor and follow macro definitions when a source context is available. |
+| Problems & WML Tester | Check a campaign or selected files. Open a finding at the affected field or source line. The standalone Tester offers alternatives to wmllint, wmlindent and wmlscope. |
 
 Changes remain pending until you save. Structured editing depends on the source;
 complex imported content may need RAW editing. Map previews are available, while
 a full terrain/map editor is planned.
 
+See the [changelog](CHANGELOG.md#03) for the campaign, scenario and Library changes in 0.3.
+
 ## Planned features
 
 - Project-wide Undo/Redo and more convenient editing workflows.
 - More event actions and conditions.
-- Richer unit, animation and image-modifier tools.
+- More animation tools and a personal Library for reusable AMLA effect combinations.
 - Decoration management and custom terrain/map authoring.
 - Faster validation, saving and refresh for large campaigns.
 - Share functionality for WCC library entrys
@@ -53,8 +57,8 @@ be adjusted as testing and feedback shape the project.
 
 ## Getting started
 
-Download a **compiled build** using the link above. Prebuilt releases include .NET;
-GitHub's automaticallygenerated [source archives](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases) are for building the application yourself.
+Download a **compiled build** using the link above. Prebuilt releases include .NET.
+GitHub also provides [source archives](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases) for building the application yourself.
 
 | Platform | Package | Start |
 | --- | --- | --- |
@@ -75,6 +79,14 @@ WCC keeps `Library/`, `Cache/` and `settings.json` beside its executable. Close 
 before moving it, and keep its Library and settings with it. Wesnoth installations
 and campaign folders remain separate. For Linux system requirements, installation
 routes and portable storage details, see [portable builds](docs/portable-builds.md).
+
+**Upgrading from 0.2?** Close WCC, extract 0.3 to a fresh writable folder and
+copy the entire old `Library/` and `settings.json` beside the new executable.
+WCC refreshes the index from available sources. Existing WCC-owned Library units
+remain available even if the configured Wesnoth installation is offline.
+Opening a campaign upgrades its project metadata and keeps a backup of the old
+metadata file. To keep using the campaign in 0.2 as well, open a separate copy
+of its whole folder in 0.3, including the hidden `.wcc/` directory.
 
 ## Build from source
 

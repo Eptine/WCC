@@ -43,14 +43,22 @@ To update an existing portable installation:
 2. Copy the complete old `Library/` folder and `settings.json` beside the new
    executable. Include `Library/.wcc-location.json`, `index-v1`, owned snapshots,
    resources and notices. Keep the old installation until the copied data is checked.
-3. Omit `Cache/`; WCC recreates derived caches as needed. Startup automatically
-   rebases Library-owned locations and retains old analysis before rebuilding it.
+3. You can leave `Cache/` behind. WCC finds the copied Library at its new location
+   and refreshes older analysis from the available sources.
 4. Keep campaign folders, their assets and their complete `.wcc/` directories
-   together. Campaign sidecars are separate from the application Library.
+   together. If you also use v0.2, open a separate copy of each campaign in 0.3.
+   On first open, 0.3 upgrades an existing `.wcc/project.json` and places a
+   backup beside it. This applies to campaigns created in WCC and to previously
+   opened imported campaigns. Opening a campaign without WCC metadata creates
+   the current version directly.
 
 External Wesnoth, add-on and campaign paths stay unchanged. Reconfigure those paths
 if the external folders also moved; changing the WCC application folder alone does
 not change a project's exact Core pin.
+
+If the saved Wesnoth installation is unavailable, you can still open and edit
+existing WCC-owned Library units. Select a working installation in Settings to
+index its Core and add-ons again.
 
 Creator campaigns retain their exact Core version, target and content fingerprint in
 their sidecar. A rebuilt Library can reconnect that identical Core under new local index
@@ -84,6 +92,10 @@ Extended POSIX access ACLs are refused until exact preservation is supported.
 
 - Use the SDK pinned in [global.json](../global.json). Restore needs the existing
   project packages plus the .NET runtime/apphost packs for each requested RID.
+- For `net10.0`, the publisher uses .NET 10.0.16 or the later servicing patch
+  selected by the SDK. Use `-RuntimeFrameworkVersion 10.0.16` to reproduce a
+  specific servicing build. The Windows and Linux runtime packs are restored
+  for the requested platforms.
 - The current application targets `net10.0`; publish `win-x64` and `linux-x64`
   separately with self-contained enabled. Trimming, AOT and single-file publishing
   remain disabled so compiled XAML, reflection and native asset loading retain their
@@ -102,7 +114,7 @@ Extended POSIX access ACLs are refused until exact preservation is supported.
 From PowerShell at the repository root:
 
 ```powershell
-./scripts/Publish-Portable.ps1 -Version 0.2
+./scripts/Publish-Portable.ps1 -Version 0.3
 ```
 
 The script publishes sequentially into fresh staging folders under
@@ -138,8 +150,8 @@ download the existing project dependencies and required runtime/apphost packs.
 Select one runtime or a different fresh destination when needed:
 
 ```powershell
-./scripts/Publish-Portable.ps1 -RuntimeIdentifiers win-x64 -Version 0.2 -OutputRoot artifacts/release-review
-./scripts/Publish-Portable.ps1 -RuntimeIdentifiers linux-x64 -Version 0.2 -OutputRoot artifacts/linux-review -NoArchive
+./scripts/Publish-Portable.ps1 -RuntimeIdentifiers win-x64 -Version 0.3 -OutputRoot artifacts/release-review
+./scripts/Publish-Portable.ps1 -RuntimeIdentifiers linux-x64 -Version 0.3 -OutputRoot artifacts/linux-review -NoArchive
 ```
 
 Windows output becomes a ZIP. Linux output becomes a tar.gz when the script runs
@@ -148,12 +160,12 @@ because ZIP/Windows file modes do not establish the apphost's Unix executable bi
 On Linux, from the directory containing the completed Linux folder:
 
 ```sh
-chmod 755 WCC-0.2-linux-x64/WCC
-if [ -f WCC-0.2-linux-x64/bin/createdump ]; then
-  chmod 755 WCC-0.2-linux-x64/bin/createdump
+chmod 755 WCC-0.3-linux-x64/WCC
+if [ -f WCC-0.3-linux-x64/bin/createdump ]; then
+  chmod 755 WCC-0.3-linux-x64/bin/createdump
 fi
 tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
-  -czf WCC-0.2-linux-x64.tar.gz WCC-0.2-linux-x64
+  -czf WCC-0.3-linux-x64.tar.gz WCC-0.3-linux-x64
 ```
 
 The resulting archive retains executable mode without requiring .NET on the test

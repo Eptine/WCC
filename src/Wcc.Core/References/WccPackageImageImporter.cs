@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using Wcc.Core.Scenarios;
 
 namespace Wcc.Core.References;
 
@@ -29,6 +30,8 @@ public sealed record WccPackageImageImportResult(
     string? DestinationPath = null,
     string? ErrorMessage = null)
 {
+    public string? ImportedSha256 { get; init; }
+    public WccCommittedSourceChangeSet? CommittedChanges { get; init; }
     public bool IsSuccess => Status is
         WccPackageImageImportStatus.Imported or
         WccPackageImageImportStatus.ReusedExisting or
@@ -49,11 +52,18 @@ public static class WccPackageImageImporter
         [".png", ".webp", ".jpg", ".jpeg"],
         StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>Copy into an explicitly writable managed Library destination. Project editors use the project source coordinator.</summary>
     public static WccPackageImageImportResult Import(
         string packageRoot,
         string sourcePath,
         WccPackageImageTarget target,
-        string? unitId = null)
+        string? unitId = null) => ResolveImport(packageRoot, sourcePath, target, unitId, copy: true);
+
+    internal static WccPackageImageImportResult Plan(string root, string path, WccPackageImageTarget target, string? unitId) =>
+        ResolveImport(root, path, target, unitId, copy: false);
+
+    private static WccPackageImageImportResult ResolveImport(string packageRoot, string sourcePath, WccPackageImageTarget target,
+        string? unitId, bool copy)
     {
         if (string.IsNullOrWhiteSpace(packageRoot))
         {
@@ -127,10 +137,10 @@ public static class WccPackageImageImporter
 
             if (unitId is not null)
             {
-                if (CreateExactUnitDirectory(fullRoot, targetFolderName, unitStem!) is { } directoryProblem)
+                if (CheckUnitDirectory(fullRoot, targetFolderName, unitStem!, copy) is { } directoryProblem)
                     return new(WccPackageImageImportStatus.DestinationConflict, ErrorMessage: directoryProblem);
             }
-            else Directory.CreateDirectory(targetDirectory);
+            else if (copy) Directory.CreateDirectory(targetDirectory);
 
             var sourceFileName = Path.GetFileName(fullSource);
             var stem = Path.GetFileNameWithoutExtension(sourceFileName);
@@ -143,7 +153,7 @@ public static class WccPackageImageImporter
                     : $"{stem}_{suffix}{extension}";
                 var candidatePath = Path.Combine(targetDirectory, candidateName);
 
-                if (unitId is not null && ExactFileProblem(targetDirectory, candidateName) is { } fileProblem)
+                if (unitId is not null && Directory.Exists(targetDirectory) && ExactFileProblem(targetDirectory, candidateName) is { } fileProblem)
                     return new(WccPackageImageImportStatus.DestinationConflict, ErrorMessage: fileProblem);
 
                 if (File.Exists(candidatePath))
@@ -159,12 +169,16 @@ public static class WccPackageImageImporter
                     continue;
                 }
 
+                if (!copy) return Success(WccPackageImageImportStatus.Imported, imagesRoot, candidatePath);
                 var temporaryPath = Path.Combine(
                     targetDirectory,
-                    $".{candidateName}.{Guid.NewGuid():N}.wcc.tmp");
+                    $".wcc-stage-{Guid.NewGuid():N}.tmp");
                 try
                 {
                     File.Copy(fullSource, temporaryPath, overwrite: false);
+                    string importedHash;
+                    using (var staged = File.OpenRead(temporaryPath))
+                        importedHash = Convert.ToHexString(SHA256.HashData(staged));
                     try
                     {
                         File.Move(temporaryPath, candidatePath, overwrite: false);
@@ -179,7 +193,7 @@ public static class WccPackageImageImporter
                     return Success(
                         WccPackageImageImportStatus.Imported,
                         imagesRoot,
-                        candidatePath);
+                        candidatePath) with { ImportedSha256 = importedHash };
                 }
                 finally
                 {
@@ -201,7 +215,7 @@ public static class WccPackageImageImporter
         }
     }
 
-    private static string? CreateExactUnitDirectory(string packageRoot, string category, string unitId)
+    private static string? CheckUnitDirectory(string packageRoot, string category, string unitId, bool create)
     {
         var current = packageRoot;
         foreach (var name in new[] { "images", category, unitId })
@@ -218,8 +232,12 @@ public static class WccPackageImageImporter
                 return null;
             }
             if (CheckExisting() is { } problem) return problem;
-            Directory.CreateDirectory(requested);
-            if (CheckExisting() is { } createdProblem) return createdProblem;
+            if (!create && !Directory.Exists(requested)) return null;
+            if (create)
+            {
+                Directory.CreateDirectory(requested);
+                if (CheckExisting() is { } createdProblem) return createdProblem;
+            }
             current = requested;
         }
         return null;

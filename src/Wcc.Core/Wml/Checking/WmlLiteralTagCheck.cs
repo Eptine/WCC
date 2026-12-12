@@ -212,6 +212,7 @@ public static class WmlLiteralTagCheck
 
     private static string? DirectiveName(string source, WmlEditorToken token)
     {
+        if (token.CanonicalDirectiveName is { } canonical) return canonical;
         var start = token.StartOffset + 1;
         var end = start;
         while (end < token.StartOffset + token.Length && char.IsAsciiLetter(source[end])) end++;

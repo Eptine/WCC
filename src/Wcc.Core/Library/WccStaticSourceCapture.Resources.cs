@@ -23,6 +23,19 @@ public sealed record WccCapturedDirectoryCandidate(string DestinationPath)
 
 public static partial class WccStaticSourceCapture
 {
+    internal static IEnumerable<string> EnumerateResourceNames(WccStaticSourceCaptureResult capture, string directory)
+    {
+        if (!capture.IsCaptureComplete || capture.IncludeResolver is not CapturedResolver resolver) yield break;
+        foreach (var root in resolver.CapturedRoots.Where(item => item.IsComplete && !item.IsAmbiguous))
+        foreach (var mount in root.Mounts)
+        {
+            if (directory != mount && !directory.StartsWith(mount + "/", StringComparison.Ordinal)) continue;
+            var prefix = directory == mount ? "" : directory[(mount.Length + 1)..] + "/";
+            foreach (var entry in root.Entries)
+                if (!entry.Value.IsDirectory && entry.Key.StartsWith(prefix, StringComparison.Ordinal))
+                    yield return entry.Key[prefix.Length..];
+        }
+    }
     /// <summary>Maps one proven captured virtual resource route to its physical display member.</summary>
     public static WccCapturedResourceMember? FindCapturedResourceByVirtualPath(
         WccStaticSourceCaptureResult capture, string virtualPath)
@@ -73,6 +86,10 @@ public static partial class WccStaticSourceCapture
 
     /// <summary>Checks captured membership/stamps without activating stored sibling files.</summary>
     public static string? VerifyCapturedRootInventory(WccStaticSourceCaptureResult capture, WccPackageRevisionId revisionId)
+        => VerifyCapturedRootInventory(capture, revisionId, null);
+
+    private static string? VerifyCapturedRootInventory(WccStaticSourceCaptureResult capture, WccPackageRevisionId revisionId,
+        WccTransferResourceReads? reads)
     {
         ArgumentNullException.ThrowIfNull(capture);
         if (!capture.IsCaptureComplete || capture.IncludeResolver is not CapturedResolver resolver)
@@ -82,11 +99,41 @@ public static partial class WccStaticSourceCapture
         try
         {
             var count = 0;
-            var current = Enumerate(roots[0].Path, ref count, CancellationToken.None, roots[0].OwnedStagePaths);
-            return roots[0].Inventory.SequenceEqual(current) ? null : "The captured Library helper or resource inventory changed. Reopen the wizard.";
+            var root = roots[0];
+            var current = ReadCaptureInventory(root, ref count, CancellationToken.None);
+            var same = reads is null ? root.Inventory.SequenceEqual(current)
+                : TransferInventory(capture, root, root.Inventory, reads)
+                    .SequenceEqual(TransferInventory(capture, root, current, reads));
+            return same ? null : "The captured Library helper or resource inventory changed. Reopen the wizard.";
         }
         catch (Exception error) when (IsReadFailure(error))
         { return "The captured helper or resource inventory cannot be verified: " + error.Message; }
+    }
+
+    private static IEnumerable<InventoryItem> TransferInventory(WccStaticSourceCaptureResult capture, Root root,
+        IReadOnlyList<InventoryItem> inventory, WccTransferResourceReads reads)
+    {
+        var names = reads.In(root.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (capture.IncludeResolver is CapturedResolver resolver)
+        {
+            foreach (var source in capture.Sources)
+                foreach (var lookup in ReadWriterLookups(resolver, source))
+                    if (lookup.Root == root) names.Add(lookup.Read.Relative);
+        }
+        var parents = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var path in names.Concat(root.Inventory.Where(item => !item.IsDirectory &&
+                     !WccPackageMedia.IsMediaPath(item.RelativePath)).Select(item => item.RelativePath)))
+            for (var slash = path.IndexOf('/'); slash >= 0; slash = path.IndexOf('/', slash + 1)) parents.Add(path[..slash]);
+        var parentAliases = parents.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in inventory)
+        {
+            var path = item.RelativePath;
+            if (!item.IsDirectory && (!WccPackageMedia.IsMediaPath(path) ||
+                    root.ExplicitMediaIncludes.Contains(path) || root.Entries.GetValueOrDefault(path)?.Source is not null))
+                yield return item;
+            else if (names.Contains(path) || parentAliases.Contains(path) && (!item.IsDirectory || !parents.Contains(path)))
+                yield return new(path, item.IsDirectory, 0, "");
+        }
     }
 
     public static WccCapturedResourceMember? FindCapturedResourceMember(WccStaticSourceCaptureResult capture,
@@ -101,6 +148,7 @@ public static partial class WccStaticSourceCapture
         var roots = resolver.CapturedRoots.Where(root => root.Revision == revisionId && root.IsComplete && !root.IsAmbiguous).ToArray();
         if (roots.Length != 1) return null;
         var root = roots[0];
+        WccTransferResourceReads.Active?.Add(root.Path, relativePath);
         if (!root.Entries.TryGetValue(relativePath, out var entry) || entry.IsDirectory
             || root.Entries.Keys.Count(path => string.Equals(path, relativePath, StringComparison.OrdinalIgnoreCase)) != 1)
             return null;

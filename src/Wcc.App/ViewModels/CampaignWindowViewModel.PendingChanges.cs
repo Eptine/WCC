@@ -21,7 +21,7 @@ public partial class CampaignWindowViewModel
             { problem = "Wait for the dependency source refresh before discarding pending changes."; return null; }
             if (_publishingCampaignStructure || _changingCampaignStructure || _publishingCampaignCredits || _changingCampaignCredits || _changingCampaignPresets || (_changingCampaignScenarioCreation || _changingCampaignUnitTypeCreation))
             { problem = "Finish the current campaign presentation update before discarding."; return null; }
-            if (IsCampaignFieldSaveBusy || _campaignFieldSession.IsBusy || _campaignFieldSession.Recovery is not null)
+            if (IsCampaignFieldSaveBusy || _collectedSaveRecoveryPending)
             { problem = "Finish the campaign save or recovery before discarding changes."; return null; }
             if (!restoreSource && !HasCampaignSourceDrafts) return () => true;
             var project = _project;
@@ -72,6 +72,7 @@ public partial class CampaignWindowViewModel
                     _campaignFieldStatus = null;
                     if (restored is not null)
                     {
+                        _appliedCampaignRawSources.Remove(project!);
                         project!.Campaign = restored;
                         RunUiSync(RefreshLegacyCampaignFields);
                     }

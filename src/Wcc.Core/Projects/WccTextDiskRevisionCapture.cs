@@ -230,7 +230,16 @@ public sealed partial class WccTextDiskRevisionCapture
         string projectRoot,
         string? sourcePath,
         string? expectedBaselineText,
-        Action? betweenVerificationPasses)
+        Action? betweenVerificationPasses) =>
+        CaptureBaseline(projectRoot, sourcePath, expectedBaselineText, null, 4L * (expectedBaselineText?.Length ?? 0) + 4, betweenVerificationPasses);
+
+    // An index stores the decoded hash instead of a second copy of every WML file.
+    internal static WccTextDiskRevisionCaptureResult CaptureIndexedText(string projectRoot, string? sourcePath,
+        string expectedHash, long indexedLength) => CaptureBaseline(projectRoot, sourcePath, null, expectedHash,
+            indexedLength > 0 && indexedLength <= Array.MaxLength ? 4 * indexedLength + 4 : Array.MaxLength, null);
+
+    private static WccTextDiskRevisionCaptureResult CaptureBaseline(string projectRoot, string? sourcePath,
+        string? expectedBaselineText, string? expectedHash, long maximumExpectedBytes, Action? betweenVerificationPasses)
     {
         if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux())
         {
@@ -256,7 +265,7 @@ public sealed partial class WccTextDiskRevisionCapture
                 "The source path is missing.");
         }
 
-        if (expectedBaselineText is null || !ContainsOnlyValidUnicode(expectedBaselineText))
+        if (expectedHash is null && (expectedBaselineText is null || !ContainsOnlyValidUnicode(expectedBaselineText)))
         {
             return Failure(
                 WccTextDiskRevisionCaptureStatus.InvalidBaseline,
@@ -293,14 +302,13 @@ public sealed partial class WccTextDiskRevisionCapture
         return CaptureNormalized(
             normalizedRoot,
             normalizedSource,
-            expectedBaselineText,
-            betweenVerificationPasses);
+            expectedBaselineText, expectedHash, maximumExpectedBytes, betweenVerificationPasses);
     }
 
     private static WccTextDiskRevisionCaptureResult CaptureNormalized(
         string normalizedRoot,
         string normalizedSource,
-        string expectedBaselineText,
+        string? expectedBaselineText, string? expectedHash, long maximumExpectedBytes,
         Action? betweenVerificationPasses)
     {
         if (!IsPathInsideRoot(normalizedRoot, normalizedSource))
@@ -333,27 +341,26 @@ public sealed partial class WccTextDiskRevisionCapture
             normalizedRoot,
             sourceParent,
             normalizedSource,
-            expectedBaselineText,
-            betweenVerificationPasses);
+            expectedBaselineText, expectedHash, maximumExpectedBytes, betweenVerificationPasses);
     }
 
     private static WccTextDiskRevisionCaptureResult CaptureVerified(
         string normalizedRoot,
         string sourceParent,
         string normalizedSource,
-        string expectedBaselineText,
+        string? expectedBaselineText, string? expectedHash, long maximumExpectedBytes,
         Action? betweenVerificationPasses)
     {
         try
         {
-            var maximumExpectedBytes = 4L * expectedBaselineText.Length + 4;
             var first = CapturePass(
                 normalizedRoot,
                 sourceParent,
                 normalizedSource,
                 maximumExpectedBytes);
             var decoded = DecodeStrict(first.SourceBytes);
-            if (!string.Equals(decoded.Text, expectedBaselineText, StringComparison.Ordinal))
+            if (expectedHash is null ? decoded.Text != expectedBaselineText :
+                !string.Equals(HashText(decoded.Text), expectedHash, StringComparison.OrdinalIgnoreCase))
             {
                 return Failure(
                     WccTextDiskRevisionCaptureStatus.BaselineMismatch,
@@ -378,8 +385,7 @@ public sealed partial class WccTextDiskRevisionCapture
 
             var verifiedDecoded = DecodeStrict(second.SourceBytes);
             if (verifiedDecoded.EncodingKind != decoded.EncodingKind
-                || !string.Equals(verifiedDecoded.Text, decoded.Text, StringComparison.Ordinal)
-                || !string.Equals(verifiedDecoded.Text, expectedBaselineText, StringComparison.Ordinal))
+                || !string.Equals(verifiedDecoded.Text, decoded.Text, StringComparison.Ordinal))
             {
                 return Failure(
                     WccTextDiskRevisionCaptureStatus.ChangedDuringCapture,
@@ -577,9 +583,9 @@ public sealed partial class WccTextDiskRevisionCapture
         string projectRoot,
         string sourceParent,
         string sourcePath,
-        long maximumExpectedBytes)
+        long maximumExpectedBytes, bool streamMedia = false, Stream? destination = null, CancellationToken cancellationToken = default)
     {
-        if (OperatingSystem.IsLinux()) return CaptureLinuxPass(projectRoot, sourceParent, sourcePath, maximumExpectedBytes);
+        if (OperatingSystem.IsLinux()) return CaptureLinuxPass(projectRoot, sourceParent, sourcePath, maximumExpectedBytes, streamMedia, destination, cancellationToken);
         var directoryChain = BuildDirectoryChain(projectRoot, sourceParent);
         var directoryPaths = directoryChain.Paths;
         var openHandles = new List<SafeFileHandle>(directoryPaths.Count + 1);
@@ -620,13 +626,11 @@ public sealed partial class WccTextDiskRevisionCapture
             if (sourceBefore.IsDirectory || sourceBefore.IsDevice)
                 throw new InvalidSourceException("The source path is not a regular file.");
 
-            var sourceBytes = ReadAllBytes(
-                sourceHandle,
-                sourceBefore.EndOfFile,
-                maximumExpectedBytes);
+            var hash = streamMedia ? HashFileContents(sourceHandle, sourceBefore.EndOfFile, destination, cancellationToken) : null;
+            var sourceBytes = streamMedia ? [] : ReadAllBytes(sourceHandle, sourceBefore.EndOfFile, maximumExpectedBytes);
             var sourceAfter = ReadHandleSnapshot(sourceHandle);
             if (!sourceBefore.IsSameFileState(sourceAfter)
-                || sourceAfter.EndOfFile != sourceBytes.LongLength)
+                || !streamMedia && sourceAfter.EndOfFile != sourceBytes.LongLength)
             {
                 throw new DiskChangedDuringCaptureException(
                     "The source file changed while its bytes were being read.");
@@ -636,7 +640,7 @@ public sealed partial class WccTextDiskRevisionCapture
                 directoryIdentities,
                 directoryIdentities[directoryChain.ProjectRootIndex].Identity,
                 sourceAfter,
-                sourceBytes);
+                sourceBytes, hash);
         }
         finally
         {
@@ -649,7 +653,7 @@ public sealed partial class WccTextDiskRevisionCapture
         string projectRoot,
         string sourceParent,
         string sourcePath,
-        long maximumExpectedBytes)
+        long maximumExpectedBytes, bool streamMedia = false, CancellationToken cancellationToken = default)
     {
         try
         {
@@ -657,7 +661,7 @@ public sealed partial class WccTextDiskRevisionCapture
                 projectRoot,
                 sourceParent,
                 sourcePath,
-                maximumExpectedBytes);
+                maximumExpectedBytes, streamMedia, null, cancellationToken);
         }
         catch (Exception ex) when (
             ex is ProjectRootMissingException
@@ -835,6 +839,31 @@ public sealed partial class WccTextDiskRevisionCapture
         }
     }
 
+    internal static string HashFileContents(SafeFileHandle handle, long length, Stream? destination = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (length < 0) throw new IOException("The file size is invalid.");
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(128 * 1024);
+        try
+        {
+            long offset = 0;
+            while (offset < length)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var count = RandomAccess.Read(handle, buffer.AsSpan(0, (int)Math.Min(length - offset, buffer.Length)), offset);
+                if (count == 0) throw new DiskChangedDuringCaptureException("The file became shorter while reading.");
+                hash.AppendData(buffer, 0, count);
+                destination?.Write(buffer, 0, count);
+                offset += count;
+            }
+            if (RandomAccess.Read(handle, buffer.AsSpan(0, 1), length) != 0)
+                throw new DiskChangedDuringCaptureException("The file became longer while reading.");
+            return Convert.ToHexStringLower(hash.GetHashAndReset());
+        }
+        finally { System.Buffers.ArrayPool<byte>.Shared.Return(buffer); }
+    }
+
     private static byte[] ReadAllBytes(
         SafeFileHandle handle,
         long expectedLength,
@@ -897,8 +926,10 @@ public sealed partial class WccTextDiskRevisionCapture
         IReadOnlyList<PathIdentity> directoryIdentities,
         WccWindowsFileIdentity projectRootIdentity,
         HandleSnapshot sourceSnapshot,
-        byte[] sourceBytes)
+        byte[] sourceBytes, string? streamedHash = null)
     {
+        public string? StreamedHash { get; } = streamedHash;
+        public long RawLength => _sourceSnapshot.EndOfFile;
         private readonly PathIdentity[] _directoryIdentities = [.. directoryIdentities];
         private readonly HandleSnapshot _sourceSnapshot = sourceSnapshot;
 
@@ -932,7 +963,7 @@ public sealed partial class WccTextDiskRevisionCapture
             }
 
             return _sourceSnapshot.IsSameFileState(other._sourceSnapshot)
-                   && SourceBytes.AsSpan().SequenceEqual(other.SourceBytes);
+                   && StreamedHash == other.StreamedHash && SourceBytes.AsSpan().SequenceEqual(other.SourceBytes);
         }
     }
 
@@ -1109,7 +1140,7 @@ public sealed partial class WccTextDiskRevisionCapture
 
     private sealed class BaselineSizeMismatchException(string message) : Exception(message);
 
-    private sealed class DiskChangedDuringCaptureException : Exception
+    private sealed class DiskChangedDuringCaptureException : IOException
     {
         public DiskChangedDuringCaptureException(string message)
             : base(message)

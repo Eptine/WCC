@@ -116,11 +116,6 @@ public partial class ScenarioWindowViewModel
     private readonly Dictionary<ScenarioEventProjectionEntry, EventRowSource> _eventRowSources = new();
     private string? _eventInventoryRaw;
     private IReadOnlyList<ScenarioContentSourceEntry> _eventInventory = [];
-    private ScenarioMapPreviewVm? _eventInspectionPreview;
-    private object? _eventInspectionSnapshot;
-    private string? _eventInspectionSourceHash;
-    private long _eventInspectionVersion = -1;
-    private IReadOnlyList<WmlMacroExpansionDefinition> _eventInspectionDefinitions = [];
     private string? _eventMacroSeedSource;
     private IReadOnlyList<string> _eventMacroSeedNames = [];
 
@@ -136,17 +131,11 @@ public partial class ScenarioWindowViewModel
         return _eventMacroSeedNames.Concat(EventDraftMacroNames(drafts)).Distinct(StringComparer.Ordinal);
     }
 
-    private IReadOnlyList<WmlMacroExpansionDefinition> EventInspectionDefinitions(ScenarioMapPreviewVm? preview,
-        WccMusicScheduleSourceBinding binding)
+    private IReadOnlyList<WmlMacroExpansionDefinition> EventInspectionDefinitions(string text)
     {
-        if (!ReferenceEquals(preview, _eventInspectionPreview) || !ReferenceEquals(binding.Snapshot, _eventInspectionSnapshot) ||
-            binding.Range.Source.ContentHash != _eventInspectionSourceHash || _eventInspectionVersion != _eventDraftVersion)
-        {
-            _eventInspectionDefinitions = GetWccMusicScheduleDefinitions(EventDefinitionNames(_eventDrafts));
-            _eventInspectionPreview = preview; _eventInspectionSnapshot = binding.Snapshot;
-            _eventInspectionSourceHash = binding.Range.Source.ContentHash; _eventInspectionVersion = _eventDraftVersion;
-        }
-        return _eventInspectionDefinitions;
+        var calls = WmlMacroInvocationSyntaxScanner.Scan(text);
+        return calls.Count == 0 ? [] :
+            GetWccMusicScheduleDefinitionsCore(calls.Select(call => call.Name), fresh: false, includeInitialSettingsNames: false);
     }
 
     private IReadOnlyList<ScenarioContentSourceEntry> EventInventory(string raw)
@@ -270,35 +259,60 @@ public partial class ScenarioWindowViewModel
             var binding = EventInspectionBinding();
             var text = ScenarioEventEditor.CreateNewEventTemplate(binding.Document);
             return new(this, binding, _eventDraftVersion, _evaluationContext.SemanticKey, EventWorkspacePreview,
-                null, null, null, text, false, EventInspectionDefinitions(EventWorkspacePreview, binding));
+                null, null, null, text, false, EventInspectionDefinitions(text));
         }
     }
 
-    public WccEventEditDraft? BeginWccEventDraft(ScenarioEventProjectionEntry entry)
+    public WccEventEditDraft? BeginWccEventDraft(ScenarioEventProjectionEntry entry) =>
+        BeginWccEventDraft(entry, captureHelpers: true);
+
+    internal WccEventEditDraft? BeginWccEventDraft(ScenarioEventProjectionEntry entry, bool captureHelpers)
     {
         lock (_wccInitialFieldRefreshGate)
         {
             InitializeWccEventDrafts();
             if (!CanInspectWccEventSource || EventWorkspacePreview is not { } preview ||
                 !preview.EventProjection.Events.Any(row => ReferenceEquals(row, entry)) || entry.IsAmendment) return null;
-            var binding = EventInspectionBinding();
-            var row = entry.SourceKind == ScenarioEventSourceKind.CapturedStaticEvaluation
-                ? FindCapturedEventRowSource(entry, preview, binding)
-                : FindEventRowSource(entry, preview, binding);
-            if (entry.SourceKind == ScenarioEventSourceKind.CapturedStaticEvaluation && row is null)
-                return new(this, binding, _eventDraftVersion, _evaluationContext.SemanticKey, preview, entry,
-                    null, null, entry.EffectiveRawWml, false, [], canAct: false);
-            if (row is null) return null;
-            var pending = row.Identity is { } identity
-                ? _eventDrafts.SingleOrDefault(draft => draft.Identity == identity) : null;
-            // The editable-block preview uses one line ending for the whole
-            // scenario. Keep the exact captured fragment (or pending proposal)
-            // in the editor, including mixed line endings in the original file.
-            var text = pending?.Recipe.EventText ?? row.Target?.Text ?? entry.EffectiveRawWml;
-            return new(this, binding, _eventDraftVersion, _evaluationContext.SemanticKey, preview, entry,
-                row.Identity, row.Target, text, row.IsMacro,
-                EventInspectionDefinitions(preview, binding), CanStageWccEvents);
+            return ReadEventDraft(entry, preview, EventInspectionBinding(), CanStageWccEvents, captureHelpers);
         }
+    }
+
+    internal WccEventEditDraft?[] CaptureEventRowDisplays(IReadOnlyList<WccScenarioEventRowVm> rows, out bool canAdd)
+    {
+        lock (_wccInitialFieldRefreshGate)
+        {
+            InitializeWccEventDrafts();
+            canAdd = CanStageWccEvents;
+            var displays = new WccEventEditDraft?[rows.Count];
+            if (rows.Count == 0 || !CanInspectWccEventSource || EventWorkspacePreview is not { } preview) return displays;
+            var binding = EventInspectionBinding();
+            var entries = preview.EventProjection.Events.ToHashSet(ReferenceEqualityComparer.Instance);
+            for (var i = 0; i < rows.Count; i++)
+            {
+                var entry = rows[i].Entry;
+                if (!entry.IsAmendment && entries.Contains(entry))
+                    displays[i] = ReadEventDraft(entry, preview, binding, canAdd, captureHelpers: false);
+            }
+            return displays;
+        }
+    }
+
+    private WccEventEditDraft? ReadEventDraft(ScenarioEventProjectionEntry entry, ScenarioMapPreviewVm preview,
+        WccMusicScheduleSourceBinding binding, bool canStage, bool captureHelpers)
+    {
+        var row = entry.SourceKind == ScenarioEventSourceKind.CapturedStaticEvaluation
+            ? FindCapturedEventRowSource(entry, preview, binding)
+            : FindEventRowSource(entry, preview, binding);
+        if (entry.SourceKind == ScenarioEventSourceKind.CapturedStaticEvaluation && row is null)
+            return new(this, binding, _eventDraftVersion, _evaluationContext.SemanticKey, preview, entry,
+                null, null, entry.EffectiveRawWml, false, [], canAct: false);
+        if (row is null) return null;
+        var pending = row.Identity is { } identity
+            ? _eventDrafts.SingleOrDefault(draft => draft.Identity == identity) : null;
+        // Keep the exact physical fragment including its original line endings.
+        var text = pending?.Recipe.EventText ?? row.Target?.Text ?? entry.EffectiveRawWml;
+        return new(this, binding, _eventDraftVersion, _evaluationContext.SemanticKey, preview, entry,
+            row.Identity, row.Target, text, row.IsMacro, captureHelpers ? EventInspectionDefinitions(text) : [], canStage);
     }
 
     private EventRowSource? FindCapturedEventRowSource(ScenarioEventProjectionEntry entry,
@@ -391,16 +405,16 @@ public partial class ScenarioWindowViewModel
         return EventBindingProblem(binding);
     }
 
-    private WccScenarioEventSourceEdit EventRecipe(WccEventEditDraft token, string text)
+    private WccScenarioEventSourceEdit EventRecipe(WccEventEditDraft token, string text, bool raw = true)
     {
         var existing = _eventDrafts.SingleOrDefault(draft => draft.Identity == token.Identity);
         if (existing?.Recipe.Kind == WccScenarioEventSourceEditKind.AddMacroInvocation)
             return existing.Recipe with { EventText = text };
         if (token.IsMacroGroup)
-            return new(WccScenarioEventSourceEditKind.ReplaceMacroInvocation, token.Target, text);
+            return new(WccScenarioEventSourceEditKind.ReplaceMacroInvocation, token.Target, text) { IsRawText = raw };
         return existing?.Recipe.Kind == WccScenarioEventSourceEditKind.AddLiteral || token.Entry is null
-            ? new(WccScenarioEventSourceEditKind.AddLiteral, EventText: text)
-            : new(WccScenarioEventSourceEditKind.ReplaceLiteral, token.Target, text);
+            ? new(WccScenarioEventSourceEditKind.AddLiteral, EventText: text) { IsRawText = raw }
+            : new(WccScenarioEventSourceEditKind.ReplaceLiteral, token.Target, text) { IsRawText = raw };
     }
     public bool StageWccEventDraft(WccEventEditDraft draft, string text)
     {
@@ -423,8 +437,8 @@ public partial class ScenarioWindowViewModel
             }
             if (draft.Entry is not null && text == draft.Text) return true;
             var binding = (WccMusicScheduleSourceBinding)draft.Binding;
-            var recipe = EventRecipe(draft, text) with { GraphSeed = graphSeed, PreviousGraphSeed = previousGraphSeed };
-            if (EventTokenDefinitionProblem(draft, text) is { } helperProblem)
+            var recipe = EventRecipe(draft, text, raw: graphSeed is null) with { GraphSeed = graphSeed, PreviousGraphSeed = previousGraphSeed };
+            if (!recipe.IsRawText && EventTokenDefinitionProblem(draft, text) is { } helperProblem)
             {
                 Status = helperProblem;
                 return false;
@@ -465,7 +479,7 @@ public partial class ScenarioWindowViewModel
         List<WccScenarioEventDraft> next, string? preferred)
     {
         var startingVersion = _eventDraftVersion;
-        var definitions = GetWccMusicScheduleDefinitions(EventDefinitionNames(next), fresh: true).ToArray();
+        var definitions = CheckedEventDefinitions(next);
         bool IsOpeningTokenCurrent()
         {
             var problem = startingVersion != _eventDraftVersion
@@ -475,10 +489,9 @@ public partial class ScenarioWindowViewModel
             Status = problem; return false;
         }
         if (!IsOpeningTokenCurrent()) return false;
-        if (!IsOpeningTokenCurrent()) return false;
         WccFieldEditSession.Invalidate();
         if (!IsOpeningTokenCurrent()) return false;
-        var currentDefinitions = GetWccMusicScheduleDefinitions(EventDefinitionNames(next), fresh: true);
+        var currentDefinitions = CheckedEventDefinitions(next);
         if (DefinitionSignature(definitions) != DefinitionSignature(currentDefinitions) ||
             definitions.Any(definition => !currentDefinitions.Any(current => current == definition)))
         {
@@ -488,7 +501,7 @@ public partial class ScenarioWindowViewModel
         if (!IsOpeningTokenCurrent()) return false;
         _eventSourceBinding = next.Count == 0 ? null : binding;
         _eventDrafts = next.AsReadOnly();
-        _eventDraftDefinitions = Array.AsReadOnly(definitions);
+        _eventDraftDefinitions = definitions;
         _eventDraftVersion++;
         var version = _eventDraftVersion;
         RefreshWccEventDraftPreview(preferred);
@@ -499,9 +512,16 @@ public partial class ScenarioWindowViewModel
 
     private string? EventTokenDefinitionProblem(WccEventEditDraft token, string? proposedText = null)
     {
-        var fresh = GetWccMusicScheduleDefinitions(EventDefinitionNames(_eventDrafts)
-            .Concat(WmlMacroInvocationSyntaxScanner.Scan(proposedText ?? "").Select(invocation => invocation.Name)), fresh: true);
-        return token.Definitions.Any(definition => !fresh.Any(current =>
+        var names = WmlMacroInvocationSyntaxScanner.Scan(token.Text).Select(call => call.Name)
+            .Concat(WmlMacroInvocationSyntaxScanner.Scan(proposedText ?? "").Select(call => call.Name));
+        var fresh = GetWccMusicScheduleDefinitionsCore(names, fresh: true, includeInitialSettingsNames: false);
+        var needed = new HashSet<string>(names, StringComparer.Ordinal);
+        var pending = new Queue<string>(needed);
+        while (pending.TryDequeue(out var name))
+            foreach (var definition in token.Definitions.Where(definition => definition.Name == name))
+                foreach (var nested in WmlMacroInvocationSyntaxScanner.Scan(definition.RawText))
+                    if (needed.Add(nested.Name)) pending.Enqueue(nested.Name);
+        return token.Definitions.Where(definition => needed.Contains(definition.Name)).Any(definition => !fresh.Any(current =>
             DefinitionSignature([current]) == DefinitionSignature([definition]) && current.SourceStartLine == definition.SourceStartLine))
             ? "An event helper definition changed while the editor was open. Reopen it; existing drafts are retained." : null;
     }
@@ -553,7 +573,8 @@ public partial class ScenarioWindowViewModel
             doc.BlockSpan.StartIndex == binding.Range.StartOffset);
         if (document is null) return;
         var raw = candidate.Substring(document.BlockSpan.StartIndex, document.BlockSpan.EndIndexExclusive - document.BlockSpan.StartIndex);
-        var effective = _effectiveDocumentProjector.Project(raw, _evaluationContext, _eventDraftDefinitions,
+        var previewDefinitions = GetWccMusicScheduleDefinitions(EventDefinitionNames(_eventDrafts));
+        var effective = _effectiveDocumentProjector.Project(raw, _evaluationContext, previewDefinitions,
             _macroDefinitionResolver, new WmlMacroExpansionOptions());
         var events = SeparateInitialMusicEvents(_eventProjectionBuilder.Build(document, effective));
         var spatial = _spatialProjectionBuilder.Build(document, effective);
@@ -684,8 +705,14 @@ public partial class ScenarioWindowViewModel
         .SelectMany(draft => WmlMacroInvocationSyntaxScanner.Scan((draft.Recipe.EventText ?? "") + "\n" + (draft.Recipe.Target?.Text ?? "")))
         .Select(invocation => invocation.Name).Distinct(StringComparer.Ordinal);
 
+    private IReadOnlyList<WmlMacroExpansionDefinition> CheckedEventDefinitions(IEnumerable<WccScenarioEventDraft> drafts)
+    {
+        var names = EventDraftMacroNames(drafts.Where(draft => !draft.Recipe.IsRawText)).ToArray();
+        return names.Length == 0 ? [] : GetWccMusicScheduleDefinitionsCore(names, fresh: true, includeInitialSettingsNames: false);
+    }
+
     private string? CheckEventDefinitions() => DefinitionSignature(_eventDraftDefinitions) ==
-        DefinitionSignature(GetWccMusicScheduleDefinitions(EventDefinitionNames(_eventDrafts), fresh: true)) ? null :
+        DefinitionSignature(CheckedEventDefinitions(_eventDrafts)) ? null :
         "A captured event definition changed. Event drafts are retained; refresh their source before Save.";
 
     internal bool IsCurrentWccEventContribution(WccEventDraftContribution contribution)
@@ -717,8 +744,7 @@ public partial class ScenarioWindowViewModel
             if (IsWccInlineSaveBusy || !_eventDrafts.Any(draft => draft.Identity == identity)) return;
             _eventDrafts = Array.AsReadOnly(_eventDrafts.Where(draft => draft.Identity != identity).ToArray());
             if (!HasWccEventDrafts) _eventSourceBinding = null;
-            var needed = EventDefinitionNames(_eventDrafts).Concat(new[] { "SCENARIO_MUSIC", "INTRO_AND_SCENARIO_MUSIC",
-                "EXTRA_SCENARIO_MUSIC", "LET_INTRO_MUSIC_FINISH" }).ToHashSet(StringComparer.Ordinal);
+            var needed = EventDraftMacroNames(_eventDrafts.Where(draft => !draft.Recipe.IsRawText)).ToHashSet(StringComparer.Ordinal);
             var queue = new Queue<string>(needed);
             while (queue.TryDequeue(out var name))
                 foreach (var helper in _eventDraftDefinitions.Where(definition => definition.Name == name)

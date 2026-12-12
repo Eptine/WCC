@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.ExceptionServices;
 using System.Threading;
+using System.Threading.Tasks;
 using Wcc.Core.Scenarios;
 using Wcc.Core.Projects;
 using Wcc.Core.Wml;
@@ -20,6 +21,8 @@ public sealed class WccScenarioStoryEditingSession : IDisposable
     private readonly Func<string, string?>? _pendingScenarioTitle;
     private readonly SynchronizationContext? _ownerContext = SynchronizationContext.Current;
     private bool _disposed;
+    private IReadOnlyDictionary<string, WccImageResourceDisplayTicket?>? _capturedImageResourceTickets;
+    private readonly Dictionary<string, WccImageResourceDisplayTicket> _boundImageResourceTickets = new(StringComparer.Ordinal);
 
     internal WccScenarioStoryEditingSession(WccScenarioStorySnapshot snapshot, WccScenarioStoryEdit? pendingEdit,
         WmlEvaluationContext context, string projectRootPath, string scenarioTitle, string? sourceTextDomain, string? sourceInstallPath,
@@ -60,6 +63,42 @@ public sealed class WccScenarioStoryEditingSession : IDisposable
     public string? RuntimeInstallPath { get; }
     public string ProfileIdentity { get; }
     public WccStoryAudioCatalog? AudioCatalog { get; }
+    // Null is an explicit legacy session. A supplied map, including null or
+    // missing entries, requires captured resources and can never borrow Core.
+    internal IReadOnlyDictionary<string, WccImageResourceDisplayTicket?>? CapturedImageResourceTickets
+    {
+        get => _capturedImageResourceTickets;
+        init => _capturedImageResourceTickets = value is null ? null
+            : new System.Collections.ObjectModel.ReadOnlyDictionary<string, WccImageResourceDisplayTicket?>(
+                value.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal));
+    }
+
+    /// <summary>
+    /// Capture on the owner, then check the returned ticket's IsCurrent before
+    /// work and after awaiting it. Its Resolve delegate uses frozen facts only.
+    /// </summary>
+    internal WccImageResourceDisplayTicket CaptureImageResourceTicket(string define) => OnOwner(() =>
+    {
+        ArgumentNullException.ThrowIfNull(define);
+        if (_boundImageResourceTickets.TryGetValue(define, out var existing)) return existing;
+        var contexts = Snapshot.Contexts.Where(context => context.Define == define).Take(2).ToArray();
+        WccImageResourceDisplayTicket ticket;
+        if (contexts.Length != 1)
+            ticket = WccImageResourceDisplayTicket.Captured("unavailable-story-context", null,
+                unavailableReason: "Choose one declared Story context before resolving its images.");
+        else if (_capturedImageResourceTickets is null)
+            ticket = WccImageResourceDisplayTicket.Legacy(contexts[0].SemanticKey, SourcePath, SourceInstallPath);
+        else if (_capturedImageResourceTickets.TryGetValue(define, out var captured) && captured is not null &&
+                 captured.RequiresCapturedResources && captured.ContextSemanticKey == contexts[0].SemanticKey)
+            ticket = captured;
+        else
+            ticket = WccImageResourceDisplayTicket.Captured(contexts[0].SemanticKey, null,
+                unavailableReason: "The exact captured Story image context is unavailable for this difficulty. Reopen Story after context preparation finishes.");
+        var bound = ticket.WithCurrentGuard(() => !_disposed && _currentProblem() is null);
+        _boundImageResourceTickets.Add(define, bound);
+        return bound;
+    });
+
     public string? CurrentProblem => OnOwner(() => _disposed
         ? "The Story window has closed. Reopen it before applying changes." : _currentProblem());
     public bool IsCurrent => CurrentProblem is null;
@@ -132,6 +171,33 @@ public partial class ScenarioWindowViewModel
         _sourceEvaluationPlan is not null && (_storySourceBinding is null || StoryBindingProblem(_storySourceBinding) is null) &&
         (_storyMenuBinding ?? CaptureStoryMenuBinding()) is not null;
 
+    public async Task<WccScenarioStoryEditingSession?> OpenWccStoryEditingSessionAsync(Func<bool>? hostIsCurrent = null,
+        CancellationToken cancellationToken = default)
+    {
+        long host, display;
+        CancellationTokenSource waiting;
+        lock (_wccInitialFieldRefreshGate)
+        {
+            if (!CanOpenWccStoryEditing || hostIsCurrent?.Invoke() == false) return null;
+            host = _sourceHostGeneration;
+            display = _staticInitialValuesGeneration;
+            waiting = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken,
+                _staticInitialValuesCancellation?.Token ?? CancellationToken.None);
+        }
+        // The Story window takes one snapshot for every difficulty when it opens.
+        using (waiting)
+        {
+            try { await WaitForScenarioUiLoadingAsync(waiting.Token); }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && waiting.IsCancellationRequested) { return null; }
+        }
+        lock (_wccInitialFieldRefreshGate)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return host == _sourceHostGeneration && display == _staticInitialValuesGeneration
+                ? BeginWccStoryEditingSession(hostIsCurrent) : null;
+        }
+    }
+
     public WccScenarioStoryEditingSession? BeginWccStoryEditingSession(Func<bool>? hostIsCurrent = null)
     {
         lock (_wccInitialFieldRefreshGate)
@@ -185,7 +251,12 @@ public partial class ScenarioWindowViewModel
                     _macroLibrarySnapshot is { } library && _staticRootRevisionSelection is { } root
                         ? new WccStoryAudioCatalog(library, GetInitialMusicPickerRevisions(library), root.RootRevisionId,
                             define => (define ?? currentDefine) is { } selected && audioScopes.TryGetValue(selected, out var audio) ? audio : null) : null,
-                    titleCapture.Titles, define => GetPendingStoryScenarioTitle(titleCapture, define));
+                    titleCapture.Titles, define => GetPendingStoryScenarioTitle(titleCapture, define))
+                {
+                    CapturedImageResourceTickets = snapshot.Contexts.ToDictionary(context => context.Define,
+                        context => audioScopes.GetValueOrDefault(context.Define)?.CaptureImageResourceTicket(context.SemanticKey),
+                        StringComparer.Ordinal)
+                };
             }
             catch (Exception exception) when (exception is ArgumentException or InvalidOperationException)
             { Status = exception.Message; return null; }

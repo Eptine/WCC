@@ -61,7 +61,7 @@ public static partial class WccUnitTypeMaterializationPlanner
         WmlStaticSourceRange Range(WmlProjectionNode node)
         {
             var start = structure.Lines[node.StartLine].StartOffset;
-            var end = structure.Lines[node.EndLineExclusive - 1].ContentEndOffset;
+            var end = node.GetContentEndOffset(structure);
             return new(source, start, end - start);
         }
         var wrapper = Range(units); var entryRange = Range(entry);

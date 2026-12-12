@@ -1,4 +1,5 @@
 using Wcc.Core.Campaigns;
+using Wcc.Core.Instrumentation;
 using Wcc.Core.References;
 using Wcc.Core.Wml;
 
@@ -122,6 +123,7 @@ public sealed partial class WccLibraryUnitPreviewPlan
             cursor += segment.Text.Length;
         }
         if (cursor != evaluation.Text.Length) return Unavailable();
+        if (HasTrailingBinaryPaths(cancellationToken)) return CreateMainImageResourceContext(cancellationToken);
         var resourceEvaluation = new WmlStaticEvaluationResult(evaluation.Text, segments, evaluation.Diagnostics,
             evaluation.Sources.Append(_main).Distinct(), evaluation.Includes, evaluation.IsComplete, evaluation.Invocations)
         { OutputLimitExceeded = evaluation.OutputLimitExceeded, SourceContext = evaluation.SourceContext, SourceEntry = evaluation.SourceEntry,
@@ -161,13 +163,23 @@ public sealed partial class WccLibraryUnitPreviewPlan
         return TryCreateCore(capture, packageRoot, selectedPaths, targetCompatibility, cancellationToken);
     }
 
+    /// <summary>Read-only unit catalog registration for an explicitly identified era.
+    /// This is the engine's MULTIPLAYER definition pass, not multiplayer gameplay or
+    /// a campaign editing context. The ordinary singleplayer planner is unchanged.</summary>
+    public static WccLibraryUnitPreviewPlan? TryCreateEraDefinitions(WccStaticSourceCaptureResult capture,
+        string packageRoot, IReadOnlyList<string> selectedPaths, string? targetCompatibility = null,
+        CancellationToken cancellationToken = default)
+        => TryCreateCore(capture, packageRoot, selectedPaths, targetCompatibility, cancellationToken, eraDefinitions: true);
+
     private static WccLibraryUnitPreviewPlan? TryCreateCore(WccStaticSourceCaptureResult capture,
         string packageRoot, IReadOnlyList<string> selectedPaths, string? targetCompatibility,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool eraDefinitions = false)
     {
+        using var planMeasurement = WccResolverPerformance.Measure("library.plan.total", eraDefinitions ? "era" : "campaign");
         ArgumentNullException.ThrowIfNull(capture);
         cancellationToken.ThrowIfCancellationRequested();
         if (!capture.IsCaptureComplete || string.IsNullOrWhiteSpace(packageRoot) || selectedPaths.Count is 0 or > MaximumBatchFiles) return null;
+        WccResolverPerformance.Count("library.plan.requested-files", selectedPaths.Count);
         string root;
         var selectedPathSet = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         try
@@ -199,12 +211,24 @@ public sealed partial class WccLibraryUnitPreviewPlan
         var menuCapture = new WccStaticSourceCaptureResult(main, capture.PreludeSources, capture.Sources,
             capture.IncludeResolver, capture.Diagnostics, capture.CoreVersion,
             capture.CoreUnitPreludeSources, capture.HasCompleteCoreUnitPrelude);
-        var catalog = WccCampaignEntryCatalog.Project(menuCapture, cancellationToken: cancellationToken);
+        WccCampaignEntryCatalogProjection catalog;
+        using (WccResolverPerformance.Measure("library.plan.menu"))
+            catalog = WccCampaignEntryCatalog.Project(menuCapture, cancellationToken: cancellationToken);
         var entry = catalog.Entries.FirstOrDefault(item => item.IsContextComplete && item.Plan?.Contexts.Count > 0);
-        if (!catalog.Menu.IsComplete || entry?.Plan is not { } campaignPlan) return null;
-        var first = campaignPlan.Contexts[0];
-        var context = new WmlEvaluationContext(first.CampaignDefine, first.DifficultyDefine, first.DefinedSymbols,
-            targetCompatibility ?? first.TargetCompatibility);
+        if (!catalog.Menu.IsComplete) return null;
+        WmlEvaluationContext context;
+        if (eraDefinitions)
+        {
+            if (catalog.Entries.Count != 0 || blocks.Any(block => block.Depth == 0 && block.Name == "campaign")) return null;
+            context = new(additionalDefines: ["MULTIPLAYER"], targetCompatibility: targetCompatibility);
+        }
+        else
+        {
+            if (entry?.Plan is not { } campaignPlan) return null;
+            var first = campaignPlan.Contexts[0];
+            context = new(first.CampaignDefine, first.DifficultyDefine, first.DefinedSymbols,
+                targetCompatibility ?? first.TargetCompatibility);
+        }
         var undefined = catalog.Entries.SelectMany(item => item.Plan?.Difficulties.Select(difficulty => difficulty.Define) ?? [])
             .Concat(catalog.Entries.Select(item => item.Plan?.CampaignDefine).OfType<string>())
             .Concat(["EDITOR", "MULTIPLAYER"]).Where(symbol => !context.DefinedSymbols.Contains(symbol))
@@ -250,7 +274,10 @@ public sealed partial class WccLibraryUnitPreviewPlan
             // sibling unit merely to test that branch. Later scenarios are absent.
             var probe = new WmlStaticSource(previewPath, Prefix("{" + markerInclude + "}"), false);
             var resolutionProbe = new RegistrationProbeResolver(capture.IncludeResolver, probe, markerInclude, marker);
-            var evaluated = new WmlStaticEvaluator().Evaluate(new(probe, context,
+            WmlStaticEvaluationResult evaluated;
+            WccResolverPerformance.Count("library.plan.registration-probes");
+            using (WccResolverPerformance.Measure("library.plan.registration-probe"))
+                evaluated = new WmlStaticEvaluator().Evaluate(new(probe, context,
                 new[] { environment!.DefinitionsSource }.Concat(capture.PreludeSources).ToArray(), undefined,
                 IsInitialEnvironmentComplete: true, IncludeResolver: resolutionProbe,
                 Limits: WmlStaticEvaluationLimits.Campaign), cancellationToken);
@@ -262,10 +289,11 @@ public sealed partial class WccLibraryUnitPreviewPlan
             var preview = new WmlStaticSource(previewPath, Prefix(replacement), false);
             var slices = new PrefixSlice[] { new(0, 0, match.StartOffset),
                 new(match.StartOffset + replacement.Length, match.EndOffsetExclusive, block.End - match.EndOffsetExclusive) };
-            var notice =
-                "Library preview uses the first supported campaign entry (" + (entry.CampaignId ?? entry.Name) +
-                ") and its first declared preprocessor context (" + context.DisplayName +
-                "). Other contexts are not evaluated. The source is unchanged.";
+            var notice = eraDefinitions
+                ? "Package references were inspected in this era's MULTIPLAYER context. Unit selectors show the chosen source branches."
+                : "Package references were inspected in " + (entry!.CampaignId ?? entry.Name) + " (" + context.DisplayName +
+                    "). Unit selectors show the chosen source branches.";
+            WccResolverPerformance.Count("library.plan.successes");
             return registeredSources.Length == 1
                 ? new(preview, context, undefined, notice, capture, main, registeredSources[0], environment.DefinitionsSource, slices)
                 : new(preview, context, undefined, notice, capture, main, registeredSources, environment.DefinitionsSource, slices);

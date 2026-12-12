@@ -44,7 +44,7 @@ public sealed class WmlFormattingCheckModule : IWmlCheckModule
                     "Tag order, interior spacing, value payloads and original line endings are retained.";
                 diagnostics.Add(new("WML-F001", Id, WmlCheckSeverity.Information, WmlCheckConfidence.Proven,
                     document.Locate(start, end - start), "Whitespace differs from WML house style.",
-                    details));
+                    details) { SuggestedWhitespaceChanges = group.ToArray() });
             }
         }
     }

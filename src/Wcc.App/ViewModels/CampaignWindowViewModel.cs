@@ -19,17 +19,31 @@ public partial class CampaignWindowViewModel : ViewModelBase
 
     protected new bool SetField<T>(ref T field, T value, [CallerMemberName] string? propertyName = null)
     {
-        if (!IsSynchronizingUi && IsLegacyCampaignValue(propertyName) && !CanUseLegacyCampaignFields)
+        var userEdit = !IsSynchronizingUi || _notifyingSavedModelField;
+        var legacyEdit = userEdit && IsLegacyCampaignValue(propertyName);
+        var document = _project?.Campaign;
+        if (legacyEdit && !CanUseLegacyCampaignFields)
             return false;
         // Selecting an attached file changes the view. Its guarded open command
         // owns source navigation; list selection cannot revoke another editor.
         if (!EqualityComparer<T>.Default.Equals(field, value) && propertyName is not null &&
-            !IsSynchronizingUi &&
+            userEdit &&
             (propertyName.StartsWith("Campaign", StringComparison.Ordinal) ||
              propertyName.StartsWith("TextDomain", StringComparison.Ordinal) ||
              propertyName is nameof(LoadedPath)))
+        {
             SourceChanging?.Invoke();
-        return base.SetField(ref field, value, propertyName);
+            if (legacyEdit)
+            {
+                if (!ReferenceEquals(document, _project?.Campaign) || !CanUseLegacyCampaignFields) return false;
+                if (document is not null) RecordCampaignModelField(propertyName!, field as string, value as string);
+            }
+        }
+        if (!_hydratingSavedModelFields || userEdit || !IsLegacyCampaignValue(propertyName))
+            return base.SetField(ref field, value, propertyName);
+        _notifyingSavedModelField = true;
+        try { return base.SetField(ref field, value, propertyName); }
+        finally { _notifyingSavedModelField = false; }
     }
     private static bool IsLegacyCampaignValue(string? name) => name is nameof(TextDomainName) or nameof(TextDomainPath) or
         nameof(CampaignId) or nameof(CampaignNameWml) or nameof(CampaignAbbrevWml) or nameof(CampaignDefine) or
@@ -97,7 +111,10 @@ public partial class CampaignWindowViewModel : ViewModelBase
     public void NotifyDocumentChanged()
     {
         if (!IsReadOnly)
+        {
+            if (Volatile.Read(ref _savingCampaignModel) != 0) _campaignSaveCoordinator.InvalidateSession();
             EditVersion++;
+        }
     }
 
     public bool TextDomainNameIsEditable => IsEditable(_project?.Campaign?.TextDomain?.FieldStates, "name");
@@ -378,79 +395,35 @@ public partial class CampaignWindowViewModel : ViewModelBase
         if (!CanExportCurrentCampaignSource()) return null;
         if (UsesCampaignFieldEditing || _campaignHasRawSourceChanges) return GetCurrentMainSourceRawWml();
 
-        PushUiIntoModel();
-        return CampaignFileRenderer.RenderPatchedFile(_project.Campaign);
+        return RenderCampaignModelForExport(_project.Campaign);
     }
 
     public WccWorkingCopyTextSaveResult SaveCurrentWorkingCopyMainFile(string projectRoot)
     {
-        if (_project?.Campaign is null)
-        {
-            return new WccWorkingCopyTextSaveResult(
-                WccWorkingCopyTextSaveStatus.InvalidSource,
-                ErrorMessage: "No campaign main file is open.");
-        }
-
-        string? patched;
-        try
-        {
-            patched = RenderPatchedMainFile();
-        }
-        catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
-        {
-            return new WccWorkingCopyTextSaveResult(
-                WccWorkingCopyTextSaveStatus.RenderFailure,
-                _project.SourcePath,
-                ex.Message);
-        }
-
-        if (patched is null)
-        {
-            return new WccWorkingCopyTextSaveResult(
-                WccWorkingCopyTextSaveStatus.InvalidSource,
-                _project.SourcePath,
-                "The campaign main file could not be rendered.");
-        }
-
-        if (IsReadOnly || HasCampaignSourceDrafts || IsCampaignFieldSaveBusy)
-            return new(WccWorkingCopyTextSaveStatus.RenderFailure, _project.SourcePath, "Save checked campaign drafts through the collected Save command.");
-        var project = _project;
-        var document = project.Campaign;
-        var result = WccWorkingCopyCampaignFileSaver.Save(projectRoot, project, patched);
-        if (result.IsSuccess)
-        {
-            SourceChanging?.Invoke();
-            if (!ReferenceEquals(project, _project) || !ReferenceEquals(document, project.Campaign)) return result;
-            project.Campaign = CampaignImporter.ImportFromText(patched, project.SourcePath);
-            _campaignHasRawSourceChanges = false;
-            RunUiSync(RefreshLegacyCampaignFields);
-            CampaignSourceWasRebound();
-        }
-        return result;
+        if (HasAppliedCampaignRawEdit) return SaveAppliedCampaignRawFile(projectRoot);
+        if (HasCampaignSourceDrafts)
+            return new(WccWorkingCopyTextSaveStatus.RenderFailure, _project?.SourcePath, "Save checked campaign drafts through the collected Save command.");
+        return SaveCampaignModelFields(projectRoot, allowEdits: !UsesCampaignFieldEditing);
     }
+
+    internal Func<string, bool>? ExportDestinationAllowed { get; set; }
 
     public WccProjectExportResult? ExportProject(string outputDirectory)
     {
         if (_project is null)
             return null;
         if (!CanExportCurrentCampaignSource()) return null;
-        if (UsesCampaignFieldEditing || _campaignHasRawSourceChanges)
-        {
-            var source = GetCurrentMainSourceRawWml()!;
-            // Export the existing child assets without running the legacy main
-            // patcher over reviewed source. The real project and assets stay bound.
-            var childProject = new WccProject { Kind = _project.Kind, SourcePath = _project.SourcePath };
-            childProject.ProjectScenarioFiles.AddRange(_project.ProjectScenarioFiles);
-            childProject.ProjectUnitFiles.AddRange(_project.ProjectUnitFiles);
-            var result = WccProjectExporter.Export(childProject, outputDirectory);
-            var mainPath = System.IO.Path.Combine(outputDirectory, "_main.cfg");
-            System.IO.File.WriteAllText(mainPath, source);
-            result.WrittenFiles.Insert(0, mainPath);
-            return result;
-        }
-
-        PushUiIntoModel();
-        return WccProjectExporter.Export(_project, outputDirectory);
+        if (ExportDestinationAllowed?.Invoke(outputDirectory) == false) return null;
+        var project = _project;
+        if (RenderPatchedMainFile() is not { } source || !ReferenceEquals(project, _project)) return null;
+        var childProject = new WccProject { Kind = project.Kind, SourcePath = project.SourcePath };
+        childProject.ProjectScenarioFiles.AddRange(project.ProjectScenarioFiles);
+        childProject.ProjectUnitFiles.AddRange(project.ProjectUnitFiles);
+        var result = WccProjectExporter.Export(childProject, outputDirectory);
+        var mainPath = System.IO.Path.Combine(outputDirectory, "_main.cfg");
+        System.IO.File.WriteAllText(mainPath, source);
+        result.WrittenFiles.Insert(0, mainPath);
+        return result;
     }
 
     public void AddScenarioFile(string path, string text)
@@ -551,11 +524,10 @@ public partial class CampaignWindowViewModel : ViewModelBase
         if (IsReadOnly || _project is null || SelectedScenarioFile is null)
             return;
 
-        PushUiIntoModel();
-
-        if (WccProjectEditor.SetCampaignFirstScenarioFromScenarioFile(_project, SelectedScenarioFile.InternalId))
+        if (_project.ProjectScenarioFiles.Contains(SelectedScenarioFile.Asset) &&
+            WccProjectEditor.GetPrimaryScenarioId(SelectedScenarioFile.Asset) is { } id && !string.IsNullOrWhiteSpace(id))
         {
-            CampaignFirstScenario = _project.Campaign?.Campaign.FirstScenario;
+            CampaignFirstScenario = id;
             Status = "Set selected scenario as first_scenario.";
         }
     }
@@ -683,38 +655,43 @@ public partial class CampaignWindowViewModel : ViewModelBase
         SelectedUnitFile = UnitFiles.Count > 0 ? UnitFiles[0] : null;
     }
 
-    private void PushUiIntoModel()
+    private string? RenderCampaignModelForExport(CampaignDocument document)
     {
-        if (!CanUseLegacyCampaignFields) return;
+        if (!CanUseLegacyCampaignFields) return CampaignFileRenderer.RenderPatchedFile(document);
         SourceChanging?.Invoke();
-        if (_project?.Campaign is null)
-            return;
-
-        if (_project.Campaign.TextDomain is not null)
+        if (!ReferenceEquals(document, _project?.Campaign)) return null;
+        // Save As may render mutable fragments. Work on detached scalar values so
+        // exporting cannot change what the next checked in-place Save observes.
+        var current = document.Campaign;
+        var campaign = new CampaignDefinition
         {
-            if (TextDomainNameIsEditable)
-                _project.Campaign.TextDomain.Name = TextDomainName;
-
-            if (TextDomainPathIsEditable)
-                _project.Campaign.TextDomain.Path = TextDomainPath;
+            Id = CampaignIdIsEditable ? CampaignId : current.Id,
+            NameWml = CampaignNameIsEditable ? CampaignNameWml : current.NameWml,
+            AbbrevWml = CampaignAbbrevIsEditable ? CampaignAbbrevWml : current.AbbrevWml,
+            Define = CampaignDefineIsEditable ? CampaignDefine : current.Define,
+            FirstScenario = CampaignFirstScenarioIsEditable ? CampaignFirstScenario : current.FirstScenario,
+            Icon = CampaignIconIsEditable ? CampaignIcon : current.Icon,
+            Image = CampaignImageIsEditable ? CampaignImage : current.Image,
+            Background = CampaignBackgroundIsEditable ? CampaignBackground : current.Background,
+            Year = CampaignYearIsEditable ? CampaignYear : current.Year,
+            DescriptionWml = CampaignDescriptionIsEditable ? CampaignDescriptionWml : current.DescriptionWml,
+            Rank = CampaignRankIsEditable && int.TryParse(CampaignRank, NumberStyles.Integer, CultureInfo.InvariantCulture, out var rank)
+                ? rank : current.Rank
+        };
+        foreach (var state in current.FieldStates) campaign.FieldStates.Add(state.Key, state.Value);
+        CampaignTextDomain? textDomain = null;
+        if (document.TextDomain is { } original)
+        {
+            textDomain = new() { Name = TextDomainNameIsEditable ? TextDomainName : original.Name,
+                Path = TextDomainPathIsEditable ? TextDomainPath : original.Path };
+            foreach (var state in original.FieldStates) textDomain.FieldStates.Add(state.Key, state.Value);
         }
-
-        var c = _project.Campaign.Campaign;
-
-        if (CampaignIdIsEditable) c.Id = CampaignId;
-        if (CampaignNameIsEditable) c.NameWml = CampaignNameWml;
-        if (CampaignAbbrevIsEditable) c.AbbrevWml = CampaignAbbrevWml;
-        if (CampaignDefineIsEditable) c.Define = CampaignDefine;
-        if (CampaignFirstScenarioIsEditable) c.FirstScenario = CampaignFirstScenario;
-        if (CampaignIconIsEditable) c.Icon = CampaignIcon;
-        if (CampaignImageIsEditable) c.Image = CampaignImage;
-        if (CampaignBackgroundIsEditable) c.Background = CampaignBackground;
-        if (CampaignYearIsEditable) c.Year = CampaignYear;
-        if (CampaignDescriptionIsEditable) c.DescriptionWml = CampaignDescriptionWml;
-
-        if (CampaignRankIsEditable &&
-            int.TryParse(CampaignRank, NumberStyles.Integer, CultureInfo.InvariantCulture, out var rank))
-            c.Rank = rank;
+        return CampaignFileRenderer.RenderPatchedFile(new CampaignDocument
+        {
+            OriginalText = document.OriginalText, Campaign = campaign, CampaignBlockSpan = document.CampaignBlockSpan,
+            CampaignEditableBlock = document.CampaignEditableBlock, TextDomain = textDomain,
+            TextDomainBlockSpan = document.TextDomainBlockSpan, TextDomainEditableBlock = document.TextDomainEditableBlock
+        });
     }
     private bool IsEditable(IReadOnlyDictionary<string, WmlFieldSafetyState>? states, string key)
     {

@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using Wcc.Core.Macros;
 
 namespace Wcc.Core.Library;
@@ -6,8 +7,18 @@ namespace Wcc.Core.Library;
 /// Adapts lightweight package entities to the macro-purpose classifier. Raw definition
 /// bodies remain on disk and are loaded separately when an editor or inspector needs them.
 /// </summary>
-public static class WccLibraryMacroCatalogProjection
+public static partial class WccLibraryMacroCatalogProjection
 {
+    /// <summary>Detached, immutable macro-purpose facts for a picker revision scope.</summary>
+    public static FrozenDictionary<string, WccMacroPurposeKind> BuildPurposeMap(
+        WccLibrarySnapshot snapshot,
+        IReadOnlySet<WccPackageRevisionId>? visibleRevisionIds = null)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        var scope = MacroPurposeScope.Copy(visibleRevisionIds);
+        return PurposeMaps.GetValue(snapshot, static _ => new MacroPurposeMapCache()).Get(snapshot, scope);
+    }
+
     public static IReadOnlyList<WccMacroCatalogEntry> Build(
         WccLibrarySnapshot snapshot,
         IReadOnlySet<WccPackageRevisionId>? visibleRevisionIds = null)

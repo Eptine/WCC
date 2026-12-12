@@ -46,14 +46,17 @@ public partial class ValidatedRawCodeEditorWindow : Window
         string descriptionText,
         Func<string, string?> validate,
         Action<string> onSave)
-        : this()
-    {
-        Title = title;
-        _document = new WmlEditorDocumentViewModel(title, initialText,
+        : this(new WmlEditorDocumentViewModel(title, initialText,
             onSave ?? throw new ArgumentNullException(nameof(onSave)), descriptionText: descriptionText,
             validate: validate ?? throw new ArgumentNullException(nameof(validate)),
-            closePolicy: WmlEditorClosePolicy.ExplicitApply);
-        DataContext = _document;
+            closePolicy: WmlEditorClosePolicy.ExplicitApply))
+    {
+    }
+
+    internal ValidatedRawCodeEditorWindow(WmlEditorDocumentViewModel document) : this()
+    {
+        Title = document.Title;
+        DataContext = _document = document;
     }
 
     private void SaveClicked(object? sender, RoutedEventArgs e)

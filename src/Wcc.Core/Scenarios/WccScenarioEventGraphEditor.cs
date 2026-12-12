@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.Globalization;
+using Wcc.Core.Campaigns;
 using Wcc.Core.Wml;
 
 namespace Wcc.Core.Scenarios;
@@ -123,7 +124,7 @@ public static class WccScenarioEventGraphEditor
         WmlStaticScalarOwner owner)
     {
         ArgumentNullException.ThrowIfNull(projection); ArgumentNullException.ThrowIfNull(owner);
-        if (projection.SourceEvaluation is not { IsComplete: true } evaluation ||
+        if (projection.SourceEvaluation is not { } evaluation || !(evaluation.IsComplete || projection.HasOnlyLocalInvocationFailures) ||
             !projection.Owners.Any(current => ReferenceEquals(current, owner)) ||
             owner.TagName != "event" || owner.IsAmended || owner.HasUnresolvedContributions ||
             owner.DirectChildren.Count > MaximumMessages + 1 ||
@@ -133,6 +134,10 @@ public static class WccScenarioEventGraphEditor
             last + closing.Length - first > MaximumEventCharacters)
             return RefusedCapture("The evaluated event needs its exact complete captured projection and bounded output occurrence.");
         var end = last + closing.Length;
+        if (projection.HasOnlyLocalInvocationFailures && evaluation.Segments.Any(segment =>
+                segment.LocalInvocationResidual is not null && segment.OutputOffset < end &&
+                segment.OutputOffset + segment.Text.Length > first))
+            return RefusedCapture("An unresolved invocation belongs to this event.");
         var masks = new List<(int Start, int Length)>();
         foreach (var unit in owner.DirectChildren.Where(child => child.TagName == "unit"))
         {
@@ -316,7 +321,7 @@ public static class WccScenarioEventGraphEditor
                 field.WinningContribution is not { AssignmentOrigin: { } assignment, ValueMappingIsExact: true } contribution ||
                 contribution.CompositeAssignmentKeys.Count != 0 || field.ValueText is null ||
                 !(owner.TagName == "message" && (key is "message" or "caption")
-                    ? WccWmlPlainTextCodec.TryReadLiteral(field.ValueText, out _, out _)
+                    ? WccWmlPlainTextCodec.TryReadAuthoringLiteral(field.ValueText, out _, out _)
                     : WccScenarioFieldValueCodec.IsSupportedLiteralWml(field.ValueText)))
                 throw new InvalidOperationException("Additional, repeated, composite or dynamic field '" + key + "' retains RAW editing.");
             fields.Add(key, new(field.ValueText, contribution.ValueOutputOffset, contribution.ValueOutputLength, assignment.StartOffset, assignment.Length));
@@ -388,12 +393,19 @@ public static class WccScenarioEventGraphEditor
         if (action.Kind == WccScenarioEventActionKind.Message)
         {
             if (action.Speaker != original.Speaker) SetField(patches, node, "speaker", EncodeSpeaker(action.Speaker!), indent, seed.Newline);
-            if (action.Text != original.Text || action.TranslateText != original.TranslateText)
-                SetField(patches, node, "message", EncodeText(action.Text!, action.TranslateText, node.Fields["message"].RawValue, seed.Newline), indent, seed.Newline);
-            if (action.Caption != original.Caption || action.TranslateCaption != original.TranslateCaption && action.Caption is not null)
+            if (NormalizeNewlines(action.Text) != NormalizeNewlines(original.Text) || action.TranslateText != original.TranslateText)
+                SetText("message", action.Text!, action.TranslateText);
+            if (NormalizeNewlines(action.Caption) != NormalizeNewlines(original.Caption) || action.TranslateCaption != original.TranslateCaption && action.Caption is not null)
             {
                 if (action.Caption is null) RemoveField(patches, node, "caption");
-                else SetField(patches, node, "caption", EncodeText(action.Caption, action.TranslateCaption, node.Fields.GetValueOrDefault("caption")?.RawValue, seed.Newline), indent, seed.Newline);
+                else SetText("caption", action.Caption, action.TranslateCaption);
+            }
+
+            void SetText(string key, string value, bool translated)
+            {
+                var field = node.Fields.GetValueOrDefault(key);
+                var newline = WccCampaignStructurePlanner.LineEndingAt(seed.OriginalText, field?.AssignmentStart ?? node.Start);
+                SetField(patches, node, key, EncodeText(value, translated, field?.RawValue, newline), indent, newline);
             }
         }
         else if (action.Kind == WccScenarioEventActionKind.MoveUnit)
@@ -833,9 +845,9 @@ public static class WccScenarioEventGraphEditor
         _ => throw new InvalidOperationException("Select a supported event trigger.")
     };
     private static string ResultText(WccScenarioEventResult result) => result == WccScenarioEventResult.Victory ? "victory" : "defeat";
-    private static string EncodeText(string text, bool translated, string? old, string newline) =>
+    internal static string EncodeText(string text, bool translated, string? old, string newline) =>
         WccWmlPlainTextCodec.EncodePlainText(text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n').Replace("\n", newline, StringComparison.Ordinal), translated, old);
-    private static string EncodeSpeaker(string value) => WccScenarioFieldValueCodec.EncodeLiteral(SpeakerDefinition, value);
+    internal static string EncodeSpeaker(string value) => WccScenarioFieldValueCodec.EncodeLiteral(SpeakerDefinition, value);
     private static string ReadLiteral(WccDialogueLiteralField field)
     {
         if (Translated(field.RawValue)) throw new InvalidOperationException("Identifiers, coordinates and trigger settings must be untranslated literals; use RAW.");
@@ -865,7 +877,7 @@ public static class WccScenarioEventGraphEditor
         SameMetadata(left, right) && left.Actions.Count == right.Actions.Count && left.Actions.Zip(right.Actions).All(pair =>
             (pair.First with { Unit = null }) == (pair.Second with { Unit = null }) &&
             WccScenarioUnitInstancePlanner.SameEventUnitSpec(pair.First.Unit, pair.Second.Unit)) && SameRegions(left, right);
-    private static bool SameGraphValues(WccScenarioEventGraph left, WccScenarioEventGraph right) =>
+    internal static bool SameGraphValues(WccScenarioEventGraph left, WccScenarioEventGraph right) =>
         SameMetadata(left, right) && left.Actions.Count == right.Actions.Count && left.Actions.Zip(right.Actions).All(pair =>
             NormalizeAction(pair.First) == NormalizeAction(pair.Second) &&
             WccScenarioUnitInstancePlanner.SameEventUnitSpec(pair.First.Unit, pair.Second.Unit)) && RegionShapes(left).SequenceEqual(RegionShapes(right), StringComparer.Ordinal);

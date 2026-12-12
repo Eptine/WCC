@@ -4,6 +4,9 @@ namespace Wcc.Core.Scenarios;
 
 internal static partial class WccScenarioFieldStaticReviewer
 {
+    internal static bool SameRegionSource(WmlStaticSource left, WmlStaticSource right) =>
+        ReferenceEquals(left, right) || PathComparer.Equals(left.Path, right.Path) && left.ContentHash == right.ContentHash;
+
     /// <summary>
     /// A bounded candidate filter for one immutable evaluation. Matching an
     /// origin or invocation source is necessary, never sufficient, for region
@@ -94,7 +97,7 @@ internal static partial class WccScenarioFieldStaticReviewer
             // sources. Literal membership applies its stricter rule afterwards.
             public bool Equals(WmlStaticSource? left, WmlStaticSource? right) =>
                 ReferenceEquals(left, right) || left is not null && right is not null
-                && PathComparer.Equals(left.Path, right.Path) && left.ContentHash == right.ContentHash;
+                && SameRegionSource(left, right);
 
             public int GetHashCode(WmlStaticSource source) =>
                 HashCode.Combine(PathComparer.GetHashCode(source.Path), StringComparer.Ordinal.GetHashCode(source.ContentHash));

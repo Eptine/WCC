@@ -1,3 +1,6 @@
+using System.Runtime.CompilerServices;
+using Wcc.Core.Instrumentation;
+
 namespace Wcc.Core.Wml.Checking;
 
 /// <summary>
@@ -7,6 +10,28 @@ namespace Wcc.Core.Wml.Checking;
 /// </summary>
 public sealed class WmlCheckResourceProjection
 {
+    // Only offsets into the immutable evaluated text are shared. Captures can
+    // have identical output and entirely different path owners and mappings.
+    private sealed class BinaryPathSyntax
+    {
+        private Pair[]? _roots;
+        private bool _inspected;
+
+        internal Pair[]? GetRoots(WmlCheckResourceProjection projection)
+        {
+            lock (this)
+            {
+                projection._cancellationToken.ThrowIfCancellationRequested();
+                if (_inspected) return _roots;
+                var roots = projection.ReadBinaryPathSyntax();
+                projection._cancellationToken.ThrowIfCancellationRequested();
+                _roots = roots;
+                _inspected = true;
+                return roots;
+            }
+        }
+    }
+    private static readonly ConditionalWeakTable<string, BinaryPathSyntax> BinaryPathSyntaxByText = new();
     private readonly WmlStaticEvaluationResult _evaluation;
     private readonly CancellationToken _cancellationToken;
     private readonly HashSet<WmlStaticSource> _sources;
@@ -17,16 +42,17 @@ public sealed class WmlCheckResourceProjection
     private Dictionary<string, Pair[]>? _amendmentPairs;
     private WmlEditorAnalysis? _analysis;
 
-    private WmlCheckResourceProjection(WmlStaticEvaluationResult evaluation,
-        WmlStaticScalarProjection projection, Func<string, bool> eligibleTag, CancellationToken cancellationToken)
+    internal WmlCheckResourceProjection(WmlStaticEvaluationResult evaluation,
+        WmlStaticScalarProjection projection, Func<WmlStaticScalarOwner, bool> eligibleOwner, CancellationToken cancellationToken)
     {
         _evaluation = evaluation;
         _cancellationToken = cancellationToken;
         _sources = evaluation.Sources.ToHashSet();
         _binaryOwners = projection.Owners.Where(owner => owner.TagName == "binary_path").ToArray();
-        _uncertainBinaryPathInventory = new(InspectBinaryPathInventory);
-        HasGlobalUncertainty = !evaluation.IsComplete || projection.Diagnostics.Count != 0;
-        Owners = Array.AsReadOnly(projection.Owners.Where(owner => eligibleTag(owner.TagName))
+        HasGlobalUncertainty = (!evaluation.IsComplete && !evaluation.HasOnlyLocalInvocationFailures) ||
+            projection.Diagnostics.Count != 0;
+        _uncertainBinaryPathInventory = new(() => InspectBinaryPathInventory(projection));
+        Owners = Array.AsReadOnly(projection.Owners.Where(eligibleOwner)
             .Select(owner => new WmlCheckResourceOwner(owner, HasGlobalUncertainty, () => Recover(owner),
                 key => ObserveAmendment(owner, key), key => ObserveOriginalField(owner, key) || ObserveAmendment(owner, key))).ToArray());
     }
@@ -48,7 +74,7 @@ public sealed class WmlCheckResourceProjection
         ArgumentNullException.ThrowIfNull(projection);
         ArgumentNullException.ThrowIfNull(eligibleTag);
         cancellationToken.ThrowIfCancellationRequested();
-        return new(evaluation, projection, eligibleTag, cancellationToken);
+        return new(evaluation, projection, owner => eligibleTag(owner.TagName), cancellationToken);
     }
 
     private WmlCheckResourceOwner.Recovery Recover(WmlStaticScalarOwner original)
@@ -114,27 +140,41 @@ public sealed class WmlCheckResourceProjection
         return false;
     }
 
-    private bool InspectBinaryPathInventory()
+    private bool InspectBinaryPathInventory(WmlStaticScalarProjection projection)
     {
         _cancellationToken.ThrowIfCancellationRequested();
+        if (_evaluation.HasOnlyLocalInvocationFailures)
+        {
+            // The projection has confined every rejected call to an owner or scalar.
+            // A compact catalog also proves it retained every binary_path before discarding units.
+            return HasGlobalUncertainty || !ReferenceEquals(projection.SourceEvaluation, _evaluation) ||
+                !(projection.HasCompleteOwnerInventory || projection.RetainsCatalogBinaryPaths) || _binaryOwners.Any(owner => owner.Parent is null &&
+                    (owner.IsAmended || !owner.OpeningOutputOffset.HasValue || !owner.ClosingOutputOffset.HasValue ||
+                     owner.HasUnresolvedDirectContents || owner.ResolveField("path").State != WmlStaticScalarResolutionState.Known));
+        }
         if (!_evaluation.IsComplete) return true;
-        var analysis = _analysis ??= WmlEditorAnalysis.Build(_evaluation.Text, _cancellationToken);
+        var roots = BinaryPathSyntaxByText.GetValue(_evaluation.Text, static _ => new()).GetRoots(this);
+        return roots is null || roots.Any(pair => !ProvesRootBinaryPath(pair));
+    }
+
+    private Pair[]? ReadBinaryPathSyntax()
+    {
+        WccResolverPerformance.Count("resource.binary-path-syntax-reads");
+        var analysis = _analysis ??= WmlEditorAnalysis.ReadResourceStructure(_evaluation.Text, _cancellationToken);
         if (analysis.TagOccurrences.Any(tag => !tag.IsComplete || tag.IsComputedName) ||
             analysis.InvocationRegions.Count != 0 ||
             analysis.Tokens.Any(token => token.Kind == WmlEditorTokenKind.Directive &&
                 !IsPreservedNonMutatingDirective(_evaluation.Text.AsSpan(token.StartOffset, token.Length))) ||
-            HasUnboundedPayloadOrUnlexedTag(analysis)) return true;
+            HasUnboundedPayloadOrUnlexedTag(analysis)) return null;
 
-        _pairs ??= BuildPairs();
-        _pairs.TryGetValue("binary_path", out var binaryPairs);
-        var rootPairs = binaryPairs?.Where(pair => pair.IsTopLevel).ToDictionary(pair => pair.Start) ?? [];
+        var roots = new List<Pair>();
         var ancestors = new List<WmlEditorTagOccurrence>();
         foreach (var tag in analysis.TagOccurrences)
         {
             _cancellationToken.ThrowIfCancellationRequested();
             if (tag.Name == "binary_path")
             {
-                if (tag.MatchingTagIndex is not { } partnerIndex) return true;
+                if (tag.MatchingTagIndex is not { } partnerIndex) return null;
                 if (!tag.IsClosing)
                 {
                     var closing = analysis.TagOccurrences[partnerIndex];
@@ -143,10 +183,11 @@ public sealed class WmlCheckResourceProjection
                     if (ancestors.Count != 0)
                     {
                         if (ancestors.Any(ancestor => ancestor.MatchingTagIndex is not { } ancestorPartner ||
-                            analysis.TagOccurrences[ancestorPartner].StartOffset < closing.StartOffset)) return true;
+                            analysis.TagOccurrences[ancestorPartner].StartOffset < closing.StartOffset)) return null;
                     }
-                    else if (_evaluation.Text[tag.StartOffset + 1] == '+' ||
-                        !rootPairs.TryGetValue(tag.StartOffset, out var pair) || !ProvesRootBinaryPath(pair)) return true;
+                    else if (IsAmendment(tag) || !closing.IsClosing ||
+                        closing.Name != tag.Name || closing.StartOffset <= tag.StartOffset) return null;
+                    else roots.Add(new(tag.StartOffset, closing.StartOffset + closing.Length, closing.StartOffset, true));
                 }
             }
             if (tag.IsClosing)
@@ -155,8 +196,11 @@ public sealed class WmlCheckResourceProjection
             }
             else ancestors.Add(tag);
         }
-        return false;
+        return roots.ToArray();
     }
+
+    private bool IsAmendment(WmlEditorTagOccurrence tag) =>
+        _evaluation.Text.AsSpan(tag.StartOffset + 1, tag.Length - 1).TrimStart().StartsWith("+", StringComparison.Ordinal);
 
     private static bool IsPreservedNonMutatingDirective(ReadOnlySpan<char> text)
     {
@@ -268,7 +312,7 @@ public sealed class WmlCheckResourceProjection
 
     private Dictionary<string, Pair[]> BuildPairs(bool amendments = false)
     {
-        var analysis = _analysis ??= WmlEditorAnalysis.Build(_evaluation.Text, _cancellationToken);
+        var analysis = _analysis ??= WmlEditorAnalysis.ReadResourceStructure(_evaluation.Text, _cancellationToken);
         var pairs = new Dictionary<string, List<Pair>>(StringComparer.Ordinal);
         var stack = new List<WmlEditorTagOccurrence>();
         foreach (var tag in analysis.TagOccurrences)
@@ -280,7 +324,7 @@ public sealed class WmlCheckResourceProjection
                 continue;
             }
             if (tag.IsComplete && !tag.IsComputedName && tag.MatchingTagIndex is { } partner &&
-                (_evaluation.Text[tag.StartOffset + 1] == '+') == amendments)
+                IsAmendment(tag) == amendments)
             {
                 var closing = analysis.TagOccurrences[partner];
                 if (closing.IsClosing && closing.IsComplete && !closing.IsComputedName && closing.Name == tag.Name &&

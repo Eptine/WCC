@@ -19,9 +19,9 @@ public partial class StoryEditorWindow
             var part = model.SelectedPart;
             var context = model.PreviewDefine;
             var value = define is null ? field.Text : field.Raw(define);
-            var resources = model.CaptureImageEditorResources();
-            return new ImageEditorFieldContext(model.Session.RuntimeInstallPath, resources,
-                () => ReferenceEquals(model, _vm) && model.Session.IsCurrent && ReferenceEquals(part, model.SelectedPart) &&
+            var resources = model.CapturePreviewImageResources(define ?? context);
+            return new ImageEditorFieldContext(model.Session.RuntimeInstallPath, resources.Resolve,
+                () => ReferenceEquals(model, _vm) && model.Session.IsCurrent && resources.IsCurrent && ReferenceEquals(part, model.SelectedPart) &&
                 context == model.PreviewDefine && field.CanEdit && (canEdit?.Invoke() ?? true) &&
                 value == (define is null ? field.Text : field.Raw(define)), true);
         }, () => true);

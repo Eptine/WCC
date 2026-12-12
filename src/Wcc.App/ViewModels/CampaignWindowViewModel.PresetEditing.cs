@@ -45,7 +45,7 @@ public partial class CampaignWindowViewModel
                 || _changingCampaignPresets || _changingCampaignScenarioCreation || _changingCampaignUnitTypeCreation
                 || _publishingCampaignStructure || _changingCampaignStructure || _publishingCampaignCredits || _changingCampaignCredits)
                 return "Wait for the current campaign update before editing a preset.";
-            if (_campaignHasRawSourceChanges || _collectedSaveRecoveryPending || _campaignFieldSession.Recovery is not null)
+            if (_campaignHasRawSourceChanges || _collectedSaveRecoveryPending)
                 return "Save RAW changes or finish source recovery before editing a preset.";
             if (_campaignProjectionBinding is not { } binding || !IsCurrentCampaignBinding(binding)
                 || !IsCurrentCampaignPresetPackageSource(_campaignPresetCatalog?.MainSource) || EffectiveCampaignPlan is null)
@@ -130,7 +130,7 @@ public partial class CampaignWindowViewModel
     }
 
     private bool PresetMutationPublicationReady() => !IsReadOnly && !IsCampaignUiLoading && !IsCampaignFieldSaveBusy
-        && !_campaignFieldSession.IsBusy && _campaignFieldSession.Recovery is null && !IsSynchronizingUi
+        && !IsSynchronizingUi
         && !_campaignHasRawSourceChanges && !_collectedSaveRecoveryPending && !_publishingCampaignProjection
         && !_changingCampaignScenarioCreation && !_changingCampaignUnitTypeCreation && !_publishingCampaignStructure
         && !_changingCampaignStructure && !_publishingCampaignCredits && !_changingCampaignCredits;
@@ -153,7 +153,7 @@ public partial class CampaignWindowViewModel
             _changingCampaignPresets = true;
             try
             {
-                _campaignFieldSession.Invalidate(); CollectedSaveAuthorityChanging?.Invoke();
+                _campaignSaveCoordinator.InvalidateSession(); CollectedSaveAuthorityChanging?.Invoke();
                 if (!current() || version != _campaignPresetDraftVersion)
                 { Status = "The shared preset form changed while staging. Reopen it; existing drafts remain."; return false; }
                 _campaignDraftBinding ??= binding;

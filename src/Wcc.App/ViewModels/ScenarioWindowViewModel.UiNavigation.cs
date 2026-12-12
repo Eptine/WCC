@@ -47,6 +47,7 @@ public partial class ScenarioWindowViewModel
     private bool _scenarioUiNavigationInitialized;
     private bool _isRefreshingScenarioUiNavigation;
     private bool _scenarioUiNavigationRefreshPending;
+    private int _publishedSection = -1;
     private int _musicDraftUiViewingDepth;
 
     private bool IsMusicDraftUiHydration(string propertyName) =>
@@ -128,6 +129,9 @@ public partial class ScenarioWindowViewModel
     public bool IsShowingInitialSettings => SelectedEditorSectionIndex == 0;
     public bool IsShowingInitialSides => SelectedEditorSectionIndex == 1;
     public bool IsShowingMapEvents => SelectedEditorSectionIndex == 2;
+    public ScenarioWindowViewModel? InitialSettingsContent => IsShowingInitialSettings ? this : null;
+    public ScenarioWindowViewModel? InitialSidesContent => IsShowingInitialSides ? this : null;
+    public ScenarioWindowViewModel? MapEventsContent => IsShowingMapEvents ? this : null;
 
     private void EnsureScenarioUiNavigation()
     {
@@ -195,7 +199,8 @@ public partial class ScenarioWindowViewModel
                             _scenarioUiSideTabs.Add(side, tab);
                             side.PropertyChanged += ScenarioUiSideChanged;
                         }
-                        tab.Refresh(side.DisplayNumber ?? "?", side.DisplayName,
+                        var header = side.DisplayNumber ?? (side.AuthoredDocument?.Side.SideNumber is { } authored ? $"{authored} (source)" : "?");
+                        tab.Refresh(header, side.DisplayName,
                             side.IsGenerated && side.EffectiveOwner is { } owner && !IsLiteralStaticOpening(owner));
                         desired.Add(tab);
                     }
@@ -212,9 +217,16 @@ public partial class ScenarioWindowViewModel
                     var selected = CurrentScenarioUiTab();
                     foreach (var tab in _scenarioUiTabs) tab.IsSelected = ReferenceEquals(tab, selected);
                     OnPropertyChanged(nameof(SelectedScenarioUiTab));
-                    OnPropertyChanged(nameof(IsShowingInitialSettings));
-                    OnPropertyChanged(nameof(IsShowingInitialSides));
-                    OnPropertyChanged(nameof(IsShowingMapEvents));
+                    if (_publishedSection != SelectedEditorSectionIndex)
+                    {
+                        _publishedSection = SelectedEditorSectionIndex;
+                        OnPropertyChanged(nameof(IsShowingInitialSettings));
+                        OnPropertyChanged(nameof(IsShowingInitialSides));
+                        OnPropertyChanged(nameof(IsShowingMapEvents));
+                        OnPropertyChanged(nameof(InitialSettingsContent));
+                        OnPropertyChanged(nameof(InitialSidesContent));
+                        OnPropertyChanged(nameof(MapEventsContent));
+                    }
                 }
                 while (_scenarioUiNavigationRefreshPending);
             }

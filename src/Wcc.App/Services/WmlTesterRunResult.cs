@@ -17,7 +17,11 @@ public sealed class WmlTesterRunResult
 
     public WmlCheckReport Report { get; }
     public IReadOnlyList<StandaloneWmlFileSnapshot> Files { get; }
+    public WmlTesterReuseCounts? Reuse { get; init; }
 }
+
+public sealed record WmlTesterReuseCounts(int DocumentsAnalyzed, int DocumentsReused, int ContextsEvaluated, int ContextsReused,
+    long EstimatedRetainedContextBytes, bool ReusedFindings);
 
 public delegate WmlTesterRunResult WmlTesterCapturedCheck(IReadOnlyList<WmlCheckSource> sources,
     IReadOnlyList<WmlCheckModuleId> modules, CancellationToken cancellationToken);

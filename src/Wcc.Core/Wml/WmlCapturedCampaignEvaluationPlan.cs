@@ -56,7 +56,7 @@ public static class WmlCapturedCampaignEvaluationPlan
             && evaluation.Text.AsSpan(offset, range.Length).SequenceEqual(range.Text.AsSpan());
     }
 
-    internal static bool TryObserveMetadata(WmlStaticScalarOwner campaign,
+    public static bool TryObserveMetadata(WmlStaticScalarOwner campaign,
         out WmlCapturedCampaignContextMetadata? metadata, out string? problem)
     {
         metadata = null; problem = null;
@@ -134,5 +134,5 @@ public static class WmlCapturedCampaignEvaluationPlan
     private static bool Refuse(string message, out string? problem) { problem = message; return false; }
 }
 
-internal sealed record WmlCapturedCampaignContextMetadata(string? CampaignDefine,
+public sealed record WmlCapturedCampaignContextMetadata(string? CampaignDefine,
     IReadOnlyList<string> ExtraDefines, IReadOnlyList<WmlDifficultyVariant> Difficulties);

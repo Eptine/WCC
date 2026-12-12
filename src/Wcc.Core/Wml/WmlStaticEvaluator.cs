@@ -1,3 +1,6 @@
+using Wcc.Core.Instrumentation;
+using System.Text;
+
 namespace Wcc.Core.Wml;
 
 /// <summary>
@@ -10,11 +13,56 @@ public sealed partial class WmlStaticEvaluator
     public WmlStaticEvaluationResult Evaluate(
         WmlStaticEvaluationRequest request,
         CancellationToken cancellationToken = default)
+        => EvaluateCore(request, cancellationToken, null, false);
+
+    // Evaluate only previously bound definitions and the composed insertion. Preserve
+    // physical coordinates so the writer can use the same field and origin checks
+    // as it uses for a package evaluation. This result has no package input receipt.
+    internal static WmlStaticEvaluationResult EvaluateFragment(WmlStaticSourceRange fragment,
+        IReadOnlyList<WmlStaticSourceRange> definitions, WmlEvaluationContext context, CancellationToken token)
     {
+        var request = new WmlStaticEvaluationRequest(fragment.Source, context, IsInitialEnvironmentComplete: true);
+        return new Evaluation(request, token).Run(definitions.Append(fragment).ToArray());
+    }
+
+    // A unit authoring preview runs only the physical declarations and providers
+    // selected by its caller. It cannot certify campaign registration or writes.
+    internal static WmlStaticEvaluationResult EvaluateUnitFragments(IReadOnlyList<WmlStaticSourceRange> fragments,
+        WmlEvaluationContext context, IReadOnlyList<string> undefined, CancellationToken token)
+    {
+        var request = new WmlStaticEvaluationRequest(fragments[0].Source, context, KnownUndefinedSymbols: undefined);
+        return new Evaluation(request, token).Run(fragments);
+    }
+
+    // Executes normal includes, directives, values and macro bodies. A query returns
+    // selected invocation origins; resource checks can also request the expanded characters.
+    internal (bool Complete, IReadOnlyList<WmlStaticInvocationTrace> Invocations, string? ExpandedText) CheckBindings(
+        WmlStaticEvaluationRequest request, IReadOnlySet<WmlStaticSourceRange> selected, bool collectText, CancellationToken token,
+        Dictionary<WmlStaticSourceRange, List<int>>? selectedPositions = null, bool includeNestedBindings = false)
+    {
+        var text = collectText ? new StringBuilder() : null;
+        var result = new Evaluation(request, token)
+        {
+            SelectedBindings = selected, BindingOutput = text, IncludeNestedBindings = includeNestedBindings,
+            BindingPositions = selectedPositions is { Count: > 0 } ? new(selectedPositions) : null
+        }.Run();
+        return (result.IsComplete, result.Invocations, text?.ToString());
+    }
+
+    private static WmlStaticEvaluationResult EvaluateCore(WmlStaticEvaluationRequest request,
+        CancellationToken cancellationToken, IncludePrefix? prefix, bool recordPrefix)
+    {
+        using var measurement = WccResolverPerformance.Measure("resolver.evaluate");
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(request.EntrySource);
         ArgumentNullException.ThrowIfNull(request.Context);
-        return new Evaluation(request, cancellationToken).Run();
+        var evaluation = new Evaluation(request, cancellationToken);
+        evaluation.ConfigureIncludePrefix(prefix, recordPrefix);
+        var result = evaluation.Run();
+        evaluation.FinishIncludePrefix(result);
+        WccResolverPerformance.Count("resolver.output-characters", result.Text.Length);
+        WccResolverPerformance.Count("resolver.results", detail: result.IsComplete ? "complete" : "incomplete");
+        return result;
     }
 
     private sealed partial class Evaluation
@@ -24,20 +72,32 @@ public sealed partial class WmlStaticEvaluator
         private readonly WmlStaticEvaluationLimits _limits;
         private readonly Dictionary<string, Definition> _definitions = new(StringComparer.Ordinal);
         private readonly Dictionary<string, WmlStaticTruth> _symbols = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _initialSymbols;
+        private bool _initialSymbolsUntouched = true;
+        private readonly Dictionary<string, int> _definitionFailures = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, int> _symbolFailures = new(StringComparer.Ordinal);
+        private int? _latestFailureDiagnosticIndex;
         private readonly List<WmlStaticDiagnostic> _diagnostics = [];
         private readonly List<WmlStaticSource> _sources = [];
         private readonly HashSet<(string Path, string Hash)> _sourceKeys = [];
         private readonly Dictionary<string, (string Path, string Hash)> _sourceRevisions = new(StringComparer.OrdinalIgnoreCase);
         private readonly List<WmlStaticIncludeTrace> _includes = [];
         private readonly List<WmlStaticInvocationTrace> _invocations = [];
+        private readonly WmlStaticDefinitionSites? _definitionSites;
         private readonly HashSet<string> _activeSources = new(StringComparer.Ordinal);
         private bool _unknownDefault;
         private bool _complete = true;
         private long _sourceCharacters;
         private int _steps;
+        internal IReadOnlySet<WmlStaticSourceRange>? SelectedBindings { get; init; }
+        internal bool IncludeNestedBindings { get; init; }
+        internal StringBuilder? BindingOutput { get; init; }
+        internal BindingPositions? BindingPositions { get; init; }
+        internal RegistrationOrigins? RegistrationOrigins { get; init; }
 
         public Evaluation(WmlStaticEvaluationRequest request, CancellationToken cancellation)
         {
+            if (request.DefinitionSiteQuery is not null) _definitionSites = new();
             _request = request with
             {
                 PreludeSources = Array.AsReadOnly((request.PreludeSources ?? []).ToArray()),
@@ -53,17 +113,27 @@ public sealed partial class WmlStaticEvaluator
                 _symbols[symbol] = WmlStaticTruth.False;
             foreach (var symbol in request.Context.DefinedSymbols)
                 _symbols[symbol] = WmlStaticTruth.True;
+            _initialSymbols = _symbols.Keys.ToHashSet(StringComparer.Ordinal);
         }
 
-        public WmlStaticEvaluationResult Run()
+        public WmlStaticEvaluationResult Run(IReadOnlyList<WmlStaticSourceRange>? ranges = null)
         {
             var output = new MappedBuilder(_limits.MaxOutputCharacters);
             var outputLimitExceeded = false;
             try
             {
-                foreach (var source in _request.PreludeSources ?? [])
-                    output.Append(ProcessSource(source, 0, []));
-                output.Append(ProcessSource(_request.EntrySource, 0, []));
+                if (ranges is null)
+                {
+                    foreach (var source in _request.PreludeSources ?? [])
+                        output.Append(ProcessSource(source, 0, []));
+                    output.Append(ProcessSource(_request.EntrySource, 0, []));
+                }
+                else
+                    foreach (var range in ranges)
+                    {
+                        Remember(range.Source);
+                        output.Append(Process(new MappedText([new(range, [])]), EmptyParameters, 0, false));
+                    }
             }
             catch (EvaluationLimitException exception)
             {
@@ -71,22 +141,35 @@ public sealed partial class WmlStaticEvaluator
                 Problem(exception.Message);
             }
             var mapped = output.Build();
+            if (_recordPrefix && _directory is { } directory && !directory.BindOutput(mapped, _cancellation))
+                _directory = null;
             if (_inspectionMode) _inspectionMapped = mapped;
             var offset = 0;
             var segments = mapped.Pieces.Select(piece =>
             {
-                var segment = new WmlStaticOutputSegment(offset, piece.Origin.Text, piece.Origin, piece.Stack);
+                var segment = new WmlStaticOutputSegment(offset, piece.Origin.Text, piece.Origin, piece.Stack)
+                    { LocalInvocationResidual = piece.LocalInvocationResidual };
                 offset += piece.Origin.Length;
                 return segment;
             }).ToArray();
             return new WmlStaticEvaluationResult(mapped.Text, segments, _diagnostics, _sources, _includes,
                 !_inspectionMode && _complete, _invocations)
-            { OutputLimitExceeded = outputLimitExceeded, SourceContext = _request.Context, SourceEntry = _request.EntrySource,
-                SourceInputs = new(_request) };
+            { OutputLimitExceeded = outputLimitExceeded, SourceContext = _request.Context, SourceEntry = ranges is null ? _request.EntrySource : null,
+                SourceInputs = ranges is null ? new(_request) : null, InitialSymbolsUntouched = _complete && _initialSymbolsUntouched,
+                HasOnlyLocalInvocationFailures = !_inspectionMode && ranges is null && !_complete && !outputLimitExceeded &&
+                    AllBlockingFailuresAreLocal(),
+                DefinitionSites = _complete && !_inspectionMode && _includePrefix is null ? _definitionSites : null };
+        }
+
+        private void RecordSymbolChange(string name)
+        {
+            _directoryDefinitionChanges?.Add(name);
+            if (_initialSymbolsUntouched && _initialSymbols.Contains(name)) _initialSymbolsUntouched = false;
         }
 
         private MappedText ProcessSource(WmlStaticSource source, int depth, IReadOnlyList<WmlStaticExpansionFrame> stack)
         {
+            WccResolverPerformance.Count("resolver.source-visits");
             Check(depth);
             Remember(source);
             if (!_activeSources.Add(source.Path))
@@ -97,7 +180,9 @@ public sealed partial class WmlStaticEvaluator
             }
             try
             {
-                var output = Process(MappedText.From(source, stack), EmptyParameters, depth);
+                var observeSites = _definitionSites is not null && source.IsAuthored && stack.Count == 0 &&
+                    !_inspectionMode && SelectedBindings is null && _includePrefix is null;
+                var output = Process(MappedText.From(source, stack), EmptyParameters, depth, observeSites);
                 return _inspectionMode && _inspectionValueDepth == 0 ? PruneInspectionSource(output) : output;
             }
             finally { _activeSources.Remove(source.Path); }
@@ -115,30 +200,42 @@ public sealed partial class WmlStaticEvaluator
             _sourceRevisions[source.Path] = (source.Path, source.ContentHash);
             if (!_sourceKeys.Add((source.Path, source.ContentHash)))
                 return;
+            WccResolverPerformance.Count("resolver.unique-sources");
+            WccResolverPerformance.Count("resolver.source-characters", source.Text.Length);
             _sourceCharacters += source.Text.Length;
             if (_sourceCharacters > _limits.MaxSourceCharacters)
                 throw new EvaluationLimitException("Static evaluation exceeded its source character limit.");
             _sources.Add(source);
         }
 
-        private MappedText Process(MappedText input, IReadOnlyDictionary<string, MappedText> parameters, int depth)
+        private MappedText Process(MappedText input, IReadOnlyDictionary<string, MappedText> parameters, int depth,
+            bool observeSourceSites)
         {
             Check(depth);
             var tokens = Tokenize(input.Text);
-            var output = new MappedBuilder(_limits.MaxOutputCharacters);
+            var discard = SelectedBindings is not null && _inspectionValueDepth == 0;
+            var output = new MappedBuilder(_limits.MaxOutputCharacters, discard, discard ? BindingOutput : null,
+                discard ? BindingPositions : null, discard ? RegistrationOrigins : null);
             var cursor = 0;
+            // Only direct source reads and their active conditional branches inherit this range.
+            // Macro arguments, bodies and computed names have their own evaluation order.
+            var origin = observeSourceSites && input.Pieces is [{ Stack.Count: 0 } direct] ? direct.Origin : null;
             for (var index = 0; index < tokens.Count; index++)
             {
                 Check(depth);
                 var token = tokens[index];
-                output.Append(input.Slice(cursor, token.Start - cursor));
+                ObserveMarkers(cursor, token.Start);
+                output.AppendSlice(input, cursor, token.Start - cursor);
                 cursor = token.End;
-                var raw = input.Slice(token.Start, token.End - token.Start);
                 if (token.Invocation is { } invocation)
                 {
+                    if (origin is not null && _definitionSites!.CanObserveKnownBindings &&
+                        _request.DefinitionSiteQuery!.InvocationNames.Contains(invocation.Name, StringComparer.Ordinal))
+                        ObserveKnownBindings(new(origin.Source, origin.StartOffset + token.Start, token.End - token.Start));
                     output.Append(Expand(input, invocation, parameters, depth));
                     continue;
                 }
+                var raw = input.Slice(token.Start, token.End - token.Start);
                 switch (token.Name)
                 {
                     case "define":
@@ -152,6 +249,12 @@ public sealed partial class WmlStaticEvaluator
                             return output.Build();
                         }
                         var end = tokens[close];
+                        var terminator = input.Slice(end.Start, end.End - end.Start);
+                        if (WmlMacroDefinitionTerminator.TryRead(terminator.Text, out var suffixStart, out var suffixLength)
+                            && suffixLength > 0)
+                            Advisory("Wesnoth ignores text after the #enddef terminator: " +
+                                terminator.Text.Substring(suffixStart, suffixLength),
+                                terminator.Slice(suffixStart, suffixLength).FirstOrigin);
                         var entire = input.Slice(token.Start, end.End - token.Start);
                         var body = input.Slice(token.End, end.Start - token.End);
                         var words = token.Argument.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
@@ -162,11 +265,21 @@ public sealed partial class WmlStaticEvaluator
                             TryExtractOptionalParameters(body, words.Skip(1).ToArray(), out body, out optional);
                         if (words.Length > 0 && IsIdentifier(words[0]))
                         {
+                            RecordSymbolChange(words[0]);
                             _symbols[words[0]] = WmlStaticTruth.True;
+                            _definitionFailures.Remove(words[0]);
+                            _symbolFailures.Remove(words[0]);
                             _definitions[words[0]] = new Definition(words[0], words.Skip(1).ToArray(), optional, body,
                                 entire.SingleOrigin ?? raw.FirstOrigin!, supported);
+                            _definitionSites?.Change(words[0], supported ? _definitions[words[0]].Origin : null);
                         }
-                        else InvalidateAll();
+                        else
+                        {
+                            // The definition diagnostic below has not been emitted yet.
+                            // Do not attribute this invalidation to an earlier unrelated failure.
+                            _latestFailureDiagnosticIndex = null;
+                            InvalidateAll();
+                        }
                         if (!supported)
                         {
                             Problem("This macro definition uses unsupported or malformed parameters, nesting, or generated source boundaries.", raw.FirstOrigin);
@@ -179,8 +292,12 @@ public sealed partial class WmlStaticEvaluator
                     case "undef":
                         if (TryReadUndefSymbol(raw, out var undefinedSymbol))
                         {
+                            RecordSymbolChange(undefinedSymbol);
                             _definitions.Remove(undefinedSymbol);
+                            _definitionSites?.Change(undefinedSymbol, null);
                             _symbols[undefinedSymbol] = WmlStaticTruth.False;
+                            _definitionFailures.Remove(undefinedSymbol);
+                            _symbolFailures.Remove(undefinedSymbol);
                         }
                         else
                         {
@@ -205,7 +322,11 @@ public sealed partial class WmlStaticEvaluator
                         if (truth == WmlStaticTruth.Unknown)
                         {
                             var entire = input.Slice(token.Start, end.End - token.Start);
-                            Problem("A preprocessor condition is unknown; both authored branches remain unresolved.", raw.FirstOrigin);
+                            if (!malformed && token.Name is "ifdef" or "ifndef" && IsIdentifier(token.Argument) &&
+                                _symbolFailures.TryGetValue(token.Argument, out var cause))
+                                DefinitionDependentProblem("A preprocessor condition is unknown; both authored branches remain unresolved.", raw.FirstOrigin, cause);
+                            else
+                                Problem("A preprocessor condition is unknown; both authored branches remain unresolved.", raw.FirstOrigin);
                             InvalidatePossible(input.Slice(token.End, end.Start - token.End), depth,
                                 parameters.Keys.ToHashSet(StringComparer.Ordinal));
                             output.Append(entire);
@@ -214,7 +335,7 @@ public sealed partial class WmlStaticEvaluator
                         {
                             var start = truth == WmlStaticTruth.True ? token.End : alternative >= 0 ? tokens[alternative].End : end.Start;
                             var finish = truth == WmlStaticTruth.True && alternative >= 0 ? tokens[alternative].Start : end.Start;
-                            output.Append(Process(input.Slice(start, finish - start), parameters, depth + 1));
+                            output.Append(Process(input.Slice(start, finish - start), parameters, depth + 1, observeSourceSites));
                         }
                         cursor = end.End;
                         index = close;
@@ -266,8 +387,36 @@ public sealed partial class WmlStaticEvaluator
                         break;
                 }
             }
-            output.Append(input.Slice(cursor, input.Length - cursor));
+            ObserveMarkers(cursor, input.Text.Length);
+            output.AppendSlice(input, cursor, input.Length - cursor);
             return output.Build();
+
+            void ObserveMarkers(int start, int end)
+            {
+                if (origin is null) return;
+                foreach (var marker in _request.DefinitionSiteQuery!.Markers)
+                {
+                    var cursor = start;
+                    var known = marker == _request.DefinitionSiteQuery.InvocationOwnerMarker;
+                    while (cursor < end && (_definitionSites!.CanObserveHistory || known && _definitionSites.CanObserveKnownBindings))
+                    {
+                        var index = input.Text.IndexOf(marker, cursor, end - cursor, StringComparison.Ordinal);
+                        if (index < 0) break;
+                        _cancellation.ThrowIfCancellationRequested();
+                        var site = new WmlStaticSourceRange(origin.Source, origin.StartOffset + index, marker.Length);
+                        _definitionSites.Observe(site);
+                        if (known) ObserveKnownBindings(site);
+                        cursor = index + marker.Length;
+                    }
+                }
+            }
+
+            void ObserveKnownBindings(WmlStaticSourceRange site)
+            {
+                foreach (var name in _request.DefinitionSiteQuery!.InvocationNames)
+                    _definitionSites!.ObserveKnownBinding(site, name, _definitions.TryGetValue(name, out var active) && active.Supported
+                        ? active.Origin : null);
+            }
         }
 
         private MappedText Expand(MappedText input, WmlMacroInvocationSyntax invocation,
@@ -285,7 +434,7 @@ public sealed partial class WmlStaticEvaluator
                 if (!WmlPreprocessorToken.IsLiteralName(name))
                 {
                     TraceInvocation(invocation, raw, WmlStaticInvocationOutcome.Computed);
-                    Problem("A computed macro or include name remains unresolved.", raw.FirstOrigin);
+                    Problem("A computed macro or include name remains unresolved.", raw.FirstOrigin, WmlStaticDiagnosticKind.InvocationFailure);
                     InvalidateAll();
                     return raw;
                 }
@@ -309,11 +458,18 @@ public sealed partial class WmlStaticEvaluator
                     !TryReadArguments(input, invocation, definition, out var supplied, out bindingFailure))
                 {
                     TraceInvocation(invocation, raw, WmlStaticInvocationOutcome.Unsupported, definition.Origin, bindingFailure);
-                    Problem("Macro " + invocation.Name + " has unsupported syntax or a different argument count.", raw.FirstOrigin);
+                    var site = bindingFailure is not null && IsRejectedBeforeBody(invocation, bindingFailure, definition)
+                        ? raw.SingleOrigin : null;
+                    Problem("Macro " + invocation.Name + " has unsupported syntax or a different argument count.", site ?? raw.FirstOrigin,
+                        WmlStaticDiagnosticKind.InvocationFailure, site is not null);
+                    if (site is not null) return raw.AsLocalInvocationResidual(site);
                     InvalidatePossible(raw, depth);
                     return raw;
                 }
+                var traceIndex = _invocations.Count;
                 TraceInvocation(invocation, raw, WmlStaticInvocationOutcome.Expanded, definition.Origin);
+                var selected = SelectedBindings is not null && _invocations.Count > traceIndex &&
+                    (!IncludeNestedBindings || raw.SingleOrigin is { } selectedOrigin && SelectedBindings.Contains(selectedOrigin));
                 // Evaluate every original argument in the caller's environment before
                 // installing the callee parameters. This is simultaneous substitution:
                 // an argument resembling another parameter is never replaced twice.
@@ -332,7 +488,11 @@ public sealed partial class WmlStaticEvaluator
                 foreach (var optional in definition.OptionalParameters.OrderBy(optional => optional.Name, StringComparer.Ordinal))
                     if (!arguments.ContainsKey(optional.Name))
                         arguments.Add(optional.Name, ProcessValue(optional.Default.WithFrames(stack), arguments, depth + 1));
-                return Process(definition.Body.WithFrames(stack), arguments, depth + 1);
+                var body = definition.Body.WithFrames(stack);
+                if (!selected) return Process(body, arguments, depth + 1, false);
+                var expansion = ProcessValue(body, arguments, depth + 1);
+                _invocations[traceIndex] = _invocations[traceIndex] with { SelectedExpansion = expansion.Text };
+                return expansion;
             }
             // A defined macro may have a path-like name. Lookups above take
             // precedence; an open default must not hide otherwise unknown includes.
@@ -346,9 +506,32 @@ public sealed partial class WmlStaticEvaluator
             }
             if (truth == WmlStaticTruth.Unknown || invocation.Arguments.Count != 0)
             {
-                TraceInvocation(invocation, raw, WmlStaticInvocationOutcome.Unresolved);
-                Problem("Macro " + invocation.Name + " has no proven active definition.", raw.FirstOrigin);
-                InvalidateAll();
+                // Wesnoth also tries a file when an unbound name has arguments.
+                // A closed, negative lookup locates the game error. A possible file
+                // remains unresolved here because the arguments were not evaluated.
+                var missing = truth == WmlStaticTruth.False && !_unknownDefault && !IsIntrinsic(invocation.Name) && _request.IncludeResolver is not null &&
+                    raw.FirstOrigin is not null && Resolve(invocation.Name, raw) is
+                        { Exists: WmlStaticTruth.False, IsSessionOnlyAbsence: false, Sources.Count: 0, MembershipIdentity.Length: > 0 };
+                TraceInvocation(invocation, raw, WmlStaticInvocationOutcome.Unresolved, missingProvider: missing);
+                if (_definitionFailures.TryGetValue(invocation.Name, out var cause))
+                    DefinitionDependentProblem("Macro " + invocation.Name + " has no proven active definition.", raw.FirstOrigin, cause);
+                else
+                {
+                    var site = missing && HasLiteralArguments(invocation) &&
+                        WmlEditorAnalysis.ClassifyReference(invocation.Name) == WmlEditorReferenceKind.Macro ? raw.SingleOrigin : null;
+                    Problem("Macro " + invocation.Name + " has no proven active definition.", site ?? raw.FirstOrigin,
+                        WmlStaticDiagnosticKind.InvocationFailure, site is not null);
+                    if (site is not null) return raw.AsLocalInvocationResidual(site);
+                }
+                if (missing)
+                {
+                    // A missing provider cannot emit definitions. Arguments can still
+                    // change caller state before Wesnoth reaches the missing name.
+                    foreach (var argument in invocation.Arguments)
+                        InvalidatePossible(input.Slice(argument.Span.StartOffset, argument.Span.Length), depth + 1,
+                            parameters.Keys.ToHashSet(StringComparer.Ordinal));
+                }
+                else InvalidateAll();
                 return raw;
             }
             if (_request.IncludeResolver is null || raw.FirstOrigin is null)
@@ -361,25 +544,59 @@ public sealed partial class WmlStaticEvaluator
             var resolution = Resolve(invocation.Name, raw);
             if (resolution.Exists != WmlStaticTruth.True)
             {
-                TraceInvocation(invocation, raw, WmlStaticInvocationOutcome.IncludeUnresolved);
-                Problem(resolution.Diagnostic ?? "An include is missing or unresolved: " + invocation.Name, raw.FirstOrigin);
+                var missing = !_unknownDefault && truth == WmlStaticTruth.False && resolution.Exists == WmlStaticTruth.False && !resolution.IsSessionOnlyAbsence &&
+                    !IsIntrinsic(invocation.Name) &&
+                    !string.IsNullOrWhiteSpace(resolution.MembershipIdentity) && resolution.Sources.Count == 0;
+                var site = missing && WmlEditorAnalysis.ClassifyReference(invocation.Name) == WmlEditorReferenceKind.Macro ? raw.SingleOrigin : null;
+                TraceInvocation(invocation, raw, WmlStaticInvocationOutcome.IncludeUnresolved, missingProvider: missing);
+                Problem(resolution.Diagnostic ?? "An include is missing or unresolved: " + invocation.Name, site ?? raw.FirstOrigin,
+                    WmlStaticDiagnosticKind.InvocationFailure, site is not null);
+                if (site is not null) return raw.AsLocalInvocationResidual(site);
                 if (resolution.Exists == WmlStaticTruth.Unknown) InvalidateAll();
                 return raw;
             }
             TraceInvocation(invocation, raw, WmlStaticInvocationOutcome.Include);
+            if (_includePrefix is not null && resolution.Sources.Count >= MinimumDirectoryMembers &&
+                parameters.Count == 0 && raw.CommonStack.Count == 0 && raw.FirstOrigin.Source == _request.EntrySource &&
+                _activeSources.Count == 1 && _activeSources.Contains(_request.EntrySource.Path) && _complete)
+                return ProcessPairedDirectory(resolution, raw, depth);
+            return ProcessIncludeMembers(resolution, raw, depth);
+        }
+
+        private MappedText ProcessIncludeMembers(WmlStaticIncludeResolution resolution, MappedText raw, int depth)
+        {
             var output = new MappedBuilder(_limits.MaxOutputCharacters);
-            foreach (var source in resolution.Sources)
-                output.Append(ProcessSource(source, depth + 1, raw.CommonStack));
+            var trace = _includes.Count - 1;
+            var observe = SelectedBindings is null && !_inspectionMode && _includePrefix is null && trace >= 0 &&
+                raw.SingleOrigin is { } caller && caller.Source == _request.EntrySource && raw.CommonStack.Count == 0 &&
+                _activeSources.Count == 1 && ReferenceEquals(_includes[trace].Resolution, resolution);
+            var lengths = observe ? new int[resolution.Sources.Count] : null;
+            for (var index = 0; index < resolution.Sources.Count; index++)
+            {
+                var member = ProcessSource(resolution.Sources[index], depth + 1, raw.CommonStack);
+                if (lengths is not null) lengths[index] = member.Length;
+                output.Append(member);
+            }
+            if (lengths is not null) _includes[trace] = _includes[trace] with { DirectMemberOutputLengths = Array.AsReadOnly(lengths) };
             return output.Build();
         }
 
         private void TraceInvocation(WmlMacroInvocationSyntax invocation, MappedText raw,
             WmlStaticInvocationOutcome outcome, WmlStaticSourceRange? definition = null,
-            WmlStaticArgumentBindingFailure? bindingFailure = null)
+            WmlStaticArgumentBindingFailure? bindingFailure = null, bool missingProvider = false)
         {
+            if (SelectedBindings is { } selected && (selected.Count == 0 ||
+                (raw.SingleOrigin is not { } origin || !selected.Contains(origin)) &&
+                !(IncludeNestedBindings && _inspectionValueDepth > 0 && raw.CommonStack.Any(frame =>
+                    frame.InvocationOrigins.Count == 1 && selected.Contains(frame.InvocationOrigins[0]))))) return;
             CheckInspectionTraceBudget();
             _invocations.Add(new(invocation.Name, raw.Origins, definition, outcome)
-            { ArgumentBindingFailure = bindingFailure, ExpansionStack = Array.AsReadOnly(raw.CommonStack.ToArray()) });
+            {
+                ArgumentBindingFailure = bindingFailure, ExpansionStack = Array.AsReadOnly(raw.CommonStack.ToArray()),
+                HasProvenMissingProvider = missingProvider,
+                DefinitionFailureDiagnosticIndex = outcome == WmlStaticInvocationOutcome.Unresolved &&
+                    _definitionFailures.TryGetValue(invocation.Name, out var cause) ? cause : null
+            });
         }
 
         private WmlStaticTruth Condition(Token token, MappedText raw,
@@ -484,15 +701,19 @@ public sealed partial class WmlStaticEvaluator
         private WmlStaticIncludeResolution Resolve(string path, MappedText raw, bool existenceOnly = false)
         {
             Check();
-            var resolved = existenceOnly && _request.IncludeResolver is IWmlStaticExistenceResolver existence
-                ? existence.ResolveExistence(path, raw.FirstOrigin!.Source)
-                : _request.IncludeResolver!.Resolve(path, raw.FirstOrigin!.Source);
-            var snapshot = resolved with { Sources = Array.AsReadOnly(resolved.Sources.ToArray()) };
+            var snapshot = LookupSource(path, raw.FirstOrigin!.Source, existenceOnly);
             foreach (var source in snapshot.Sources)
                 Remember(source);
             CheckInspectionTraceBudget();
-            _includes.Add(new(path, raw.Origins, snapshot));
+            if (SelectedBindings is null) _includes.Add(new(path, raw.Origins, snapshot) { ExistenceOnly = existenceOnly });
             return snapshot;
+        }
+
+        private WmlStaticIncludeResolution LookupSource(string path, WmlStaticSource author, bool existenceOnly)
+        {
+            var resolved = existenceOnly && _request.IncludeResolver is IWmlStaticExistenceResolver existence
+                ? existence.ResolveExistence(path, author) : _request.IncludeResolver!.Resolve(path, author);
+            return resolved with { Sources = Array.AsReadOnly(resolved.Sources.ToArray()) };
         }
 
         private WmlStaticTruth Symbol(string symbol, IReadOnlyDictionary<string, MappedText> parameters)
@@ -512,7 +733,9 @@ public sealed partial class WmlStaticEvaluator
                 {
                     var name = token.Argument.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
                     if (name is null || !IsIdentifier(name)) { InvalidateAll(); return; }
+                    RememberDefinitionFailure(name);
                     _definitions.Remove(name);
+                    _definitionSites?.Change(name, null);
                     _symbols[name] = WmlStaticTruth.Unknown;
                     if (token.Name == "define")
                     {
@@ -549,10 +772,25 @@ public sealed partial class WmlStaticEvaluator
 
         private void InvalidateAll()
         {
+            _definitionSites?.Discard();
+            foreach (var name in _definitions.Keys) RememberDefinitionFailure(name);
+            foreach (var name in _symbols.Keys) RememberDefinitionFailure(name);
             _unknownDefault = true;
             _definitions.Clear();
             foreach (var name in _symbols.Keys.ToArray())
                 _symbols[name] = WmlStaticTruth.Unknown;
+        }
+
+        private void RememberDefinitionFailure(string name)
+        {
+            if (_latestFailureDiagnosticIndex is not { } latest ||
+                !_definitions.ContainsKey(name) && (!_symbols.TryGetValue(name, out var truth) || truth == WmlStaticTruth.Unknown)) return;
+            var cause = _diagnostics[latest].DefinitionFailureDiagnosticIndex ?? latest;
+            if (_definitions.ContainsKey(name) || _symbols.GetValueOrDefault(name) == WmlStaticTruth.True)
+                _definitionFailures[name] = cause;
+            _symbolFailures[name] = cause;
+            if (!_diagnostics[cause].InvalidatesDefinitionEnvironment)
+                _diagnostics[cause] = _diagnostics[cause] with { InvalidatesDefinitionEnvironment = true };
         }
 
         private bool TryExtractOptionalParameters(MappedText input, IReadOnlyList<string> required,
@@ -588,10 +826,35 @@ public sealed partial class WmlStaticEvaluator
                 cursor = end.End;
                 index = close;
             }
+            // A literal body without optional parameters has exactly the input's
+            // one source span. Keep its already-tokenized text for each expansion.
+            if (result.Count == 0 && input.Pieces.Count == 1 && input.Length <= _limits.MaxOutputCharacters)
+                return true;
             output.Append(input.Slice(cursor, input.Length - cursor));
             body = output.Build();
             optional = result;
             return true;
+        }
+
+        private static bool HasLiteralArguments(WmlMacroInvocationSyntax invocation) =>
+            invocation.Arguments.All(argument => argument.RawText.IndexOfAny(['{', '}', '#']) < 0);
+
+        private static bool IsIntrinsic(string name) => name is "CURRENT_FILE" or "CURRENT_DIRECTORY" or "LEFT_BRACE" or "RIGHT_BRACE";
+
+        private static bool IsRejectedBeforeBody(WmlMacroInvocationSyntax invocation,
+            WmlStaticArgumentBindingFailure failure, Definition definition)
+        {
+            // The engine expands arguments and omitted optional defaults before checking
+            // positional arity. A failing call can therefore still have definition effects.
+            if (!HasLiteralArguments(invocation) ||
+                definition.OptionalParameters.Any(optional => optional.Default.Text.IndexOfAny(['{', '}', '#']) >= 0)) return false;
+            var header = definition.Origin.Source.Text.AsSpan(definition.Origin.StartOffset, definition.Origin.Length);
+            var end = header.IndexOfAny('\r', '\n');
+            if (end < 0 || header[..end].TrimStart().IndexOf('#') != 0 ||
+                header[..end].TrimStart()[1..].Contains('#')) return false;
+            return failure.Kind == WmlStaticArgumentBindingFailureKind.MissingRequired ||
+                failure.Kind == WmlStaticArgumentBindingFailureKind.UnexpectedPositional && failure.ArgumentIndex is { } index &&
+                invocation.Arguments[index].RawText.IndexOfAny(['=', '$']) < 0;
         }
 
         private static bool TryReadArguments(MappedText input, WmlMacroInvocationSyntax invocation,
@@ -657,10 +920,19 @@ public sealed partial class WmlStaticEvaluator
                 invocation.Arguments.Count, index, name);
         }
 
-        private void Problem(string message, WmlStaticSourceRange? origin = null)
+        private void Problem(string message, WmlStaticSourceRange? origin = null,
+            WmlStaticDiagnosticKind kind = WmlStaticDiagnosticKind.General, bool local = false)
         {
             _complete = false;
-            _diagnostics.Add(new(message, origin));
+            _latestFailureDiagnosticIndex = _diagnostics.Count;
+            _diagnostics.Add(new(message, origin) { Kind = kind, IsLocalInvocationFailure = local });
+        }
+
+        private void DefinitionDependentProblem(string message, WmlStaticSourceRange? origin, int cause)
+        {
+            _complete = false;
+            _latestFailureDiagnosticIndex = _diagnostics.Count;
+            _diagnostics.Add(new(message, origin) { DefinitionFailureDiagnosticIndex = cause });
         }
 
         private void Advisory(string message, WmlStaticSourceRange? origin) =>
@@ -709,7 +981,27 @@ public sealed partial class WmlStaticEvaluator
 
         private List<Token> Tokenize(string text)
         {
+            using var measurement = WccResolverPerformance.Measure("resolver.tokenize");
+            WccResolverPerformance.Count("resolver.token-characters", text.Length);
+            var stepsBefore = _steps;
             Check();
+            var cacheEligible = !_inspectionMode && SyntaxTokenCache.IsEligibleText(text);
+            if (cacheEligible)
+            {
+                if (SharedSyntaxTokens.TryGet(text, _limits.MaxExpansionDepth, out var cached))
+                {
+                    WccResolverPerformance.Count("resolver.syntax-cache-hits");
+                    // The cold scanner charges its initial check and every
+                    // outer/brace scan checkpoint. Reuse must not evade those
+                    // same per-evaluation limits or cancellation checks.
+                    for (var check = 1; check < cached!.CheckCalls; check++) Check();
+                    WccResolverPerformance.Count("resolver.syntax-cache-hit-characters", text.Length);
+                    WccResolverPerformance.Count("resolver.tokens", cached.Tokens.Count);
+                    return cached.Tokens;
+                }
+                WccResolverPerformance.Count("resolver.syntax-cache-misses");
+            }
+            else WccResolverPerformance.Count("resolver.syntax-cache-bypasses");
             // Only executable, lexically bounded brace expressions reach the
             // shared argument scanner. Scanning an entire raw Lua block would
             // both create false candidates and permit quadratic unmatched-brace
@@ -717,6 +1009,8 @@ public sealed partial class WmlStaticEvaluator
             var result = new List<Token>();
             var quoted = false;
             var raw = false;
+            var definitionDepth = 0;
+            var definitionDefaults = 0;
             for (var offset = 0; offset < text.Length; offset++)
             {
                 if ((offset & 1023) == 0) Check();
@@ -738,6 +1032,14 @@ public sealed partial class WmlStaticEvaluator
                 {
                     var end = offset;
                     while (end < text.Length && text[end] is not ('\r' or '\n')) end++;
+                    if (definitionDepth > 0 && definitionDefaults == 0 &&
+                        WmlMacroDefinitionTerminator.TryFindAfterCommentPrefix(text.AsSpan(offset, end - offset), out var markerOffset))
+                    {
+                        // Keep the comment prefix in the macro body and let the
+                        // exact terminating hash close it, as the engine reader does.
+                        result.Add(new Token(offset, offset + markerOffset, "", ""));
+                        offset += markerOffset;
+                    }
                     var wordEnd = offset + 1;
                     while (wordEnd < end && char.IsLetter(text[wordEnd])) wordEnd++;
                     var name = text[(offset + 1)..wordEnd];
@@ -745,6 +1047,20 @@ public sealed partial class WmlStaticEvaluator
                     // A trailing hash begins a comment in directive arguments.
                     var comment = argument.IndexOf('#');
                     if (comment >= 0) argument = argument[..comment].TrimEnd();
+                    if (definitionDepth > 0 && definitionDefaults == 0 &&
+                        WmlMacroDefinitionTerminator.TryRead(text.AsSpan(offset, end - offset), out _, out _))
+                    {
+                        name = "enddef";
+                        argument = "";
+                    }
+                    if (name == "define") definitionDepth++;
+                    else if (name == "enddef" && definitionDepth > 0)
+                    {
+                        definitionDepth--;
+                        definitionDefaults = 0;
+                    }
+                    else if (name == "arg" && definitionDepth > 0) definitionDefaults++;
+                    else if (name == "endarg" && definitionDefaults > 0) definitionDefaults--;
                     var consumeEnd = end;
                     if (consumeEnd < text.Length && text[consumeEnd] == '\r') consumeEnd++;
                     if (consumeEnd < text.Length && text[consumeEnd] == '\n') consumeEnd++;
@@ -762,7 +1078,7 @@ public sealed partial class WmlStaticEvaluator
                     var invocation = local with
                     {
                         Span = Shift(local.Span, offset),
-                        Arguments = local.Arguments.Select(argument => argument with { Span = Shift(argument.Span, offset) }).ToArray()
+                        Arguments = Array.AsReadOnly(local.Arguments.Select(argument => argument with { Span = Shift(argument.Span, offset) }).ToArray())
                     };
                     result.Add(new Token(offset, invocation.Span.EndOffsetExclusive, "", "", invocation));
                     offset = invocation.Span.EndOffsetExclusive - 1;
@@ -775,6 +1091,14 @@ public sealed partial class WmlStaticEvaluator
             }
             if (quoted || raw)
                 Problem("An unterminated quoted or raw literal prevents complete static evaluation.");
+            else if (cacheEligible && SharedSyntaxTokens.TryRemember(text, _limits.MaxExpansionDepth, result,
+                         _steps - stepsBefore, out var evictions, out var byteDelta))
+            {
+                WccResolverPerformance.Count("resolver.syntax-cache-admissions");
+                if (evictions > 0) WccResolverPerformance.Count("resolver.syntax-cache-evictions", evictions);
+                WccResolverPerformance.Count("resolver.syntax-cache-retained-byte-delta", byteDelta);
+            }
+            WccResolverPerformance.Count("resolver.tokens", result.Count);
             return result;
         }
 
@@ -886,6 +1210,7 @@ public sealed partial class WmlStaticEvaluator
     { public bool IsOutputLimit { get; init; } }
     private sealed record Piece(WmlStaticSourceRange Origin, IReadOnlyList<WmlStaticExpansionFrame> Stack)
     {
+        public WmlStaticSourceRange? LocalInvocationResidual { get; init; }
         public int InspectionBoundaryId { get; init; }
         public bool IsInspectionClosingBoundary { get; init; }
     }
@@ -894,7 +1219,16 @@ public sealed partial class WmlStaticEvaluator
     {
         private string? _text;
         public IReadOnlyList<Piece> Pieces { get; } = pieces;
-        public string Text => _text ??= string.Concat(Pieces.Select(piece => piece.Origin.Text));
+        public string Text => _text ??= Pieces.Count == 1 ? Pieces[0].Origin.Text :
+            string.Create(Length, Pieces, static (destination, sources) =>
+            {
+                foreach (var piece in sources)
+                {
+                    var origin = piece.Origin;
+                    origin.Source.Text.AsSpan(origin.StartOffset, origin.Length).CopyTo(destination);
+                    destination = destination[origin.Length..];
+                }
+            });
         public int Length { get; } = pieces.Sum(piece => piece.Origin.Length);
         public WmlStaticSourceRange? FirstOrigin => Pieces.FirstOrDefault()?.Origin;
         public IReadOnlyList<WmlStaticSourceRange> Origins => Pieces.Select(piece => piece.Origin).ToArray();
@@ -915,6 +1249,8 @@ public sealed partial class WmlStaticEvaluator
             }
         }
         public static MappedText Empty { get; } = new([]);
+        public MappedText AsLocalInvocationResidual(WmlStaticSourceRange site) =>
+            new(Pieces.Select(piece => piece with { LocalInvocationResidual = site }).ToArray()) { _text = this._text };
         public static MappedText From(WmlStaticSource source, IReadOnlyList<WmlStaticExpansionFrame> stack)
             => source.Text.Length == 0 ? Empty : new([new(new(source, 0, source.Text.Length), stack)]);
         public MappedText Slice(int start, int length)
@@ -937,16 +1273,64 @@ public sealed partial class WmlStaticEvaluator
         public MappedText WithFrames(IReadOnlyList<WmlStaticExpansionFrame> frames)
             => new(Pieces.Select(piece => piece with
             {
-                Stack = piece.Stack.Concat(frames.Where(frame => !piece.Stack.Contains(frame))).ToArray()
-            }).ToArray());
+                Stack = piece.Stack.Count == 0 ? frames :
+                    piece.Stack.Concat(frames.Where(frame => !piece.Stack.Contains(frame))).ToArray()
+            }).ToArray()) { _text = this._text };
     }
 
-    private sealed class MappedBuilder(int limit)
+    // Record output offsets for a handful of exact authored opening brackets without
+    // retaining the entire campaign's expansion mappings. Partial slices are common.
+    private sealed class BindingPositions(Dictionary<WmlStaticSourceRange, List<int>> positions)
+    {
+        private readonly ILookup<WmlStaticSource, WmlStaticSourceRange> _points = positions.Keys.ToLookup(point => point.Source);
+
+        public void Observe(MappedText text, int start, int length, int outputOffset)
+        {
+            var cursor = 0;
+            foreach (var piece in text.Pieces)
+            {
+                if (cursor >= start + length) break;
+                var origin = piece.Origin;
+                if (cursor + origin.Length > start && _points.Contains(origin.Source))
+                    foreach (var point in _points[origin.Source])
+                    {
+                        var offset = point.StartOffset - origin.StartOffset;
+                        var relative = cursor + offset - start;
+                        if ((uint)offset < (uint)origin.Length && (uint)relative < (uint)length)
+                            positions[point].Add(outputOffset + relative);
+                    }
+                cursor += origin.Length;
+            }
+        }
+    }
+
+    private sealed class MappedBuilder(int limit, bool discard = false, StringBuilder? bindingOutput = null,
+        BindingPositions? positions = null, RegistrationOrigins? registrationOrigins = null)
     {
         private readonly List<Piece> _pieces = [];
         private int _length;
+        public void AppendSlice(MappedText text, int start, int length)
+        {
+            if (!discard) Append(text.Slice(start, length));
+            else if (bindingOutput is not null) AppendText(text, start, length);
+        }
+
+        private void AppendText(MappedText value, int start, int length)
+        {
+            if (length > limit - bindingOutput!.Length)
+                throw new EvaluationLimitException("Static evaluation exceeded its output character limit.") { IsOutputLimit = true };
+            positions?.Observe(value, start, length, bindingOutput.Length);
+            registrationOrigins?.Observe(value, start, length);
+            bindingOutput.Append(value.Text, start, length);
+        }
+
         public void Append(MappedText text)
         {
+            if (discard)
+            {
+                if (bindingOutput is not null && text.Length != 0) AppendText(text, 0, text.Length);
+                return;
+            }
             if (text.Length > limit - _length)
                 throw new EvaluationLimitException("Static evaluation exceeded its output character limit.") { IsOutputLimit = true };
             _length += text.Length;
@@ -956,6 +1340,7 @@ public sealed partial class WmlStaticEvaluator
                 if (_pieces.Count > 0 && _pieces[^1] is var previous &&
                     previous.Origin.Source == piece.Origin.Source &&
                     previous.Origin.StartOffset + previous.Origin.Length == piece.Origin.StartOffset &&
+                    previous.LocalInvocationResidual == piece.LocalInvocationResidual &&
                     previous.InspectionBoundaryId == piece.InspectionBoundaryId &&
                     previous.IsInspectionClosingBoundary == piece.IsInspectionClosingBoundary &&
                     previous.Stack.SequenceEqual(piece.Stack))

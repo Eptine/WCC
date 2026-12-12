@@ -26,7 +26,7 @@ public partial class MainWindowViewModel
     }
     public string? AttackDescription
     {
-        get => AttackText(AttackDisplayValue(_attackDescriptionWml, "description"));
+        get => AttackText(DisplayMacroScalar(AttackDisplayValue(_attackDescriptionWml, "description")));
         set => SetAttackText(ref _attackDescriptionWml, value, "description", true, AttackDescriptionIsEditable);
     }
     public string? AttackIcon
@@ -50,7 +50,8 @@ public partial class MainWindowViewModel
     private void SetAttackText(ref string? direct, string? value, string key, bool translate, bool editable,
         [CallerMemberName] string? property = null)
     {
-        if (IsSynchronizingUi || !editable || value is null || AttackText(AttackDisplayValue(direct, key)) == value) return;
+        if (IsSynchronizingUi || !editable || value is null || AttackText(key == "description"
+                ? DisplayMacroScalar(AttackDisplayValue(direct, key)) : AttackDisplayValue(direct, key)) == value) return;
         if (!WccWmlPlainTextCodec.TryEncodeInput(value, translate, AttackDisplayValue(direct, key), out var encoded, out var problem))
         { Status = problem; return; }
         if (key == "description" && GetSelectedAttackDocument() is { } document)
@@ -67,11 +68,13 @@ public partial class MainWindowViewModel
         _attackDescriptionWml = SelectedAttack?.Attack.DescriptionWml;
         _attackIcon = SelectedAttack?.Attack.Icon;
         OnPropertyChanged(nameof(AttackName)); OnPropertyChanged(nameof(AttackDescription)); OnPropertyChanged(nameof(AttackIcon));
+        OnPropertyChanged(nameof(AttackDescriptionMacroSource));
         RaiseAttackEditingStateChanged();
     }
 
     private void RaiseAttackEditingStateChanged()
     {
+        OnPropertyChanged(nameof(AttackParameters));
         foreach (var property in new[] { nameof(AttackName), nameof(AttackDescription), nameof(AttackIcon) })
         {
             OnPropertyChanged(property + "IsEditable");

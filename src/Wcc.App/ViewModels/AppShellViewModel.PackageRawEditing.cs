@@ -95,7 +95,7 @@ public partial class AppShellViewModel
     public bool CanEditPackageScenarioRaw => !IsShellBusy && !HasOtherPackageRawChanges &&
         (_packageScenarioRawDraft is { } pending ? pending.Draft.IsCurrent() : CapturePackageScenarioRawEdit() is not null);
 
-    private bool HasOtherPackageRawChanges => _campaignEditorDirty || _scenarioEditorDirty || _unitEditorDirty ||
+    private bool HasOtherPackageRawChanges => _campaignEditorDirty || HasScenarioWorkingCopyChanges || _unitEditorDirty ||
         _libraryUnitEditorDirty || CampaignEditor.HasCampaignSourceDrafts || CampaignEditor.HasCampaignSourceChanges ||
         ScenarioEditor.HasWccInlineDrafts || ScenarioEditor.HasWccMusicScheduleDrafts || ScenarioEditor.HasWccSourceRecipeDrafts;
 
@@ -123,7 +123,7 @@ public partial class AppShellViewModel
             ScenarioSession is not { Scope: WccEditorSessionScope.Project, CanWrite: true } ||
             CampaignEditor.CampaignEntryCatalog is not { } catalog ||
             CampaignEditor.SelectedCampaignEntry is not { IsContextComplete: true, Plan: { } plan } entry ||
-            LibrarySnapshot is not { } snapshot || FindCurrentProjectRevisionId(snapshot) is not { } root ||
+            ProjectSourceSnapshot is not { } snapshot || FindCurrentProjectRevisionId(snapshot) is not { } root ||
             catalog.Capture is not { IsCaptureComplete: true, EntrySource: { } main } ||
             main.Text != CampaignEditor.GetCurrentMainSourceRawWml() ||
             ScenarioEditor.CurrentScenarioAsset is not { SourcePath: { } sourcePath, RawTextSnapshot: { } baseline } asset ||
@@ -136,11 +136,16 @@ public partial class AppShellViewModel
             !IsPathInsideRoot(ProjectSession.RootPath!, sourcePath) ||
             PathsEqual(sourcePath, main.Path) || catalog.Entries.Any(item => PathsEqual(item.OwnerSource?.Path, sourcePath)) ||
             membership.OwnerSource is not { } source || !PathsEqual(source.Path, sourcePath) || source.Text != baseline ||
-            !_campaignEntryMemberships.TryGetValue(entry.Identity, out var observation) || !observation.IsComplete)
+            !_campaignEntryMemberships.TryGetValue(entry.Identity, out var observation) ||
+            !observation.HasCompleteMembershipInventory || !rawSource && !observation.IsComplete)
             return null;
         var context = ScenarioEditor.EvaluationContext;
         var occurrences = membership.Owners.Where(item => item.Context.SemanticKey == context.SemanticKey).Take(2).ToArray();
-        if (occurrences.Length != 1 || occurrences[0].Owner.OpeningOrigin is not { } opening ||
+        if (occurrences.Length != 1 || !observation.Contexts.Any(item =>
+                item.Context.SemanticKey == context.SemanticKey && ReferenceEquals(item.Evaluation, occurrences[0].Evaluation) &&
+                (item.IsComplete || rawSource && WccCampaignScenarioCatalog.CanInspectUnresolvedScenarioSource(
+                    occurrences[0], membership.DisplayScenarioSpan))) ||
+            occurrences[0].Owner.OpeningOrigin is not { } opening ||
             !PathsEqual(opening.Source.Path, source.Path) || opening.Source.Text != baseline ||
             opening.StartOffset != document.BlockSpan.StartIndex) return null;
         var projectSession = ProjectSession;
@@ -154,7 +159,7 @@ public partial class AppShellViewModel
         { EntryReview = new WccCampaignEntryReviewIntent(main, entry.Identity) };
         bool Current() => ReferenceEquals(project, CampaignEditor.CurrentProject) && projectSession == ProjectSession &&
             scenarioSession == ScenarioSession && ProjectSession.CanWrite && ScenarioSession.CanWrite &&
-            ReferenceEquals(snapshot, LibrarySnapshot) && FindCurrentProjectRevisionId(snapshot) == root &&
+            ReferenceEquals(snapshot, ProjectSourceSnapshot) && FindCurrentProjectRevisionId(snapshot) == root &&
             ReferenceEquals(catalog, CampaignEditor.CampaignEntryCatalog) &&
             CampaignEditor.SelectedCampaignEntry?.Identity == entry.Identity &&
             ReferenceEquals(asset, ScenarioEditor.CurrentScenarioAsset) &&
@@ -165,7 +170,7 @@ public partial class AppShellViewModel
             PathsEqual(asset.SourcePath, sourcePath) && main.Text == CampaignEditor.GetCurrentMainSourceRawWml() &&
             BuildWesnothSourceResourceProfileIdentity(ResolvePinnedProjectSourceResourceProfile()) == profileIdentity &&
             (!rawSource || !CampaignEditor.IsCampaignFieldSaveBusy && !ScenarioEditor.IsWccInlineSaveBusy && !HasOtherPackageRawChanges) &&
-            (rawSource || !HasPackageScenarioRawDraft && !_campaignEditorDirty && !_scenarioEditorDirty);
+            (rawSource || !HasPackageScenarioRawDraft && !_campaignEditorDirty && !HasScenarioWorkingCopyChanges);
         return new(state, asset, document, asset.Documents.IndexOf(document), Current);
     }
 
@@ -224,13 +229,13 @@ public partial class AppShellViewModel
         bool Current() => ReferenceEquals(pending, _packageScenarioRawDraft) && pending.Version == _packageScenarioRawVersion &&
             identity.IsCurrent(this) && draft.IsCurrent();
         void Invalidate() => _collectedSaveCoordinator.InvalidateSession();
-        _collectedSaveCoordinator.SetSession([state]);
         CampaignEditor.CollectedSaveAuthorityChanging += Invalidate;
         ScenarioEditor.CollectedSaveAuthorityChanging += Invalidate;
         try
         {
-            var prepared = await MeasureSavePhaseAsync("Check selected campaign", () => Task.Run(async () =>
-                await _collectedSaveCoordinator.PrepareAsync([request], cancellationToken), cancellationToken));
+            if (!await MeasureSavePhaseAsync("Capture save session", () => _collectedSaveCoordinator.SetSessionAsync([state], cancellationToken)) || !Current())
+            { Status = "The package context changed while preparing the save. Your RAW text is retained."; return false; }
+            var prepared = await MeasureSavePhaseAsync("Check selected campaign", () => PrepareCheckedSourceAsync([request], cancellationToken));
             if (!prepared.IsPrepared || prepared.Ticket is null) { Status = prepared.Diagnostic; return false; }
             if (!Current()) { Status = "The package context changed during review. Your RAW text is retained."; return false; }
             SetGlobalSaveActivity(true, "Writing the scenario checked in the selected campaign...");
@@ -256,7 +261,7 @@ public partial class AppShellViewModel
             _packageScenarioRawVersion++;
             RefreshPendingEditorChanges();
             ClearCurrentScenarioDirty();
-            await RefreshOwnedProjectPackageIndexAsync();
+            await RefreshCommittedProjectSourceIndexAsync(result.CommittedChanges);
             if (!await MeasureSavePhaseAsync("Restore saved scenario selection", () => RestoreCheckedPackageScenarioSelectionAsync(identity.Project, identity.CampaignSession,
                     draft.Asset, draft.ScenarioIndex, state.EntryReview!.SelectedEntryIdentity))) return false;
             Status = DescribeCollectedSaveResult(result);
@@ -276,8 +281,11 @@ public partial class AppShellViewModel
     private async Task<bool> RestoreCheckedPackageScenarioSelectionAsync(WccProject? project, WccEditorSessionContext session,
         ScenarioFileAsset asset, int documentIndex, string entryIdentity)
     {
-        await WaitForCampaignEntriesAsync();
-        await ScenarioEditor.WaitForScenarioUiLoadingAsync();
+        using (BeginSavePhaseMeasurement("Wait for campaign entries during selection restore"))
+            await WaitForCampaignEntriesAsync();
+        using (BeginSavePhaseMeasurement("Wait for scenario previews during selection restore"))
+            await ScenarioEditor.WaitForScenarioUiLoadingAsync();
+        using var matchMeasurement = BeginSavePhaseMeasurement("Match and bind saved scenario selection");
         if (!ReferenceEquals(project, CampaignEditor.CurrentProject) || ProjectSession != session)
         { Status = "The scenario was saved; reopen its project to refresh the selected source."; return false; }
         var selectedDocument = asset.Documents.ElementAtOrDefault(documentIndex);
@@ -301,7 +309,7 @@ public partial class AppShellViewModel
         string? profileIdentity, long requestVersion, long beforeNavigationVersion)
     {
         if (!HasPendingEditorChanges && CampaignEditor.CampaignEntryCatalog is { } afterCatalog &&
-            LibrarySnapshot is { } afterSnapshot && project is not null && requestVersion == _campaignEntryNavigationRequestVersion)
+            ProjectSourceSnapshot is { } afterSnapshot && project is not null && requestVersion == _campaignEntryNavigationRequestVersion)
             _packageRawNavigationPublication = new(++_packageRawNavigationPublicationVersion, beforeCatalog,
                 afterCatalog, afterSnapshot, project, session, asset, beforeDocumentIds, profileIdentity,
                 requestVersion, beforeNavigationVersion, _campaignEntryNavigationVersion);
@@ -330,7 +338,7 @@ public partial class AppShellViewModel
             publication.AfterNavigationVersion != _campaignEntryNavigationVersion ||
             !ReferenceEquals(publication.BeforeCatalog, beforeCatalog) ||
             !ReferenceEquals(publication.AfterCatalog, CampaignEditor.CampaignEntryCatalog) ||
-            !ReferenceEquals(publication.AfterSnapshot, LibrarySnapshot) ||
+            !ReferenceEquals(publication.AfterSnapshot, ProjectSourceSnapshot) ||
             !ReferenceEquals(publication.Project, project) || !ReferenceEquals(project, CampaignEditor.CurrentProject) ||
             publication.Session != session || session != ProjectSession || HasPendingEditorChanges ||
             publication.ProfileIdentity != BuildWesnothSourceResourceProfileIdentity(ResolvePinnedProjectSourceResourceProfile()))

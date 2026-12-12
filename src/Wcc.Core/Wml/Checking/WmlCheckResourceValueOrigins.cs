@@ -43,7 +43,8 @@ public sealed class WmlCheckResourceValueOrigins
         int ownerOutputOffset = 0, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (!_evaluation.IsComplete || !_segmentsAreOrdered || contribution is not { ValueMappingIsExact: true } ||
+        if ((!_evaluation.IsComplete && !_evaluation.HasOnlyLocalInvocationFailures) ||
+            !_segmentsAreOrdered || contribution is not { ValueMappingIsExact: true } ||
             valueText is null || valueText.Length == 0 || ownerOutputOffset < 0 ||
             contribution.ValueOutputOffset < 0 || contribution.ValueOutputLength != valueText.Length ||
             contribution.AssignmentOutputOffset < 0 || contribution.AssignmentOutputLength <= 0 ||

@@ -22,6 +22,7 @@ public sealed class WmlScenarioInspectionResult
     public WmlStaticScalarProjection Projection { get; }
     /// <summary>All processing and retained structure completed, with every omission proved under root units.</summary>
     public bool IsComplete { get; }
+    internal bool HasLocallyReadableFields { get; init; }
     public WmlEvaluationContext Context { get; }
     public WmlStaticSource EntrySource { get; }
     public string Identity { get; }

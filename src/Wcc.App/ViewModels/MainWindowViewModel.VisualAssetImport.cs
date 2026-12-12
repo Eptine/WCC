@@ -1,6 +1,7 @@
 using System;
 using System.Threading.Tasks;
 using Wcc.Core.References;
+using Wcc.Core.Scenarios;
 using Wcc.Core.Wml;
 
 namespace Wcc.App.ViewModels;
@@ -10,6 +11,45 @@ internal sealed record UnitVisualAssetImportRequest(string PackageRoot, string U
 
 public partial class MainWindowViewModel
 {
+    internal Func<string, Task<string?>>? CheckPackageBeforeImageImportAsync { get; set; }
+    internal Func<string, Task<IDisposable?>>? EnterPackageImageTransferAsync { get; set; }
+    internal Action<string, string>? PackageImageWritten { get; set; }
+    internal Func<string, ProjectMediaTransfer?>? ProjectImageTransfer { get; set; }
+    internal bool UseManagedPackageImageImporter { get; set; }
+    private readonly WccProjectSourceEditCoordinator _imageImportCoordinator = new();
+
+    private async Task<WccPackageImageImportResult> ImportUnitImageAsync(string root, string path,
+        WccPackageImageTarget target, string unitId, ProjectMediaTransfer? transfer)
+    {
+        WccPackageImageImportResult result;
+        if (UseManagedPackageImageImporter && transfer is null)
+            result = await Task.Run(() => WccPackageImageImporter.Import(root, path, target, unitId));
+        else
+        {
+            if (transfer is null && ProjectImageTransfer is not null)
+                return new(WccPackageImageImportStatus.InvalidPackageRoot, ErrorMessage: "The project or unit changed. Reopen the image picker after Save finishes.");
+            var asset = _currentUnitAsset;
+            var unit = SelectedUnit;
+            var variant = SelectedVisualVariant;
+            var attack = SelectedAttack;
+            var animation = SelectedAnimation;
+            var version = EditVersion;
+            var original = asset?.RawTextSnapshot;
+            var id = _unitId;
+            // The native commit runs on a worker. The picker performs its full UI
+            // and draft check before the transfer and again before applying the path.
+            bool Current() => (transfer?.IsCurrent() ?? true) && !IsReadOnly && WritablePackageAssetRoot == root &&
+                ReferenceEquals(asset, _currentUnitAsset) && ReferenceEquals(unit, SelectedUnit) && original == asset?.RawTextSnapshot &&
+                ReferenceEquals(variant, SelectedVisualVariant) && ReferenceEquals(attack, SelectedAttack) &&
+                ReferenceEquals(animation, SelectedAnimation) && version == EditVersion && id == _unitId;
+            result = await (transfer?.Writer ?? _imageImportCoordinator).ImportProjectImageAsync(root, path, target, unitId, Current);
+            transfer?.Publish(result.CommittedChanges);
+        }
+        if (result.DestinationPath is { } destination && result.ImportedSha256 is { } hash)
+            PackageImageWritten?.Invoke(destination, hash);
+        return result;
+    }
+
     internal UnitVisualAssetImportRequest? CaptureVisualAssetImportRequest(string fieldKey,
         out string? problem, Func<bool>? hostIsCurrent = null)
     {
@@ -52,13 +92,16 @@ public partial class MainWindowViewModel
     internal async Task<bool> ImportVisualAssetAsync(UnitVisualAssetImportRequest request, string sourcePath)
     {
         ArgumentNullException.ThrowIfNull(request);
+        var project = UseManagedPackageImageImporter ? null : ProjectImageTransfer?.Invoke(request.PackageRoot);
+        using var transfer = EnterPackageImageTransferAsync is { } enter ? await enter(request.PackageRoot) : null;
+        if (CheckPackageBeforeImageImportAsync is { } check && await check(request.PackageRoot) is { } change)
+        { Status = change; return false; }
         if (!request.IsCurrent())
         {
             Status = "The unit source or editing context changed. Reopen its image picker.";
             return false;
         }
-        var result = await Task.Run(() => WccPackageImageImporter.Import(
-            request.PackageRoot, sourcePath, request.Target, request.UnitId));
+        var result = await ImportUnitImageAsync(request.PackageRoot, sourcePath, request.Target, request.UnitId, project);
         if (!result.IsSuccess || string.IsNullOrWhiteSpace(result.WmlPath))
         {
             Status = "Could not import the selected image: " + (result.ErrorMessage ?? result.Status.ToString());

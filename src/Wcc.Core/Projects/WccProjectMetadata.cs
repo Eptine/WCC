@@ -10,7 +10,7 @@ public readonly record struct WccProjectId(Guid Value)
 
 public static class WccProjectMetadataFormat
 {
-    public const int CurrentVersion = 1;
+    public const int CurrentVersion = 2;
 }
 
 /// <summary>

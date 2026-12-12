@@ -3,6 +3,9 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Wcc.App.ViewModels.Wcc;
+using Wcc.Core.Campaigns;
+using Wcc.Core.Instrumentation;
 using Wcc.Core.Library;
 using Wcc.Core.References;
 using Wcc.Core.Scenarios;
@@ -15,8 +18,9 @@ public partial class ScenarioWindowViewModel
     private CancellationTokenSource? _staticInitialValuesCancellation;
     private long _staticInitialValuesGeneration;
     private Task _staticInitialValuesTask = Task.CompletedTask;
-    private readonly StaticInitialValuesWorkCache<WccStaticSourceCaptureResult> _staticSourceCaptureCache = new();
-    private readonly StaticInitialValuesContextCache<StaticInitialValuesResult> _staticEvaluationCache = new();
+    private readonly StaticInitialValuesPhysicalWork _staticInitialValuesPhysicalWork = new();
+    private readonly StaticInitialValuesWorkCache<WccStaticSourceCaptureResult> _staticSourceCaptureCache;
+    private readonly StaticInitialValuesContextCache<StaticInitialValuesResult> _staticEvaluationCache;
     private StaticRootRevisionSelection? _staticRootRevisionSelection;
     private string? _staticInitialValuesFailureDiagnostic;
     private string? _staticInitialValuesPublicationRejection;
@@ -51,6 +55,15 @@ public partial class ScenarioWindowViewModel
     public bool HasStaticInitialValuesDisplay =>
         HasStaticInitialValues || !string.IsNullOrWhiteSpace(StaticInitialValuesStatus);
 
+    /// <summary>
+    /// Joins already registered static evaluation and source-capture workers,
+    /// including retired work and its descendants. This does not refresh or
+    /// cancel the editor; callers stop their producers before terminal cleanup.
+    /// Caller cancellation stops waiting without abandoning worker ownership.
+    /// </summary>
+    public Task WaitForStaticEvaluationWorkAsync(CancellationToken cancellationToken = default) =>
+        _staticInitialValuesPhysicalWork.WaitAsync(cancellationToken);
+
     private void CancelStaticInitialValues(bool reuseStaticSources = false)
     {
         lock (_wccInitialFieldRefreshGate)
@@ -58,12 +71,16 @@ public partial class ScenarioWindowViewModel
             RevokeCapturedScenarioOverlays();
             InvalidateWccFieldEditing();
             _staticInitialValuesGeneration++;
+            _deferredScenarioContextWarm = null;
+            _scenarioTabPreparationStarted = null;
             var cancellation = _staticInitialValuesCancellation;
             _staticInitialValuesCancellation = null;
             cancellation?.Cancel();
             cancellation?.Dispose();
             if (!reuseStaticSources)
             {
+                // A fresh capture can change resources at the same path and revision.
+                UnitThumbnailSourceVersion++;
                 _staticEvaluationCache.Clear();
                 _staticSourceCaptureCache.Clear();
                 ClearScenarioContextWarm();
@@ -135,6 +152,8 @@ public partial class ScenarioWindowViewModel
         CancellationToken cancellationToken)
     {
         var inspectionBinding = _scenarioInspectionBinding;
+        var loaded = _sourceHostSession.Scope == WccEditorSessionScope.Project
+            ? _campaignPresetHost?.LoadedCampaignSourceCapture : null;
         var capturedBinding = CaptureScenarioEvaluationBinding(source, plan, snapshot, visibleRevisions,
             rootSelection, addonsPath, profileIdentity);
         bool Refuse(bool condition, string fence) => RecordStaticPublicationRejection(condition, fence, generation, document, context);
@@ -150,10 +169,12 @@ public partial class ScenarioWindowViewModel
             var scope = new StaticEvaluationScopeKey(source.Path, source.ContentHash,
                 plan, snapshot, visibleRevisions, rootSelection, addonsPath, profileIdentity)
                 { InspectionBinding = inspectionBinding, CapturedBinding = capturedBinding };
-            var result = await _staticEvaluationCache.GetAsync(scope, key, workToken => ReadCapturedOrEvaluateStaticValuesAsync(
-                capturedBinding, context, () => EvaluateStaticInitialValuesAsync(
-                source, context, plan, snapshot, visibleRevisions, rootSelection, addonsPath, profileIdentity,
-                workToken, inspectionBinding), workToken), cancellationToken);
+            StaticInitialValuesResult result;
+            using (WccStaticSourceCapture.UseOpenPackageDependencies(loaded))
+                result = await _staticEvaluationCache.GetAsync(scope, key, workToken => ReadCapturedOrEvaluateStaticValuesAsync(
+                    capturedBinding, context, () => EvaluateStaticInitialValuesAsync(
+                    source, context, plan, snapshot, visibleRevisions, rootSelection, addonsPath, profileIdentity,
+                    workToken, inspectionBinding, loaded), workToken), cancellationToken);
             // Cancellation and its collection revocation must finish either
             // before this fence or after publication, never between the two.
             lock (_wccInitialFieldRefreshGate)
@@ -210,6 +231,7 @@ public partial class ScenarioWindowViewModel
                 _rawEditorReferenceSnapshot = result.ReferenceEvidence is { } evidence
                     ? new(source, evidence, generation, context.SemanticKey) : null;
                 _staticInitialValuesFailureDiagnostic = result.Diagnostic;
+                _loadedScalarCapture = result.IsComplete ? result.ScalarSourceCapture : null;
                 _wccCapturedImageResources = result.ImageResources;
                 _wccCapturedImageResourcesUnavailableReason = result.Diagnostic;
                 PublishStaticInitialValues(source, document, result.Projection, context, result.IsComplete,
@@ -269,7 +291,8 @@ public partial class ScenarioWindowViewModel
         IReadOnlySet<WccPackageRevisionId>? visibleRevisions,
         StaticRootRevisionSelection? rootSelection,
         string? addonsPath, string profileIdentity,
-        CancellationToken cancellationToken, ScenarioInspectionBinding? inspectionBinding = null)
+        CancellationToken cancellationToken, ScenarioInspectionBinding? inspectionBinding = null,
+        WccStaticSourceCaptureResult? campaignCapture = null)
     {
         if (inspectionBinding is not null)
             return HasCurrentScenarioInspectionBinding(inspectionBinding, source, plan, snapshot, rootSelection,
@@ -311,9 +334,10 @@ public partial class ScenarioWindowViewModel
                 var captureKey = new StaticCaptureKey(snapshot, plan, rootRevisions[0], entryPath,
                     entryHash, source.Path, source.ContentHash, addonsPath, profileIdentity);
                 var capture = await _staticSourceCaptureCache.GetAsync(captureKey,
-                    workToken => WccStaticSourceCapture.CaptureAsync(
-                        snapshot, rootRevisions[0], entryPath, canOverlay ? [source] : null, workToken,
-                        configuredAddonsPath: addonsPath),
+                    async workToken => WccStaticSourceCapture.PreferMatchingCampaignCapture(
+                        await WccStaticSourceCapture.CaptureAsync(snapshot, rootRevisions[0], entryPath,
+                            canOverlay ? [source] : null, workToken, configuredAddonsPath: addonsPath).ConfigureAwait(false),
+                        campaignCapture),
                     cancellationToken).ConfigureAwait(false);
                 if (capture.EntrySource is null)
                     return new(null, false, "Initial values are unavailable: " +
@@ -328,9 +352,8 @@ public partial class ScenarioWindowViewModel
                 imageCapture = capture;
                 captureComplete = capture.IsCaptureComplete;
                 captureDiagnostic = capture.Diagnostics.FirstOrDefault();
-                if (plan?.CampaignDefine is not null &&
-                    WmlStaticSingleplayerEnvironment.TryCreate(capture.CoreVersion, out singleplayerEnvironment))
-                    preludes = new[] { singleplayerEnvironment!.DefinitionsSource }.Concat(preludes).ToArray();
+                if (plan?.CampaignDefine is not null)
+                    WmlStaticSingleplayerEnvironment.TryCreate(capture.CoreVersion, out singleplayerEnvironment);
             }
             else if (plan is not null)
                 return new(null, false, rootRevisions.Length == 0
@@ -341,23 +364,23 @@ public partial class ScenarioWindowViewModel
             return new(null, false,
                 "Campaign sources are not indexed yet; initial values will refresh when the package index is available.");
 
-        var undefinedDifficulties = (plan?.Difficulties ?? [])
-            .Select(difficulty => difficulty.Define)
-            // This editor's configured campaign starting state is singleplayer
-            // gameplay, so editor and multiplayer-only code is not active.
-            .Concat(plan is { CampaignDefine: not null } ? ["EDITOR", "MULTIPLAYER"] : [])
-            .Where(symbol => !context.DefinedSymbols.Contains(symbol))
-            .Distinct(StringComparer.Ordinal).ToArray();
-        var request = new WmlStaticEvaluationRequest(
-            entry, context, preludes, undefinedDifficulties,
-            IsInitialEnvironmentComplete: singleplayerEnvironment is not null, IncludeResolver: resolver,
-            Limits: WmlStaticEvaluationLimits.Campaign);
-        var evaluator = new WmlStaticEvaluator();
-        var evaluation = evaluator.Evaluate(request, cancellationToken);
+        WmlStaticEvaluationRequest CreateRequest()
+        {
+            var undefined = (plan?.Difficulties ?? []).Select(difficulty => difficulty.Define)
+                .Concat(plan is { CampaignDefine: not null } ? ["EDITOR", "MULTIPLAYER"] : [])
+                .Where(symbol => !context.DefinedSymbols.Contains(symbol)).Distinct(StringComparer.Ordinal).ToArray();
+            var inputs = singleplayerEnvironment is null ? preludes :
+                new[] { singleplayerEnvironment.DefinitionsSource }.Concat(preludes).ToArray();
+            return new(entry, context, inputs, undefined, IsInitialEnvironmentComplete: singleplayerEnvironment is not null,
+                IncludeResolver: resolver, Limits: WmlStaticEvaluationLimits.Campaign);
+        }
+        var evaluation = singleplayerEnvironment is not null && plan is not null && imageCapture is { IsCaptureComplete: true }
+            ? WccCampaignScenarioCatalog.EvaluateScenarioPreview(imageCapture, plan, context, singleplayerEnvironment, cancellationToken)
+            : new WmlStaticEvaluator().Evaluate(CreateRequest(), cancellationToken);
         // A normal single-entry campaign retains its ordinary full route. Only
         // an output-buffer failure can request this distinct read-only receipt.
         if (evaluation.OutputLimitExceeded && captureComplete && imageCapture is not null && plan is not null)
-            return CreateScenarioInspectionValues(imageCapture, evaluator.InspectScenarios(request, cancellationToken));
+            return CreateScenarioInspectionValues(imageCapture, new WmlStaticEvaluator().InspectScenarios(CreateRequest(), cancellationToken));
         var projection = WmlStaticScalarProjection.Create(evaluation, cancellationToken);
         var blocking = evaluation.Diagnostics.FirstOrDefault(issue => issue.IsBlocking)
             ?? projection.Diagnostics.FirstOrDefault(issue => issue.IsBlocking);
@@ -381,8 +404,9 @@ public partial class ScenarioWindowViewModel
             singleplayerEnvironment is not null)
         {
             CanWarmDeclaredContexts = plan is not null && snapshot is not null && captureComplete,
+            ScalarSourceCapture = imageCapture,
             ImageResources = plan is not null && imageCapture is not null && captureComplete &&
-                evaluation.IsComplete && blocking is null && projection.Diagnostics.Count == 0
+                (evaluation.IsComplete && blocking is null && projection.Diagnostics.Count == 0 || projection.HasOnlyLocalInvocationFailures)
                 ? new Lazy<WccCapturedImageResourceContext>(() => WccCapturedImageResourceContext.Create(imageCapture!,
                     evaluation, projection)) : null,
             ReferenceEvidence = WmlEditorReferenceEvidence.FromEvaluation(evaluation)
@@ -534,6 +558,7 @@ public partial class ScenarioWindowViewModel
         bool IsConfiguredSingleplayer = false)
     {
         public bool CanWarmDeclaredContexts { get; init; }
+        public WccStaticSourceCaptureResult? ScalarSourceCapture { get; init; }
         public bool InspectionOnly { get; init; }
         public WmlScenarioInspectionResult? Inspection { get; init; }
         public WmlEditorReferenceEvidence? ReferenceEvidence { get; init; }
@@ -590,7 +615,7 @@ public partial class ScenarioWindowViewModel
     /// source change cancels every entry. Evaluation is serial to avoid keeping
     /// several large campaign graphs under construction at the same time.
     /// </summary>
-    private sealed class StaticInitialValuesContextCache<T>
+    private sealed class StaticInitialValuesContextCache<T>(StaticInitialValuesPhysicalWork physicalWork)
     {
         private readonly object _gate = new();
         private SemaphoreSlim? _evaluationGate;
@@ -626,13 +651,18 @@ public partial class ScenarioWindowViewModel
                     }
                     var workToken = _cancellation!.Token;
                     var evaluationGate = _evaluationGate!;
-                    task = Task.Run(async () =>
+                    task = physicalWork.Start(async () =>
                     {
                         await evaluationGate.WaitAsync(workToken).ConfigureAwait(false);
                         try { return await factory(workToken).ConfigureAwait(false); }
                         finally { evaluationGate.Release(); }
                     }, workToken);
                     _entries.Add(key, task);
+                }
+                else
+                {
+                    WccResolverPerformance.Count("scenario.preview.cache", detail:
+                        task.IsCompleted ? "completed task" : "join running task");
                 }
                 _task = task;
             }
@@ -644,10 +674,14 @@ public partial class ScenarioWindowViewModel
             lock (_gate) ClearUnderLock();
         }
 
-        public IReadOnlyList<(object Key, T Value)> CompletedValues()
+        public IReadOnlyList<(object Key, T Value)> CompletedValues(object? requiredScope = null)
         {
-            lock (_gate) return _entries.Where(entry => entry.Value.IsCompletedSuccessfully)
-                .Select(entry => (entry.Key, entry.Value.Result)).ToArray();
+            lock (_gate)
+            {
+                if (requiredScope is not null && !Equals(requiredScope, _scope)) return [];
+                return _entries.Where(entry => entry.Value.IsCompletedSuccessfully)
+                    .Select(entry => (entry.Key, entry.Value.Result)).ToArray();
+            }
         }
 
         private void ClearUnderLock()
@@ -669,7 +703,7 @@ public partial class ScenarioWindowViewModel
     /// while a source/host change cancels the captured work itself. Keeping only
     /// one captured source closure bounds retained campaign source memory.
     /// </summary>
-    private sealed class StaticInitialValuesWorkCache<T>
+    private sealed class StaticInitialValuesWorkCache<T>(StaticInitialValuesPhysicalWork physicalWork)
     {
         private readonly object _gate = new();
         private object? _key;
@@ -690,7 +724,7 @@ public partial class ScenarioWindowViewModel
                     _key = key;
                     _cancellation = new CancellationTokenSource();
                     var workToken = _cancellation.Token;
-                    _task = Task.Run(() => factory(workToken), workToken);
+                    _task = physicalWork.Start(() => factory(workToken), workToken);
                 }
 
                 task = _task;
@@ -717,6 +751,53 @@ public partial class ScenarioWindowViewModel
             _cancellation = null;
             _task = null;
             _key = null;
+        }
+    }
+
+    // Cache slots describe reusable results, not physical lifetimes. A caller
+    // can stop awaiting a canceled scope while its source reader is still open.
+    // Both caches register with this one owner before their workers can escape
+    // registration; replacing or clearing a cache never forgets active work.
+    private sealed class StaticInitialValuesPhysicalWork
+    {
+        private readonly object _gate = new();
+        private readonly HashSet<Task> _workers = [];
+
+        public Task<T> Start<T>(Func<Task<T>> factory, CancellationToken cancellationToken)
+        {
+            lock (_gate)
+            {
+                var task = Task.Run(factory, cancellationToken);
+                _workers.Add(task);
+                _ = task.ContinueWith(completed =>
+                {
+                    // Match unit-display workers: observe completion faults,
+                    // retain only in-flight work and let current waiters fail.
+                    _ = completed.Exception;
+                    lock (_gate) _workers.Remove(completed);
+                }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                return task;
+            }
+        }
+
+        public async Task WaitAsync(CancellationToken cancellationToken)
+        {
+            while (true)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                Task[] workers;
+                lock (_gate) workers = _workers.ToArray();
+                if (workers.Length == 0) return;
+                var completion = Task.WhenAll(workers);
+                try { await completion.WaitAsync(cancellationToken).ConfigureAwait(false); }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && completion.IsCanceled)
+                { /* Canceled workers are joined after actual completion. */ }
+                lock (_gate)
+                    foreach (var worker in workers)
+                        if (worker.IsCompleted) _workers.Remove(worker);
+                // An evaluation can register a source capture after this
+                // snapshot. Recheck the shared owner until both are quiescent.
+            }
         }
     }
 }

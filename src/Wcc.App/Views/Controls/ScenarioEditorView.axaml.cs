@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Controls;
@@ -73,6 +74,17 @@ public partial class ScenarioEditorView : UserControl
     public ScenarioEditorView()
     {
         InitializeComponent();
+        DataContextChanged += (_, _) => _rawEditorHostVersion++;
+        DetachedFromVisualTree += (_, _) => _rawEditorHostVersion++;
+    }
+
+    private long _rawEditorHostVersion;
+    private readonly WccPreviewContextSelection _previewContextSelection = new();
+    private void PreviewContextSelectionChanged(object? sender, SelectionChangedEventArgs args)
+    {
+        if (sender is ComboBox selector && DataContext is ScenarioWindowViewModel editor)
+            _previewContextSelection.RestoreAfterSelectionChanged(selector, editor, editor,
+                () => ReferenceEquals(DataContext, editor));
     }
 
     private async void ScenarioFieldVisibilityClicked(object? sender, RoutedEventArgs args)
@@ -190,6 +202,11 @@ public partial class ScenarioEditorView : UserControl
             return;
         try
         {
+            if (top.DataContext is AppShellViewModel owner && owner.IsOpenCampaignPath(file.Path.LocalPath))
+            {
+                vm.Status = await owner.WriteOpenCampaignExportAsync(file.Path.LocalPath, patched) ?? "Saved patched scenario copy.";
+                return;
+            }
             // Save As exports to a new entry; never truncate a current source,
             // protected original or hard-linked existing destination.
             await using var output = new FileStream(file.Path.LocalPath, FileMode.CreateNew,
@@ -243,33 +260,7 @@ public partial class ScenarioEditorView : UserControl
             vm.RemoveWccInlineOverride(key);
     }
 
-    private async void OpenSelectedSideRawClicked(object? sender, RoutedEventArgs e)
-    {
-        if (DataContext is not ScenarioWindowViewModel vm ||
-            vm.GetSelectedSideRawWml() is not { } rawWml)
-        {
-            return;
-        }
-
-        Window window = vm.CanEditSelectedSideRaw
-            ? new ValidatedRawCodeEditorWindow(
-                "Edit side WML",
-                rawWml,
-                "Edit exactly one authoritative [side] block. Nested leaders and unsupported [ai], [unit], [village], [variables], macros, and comments remain in this source.",
-                vm.ValidateSelectedSideRawWml,
-                vm.ApplySelectedSideRawWml)
-            : new RawCodeEditorWindow(
-                "View side WML",
-                rawWml,
-                isReadOnly: true,
-                descriptionText: vm.SelectedSide?.IsGenerated == true
-                    ? "WCC resolved attributes and child blocks, reconstructed for inspection. This read-only projection is not authored WML and is never saved. Use View side source for the captured invocation."
-                    : "Conditional or read-only side source is shown without rewriting its surrounding context.");
-        if (TopLevel.GetTopLevel(this) is Window owner)
-            await window.ShowDialog(owner);
-        else
-            window.Show();
-    }
+    private async void OpenSelectedSideRawClicked(object? sender, RoutedEventArgs e) => await OpenSelectedRawAsync(leader: false);
 
     private void AddLeaderClicked(object? sender, RoutedEventArgs e)
     {
@@ -295,29 +286,41 @@ public partial class ScenarioEditorView : UserControl
             vm.MoveSelectedLeader(1);
     }
 
-    private async void OpenSelectedLeaderRawClicked(object? sender, RoutedEventArgs e)
+    private async void OpenSelectedLeaderRawClicked(object? sender, RoutedEventArgs e) => await OpenSelectedRawAsync(leader: true);
+
+    internal WmlEditorDocumentViewModel? CreateSelectedRawDocument(bool leader)
     {
-        if (DataContext is not ScenarioWindowViewModel vm ||
-            vm.GetSelectedLeaderRawWml() is not { } rawWml)
+        if (DataContext is not ScenarioWindowViewModel vm) return null;
+        var version = _rawEditorHostVersion;
+        var draft = leader ? vm.BeginSelectedLeaderRawEdit() : vm.BeginSelectedSideRawEdit();
+        if (draft is null)
         {
-            return;
+            var text = leader ? vm.GetSelectedLeaderRawWml() : vm.GetSelectedSideRawWml();
+            if (text is null) return null;
+            var description = vm.SelectedSide?.IsGenerated == true
+                ? "WCC reconstructed this side for inspection. Use View side source to see the captured invocation."
+                : leader && vm.SelectedLeader?.IsLegacyInline == true
+                    ? "This leader uses fields on its containing [side]. Use the side's field editors to change them."
+                    : "This source is available for inspection in the current editing context.";
+            return new(leader ? "View leader source" : "View side WML", text, isReadOnly: true, descriptionText: description);
         }
+        bool CurrentHost() => version == _rawEditorHostVersion && ReferenceEquals(DataContext, vm);
+        const string reopen = "The scenario editor changed. Reopen the selected source before applying.";
+        string? Validate(string text) => CurrentHost() ? vm.ValidateSelectedChildRawEdit(draft, text) : reopen;
+        void Apply(string text)
+        {
+            if (!CurrentHost()) throw new InvalidOperationException(reopen);
+            if (!vm.ApplySelectedChildRawEdit(draft, text)) throw new InvalidOperationException(vm.Status ?? reopen);
+        }
+        var guidance = leader ? "Edit the selected [leader] block, including its unit fields and nested children."
+            : "Edit the selected [side] block, including its nested leaders, [ai], units, macros and comments.";
+        return new(leader ? "Edit nested leader WML" : "Edit side WML", draft.RawText, Apply, descriptionText: guidance, validate: Validate);
+    }
 
-        Window window = vm.CanEditSelectedLeaderRaw
-            ? new ValidatedRawCodeEditorWindow(
-                "Edit nested leader WML",
-                rawWml,
-                "Edit exactly one authoritative [leader] block. Unknown unit fields and nested children are preserved.",
-                vm.ValidateSelectedLeaderRawWml,
-                vm.ApplySelectedLeaderRawWml)
-            : new RawCodeEditorWindow(
-                "View leader source",
-                rawWml,
-                isReadOnly: true,
-                descriptionText: vm.SelectedLeader?.IsLegacyInline == true
-                    ? "This leader is represented by fields on its containing [side]. Use the typed fields or their ? raw editors; WCC will not silently convert it to [leader]."
-                    : "Conditional leader source is shown read-only rather than rewritten outside its preprocessor context.");
-
+    private async Task OpenSelectedRawAsync(bool leader)
+    {
+        if (CreateSelectedRawDocument(leader) is not { } document) return;
+        Window window = document.IsReadOnly ? new RawCodeEditorWindow(document) : new ValidatedRawCodeEditorWindow(document);
         if (TopLevel.GetTopLevel(this) is Window owner)
             await window.ShowDialog(owner);
         else
@@ -401,21 +404,27 @@ public partial class ScenarioEditorView : UserControl
             window.Show();
     }
 
+    private bool _openingStoryEditor;
+
     private async void EditIntroClicked(object? sender, RoutedEventArgs e)
     {
-        if (DataContext is not ScenarioWindowViewModel vm)
+        if (_openingStoryEditor || DataContext is not ScenarioWindowViewModel vm)
             return;
 
+        _openingStoryEditor = true;
+        using var opening = new CancellationTokenSource();
         var closed = false;
         var hostEpoch = 0L;
-        EventHandler hostChanged = (_, _) => hostEpoch++;
+        EventHandler hostChanged = (_, _) => { hostEpoch++; opening.Cancel(); };
+        void ViewDetached(object? source, VisualTreeAttachmentEventArgs args) => opening.Cancel();
         StoryEditorWindow? editor = null;
         StoryEditorWindowViewModel? storyVm = null;
         DataContextChanged += hostChanged;
+        DetachedFromVisualTree += ViewDetached;
         try
         {
-            using var session = vm.BeginWccStoryEditingSession(() => !closed && hostEpoch == 0 && ReferenceEquals(DataContext, vm) &&
-                (editor is null || ReferenceEquals(editor.DataContext, storyVm)));
+            using var session = await vm.OpenWccStoryEditingSessionAsync(() => !closed && hostEpoch == 0 && ReferenceEquals(DataContext, vm) &&
+                (editor is null || ReferenceEquals(editor.DataContext, storyVm)), opening.Token);
             if (session is null)
                 return;
             storyVm = new StoryEditorWindowViewModel(session);
@@ -426,10 +435,13 @@ public partial class ScenarioEditorView : UserControl
             { vm.Status = "Open the Story editor from its scenario window."; return; }
             await editor.ShowDialog(owner);
         }
+        catch (OperationCanceledException) when (opening.IsCancellationRequested) { }
         finally
         {
+            _openingStoryEditor = false;
             closed = true;
             DataContextChanged -= hostChanged;
+            DetachedFromVisualTree -= ViewDetached;
             if (editor is not null) editor.DataContextChanged -= hostChanged;
             storyVm?.Dispose();
         }
@@ -622,7 +634,7 @@ public partial class ScenarioEditorView : UserControl
         if (sender is not Button button || button.Tag is not string key)
             return;
 
-        ToolTip.SetTip(button, vm.GetScenarioFieldReason(key) ?? "This field is read-only in v0.1.");
+        ToolTip.SetTip(button, vm.GetScenarioFieldReason(key) ?? "Inspect the WML for this field.");
     }
 
     private void SideFieldRawPointerEntered(object? sender, PointerEventArgs e)
@@ -633,7 +645,7 @@ public partial class ScenarioEditorView : UserControl
         if (sender is not Button button || button.Tag is not string key)
             return;
 
-        ToolTip.SetTip(button, vm.GetSideFieldReason(key) ?? "This field is read-only in v0.1.");
+        ToolTip.SetTip(button, vm.GetSideFieldReason(key) ?? "Inspect the WML for this field.");
     }
     private async void OpenSideTypePickerClicked(object? sender, RoutedEventArgs e)
     {

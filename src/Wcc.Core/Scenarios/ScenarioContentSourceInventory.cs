@@ -26,29 +26,56 @@ public sealed record ScenarioContentSourceEntry(
 /// </summary>
 public static class ScenarioContentSourceInventory
 {
-    public static IReadOnlyList<ScenarioContentSourceEntry> Build(string scenarioRaw)
+    // A removed standalone fragment owns its indentation and its terminating
+    // newline. Neighbouring comments, other calls and existing blank lines stay
+    // in the source. An insertion inside the physical line also keeps it alive.
+    internal static void IncludeStandaloneRemovalLines(string source, List<WccScenarioFieldSourcePatch> patches,
+        Func<WccScenarioFieldSourcePatch, bool>? canRemoveLine = null)
+    {
+        for (var index = 0; index < patches.Count; index++)
+        {
+            var patch = patches[index];
+            if (patch.Length == 0 || patch.ReplacementText.Length != 0 || canRemoveLine?.Invoke(patch) == false) continue;
+            var lineStart = patch.Start;
+            while (lineStart > 0 && source[lineStart - 1] is not ('\r' or '\n')) lineStart--;
+            var end = patch.Start + patch.Length;
+            var lineEnd = end;
+            while (lineEnd < source.Length && source[lineEnd] is not ('\r' or '\n')) lineEnd++;
+            if (!source.AsSpan(lineStart, patch.Start - lineStart).Trim().IsEmpty ||
+                !source.AsSpan(end, lineEnd - end).Trim().IsEmpty) continue;
+            if (lineEnd < source.Length && source[lineEnd++] == '\r' &&
+                lineEnd < source.Length && source[lineEnd] == '\n') lineEnd++;
+            if (patches.Where((_, other) => other != index).Any(other =>
+                    other.Start < lineEnd && other.Start + other.Length > lineStart)) continue;
+            patches[index] = new(lineStart, lineEnd - lineStart, "");
+        }
+    }
+
+    public static IReadOnlyList<ScenarioContentSourceEntry> Build(string scenarioRaw) => Build(scenarioRaw, "scenario");
+
+    public static IReadOnlyList<ScenarioContentSourceEntry> Build(string scenarioRaw, string rootTag)
     {
         ArgumentNullException.ThrowIfNull(scenarioRaw);
         if (scenarioRaw.Length == 0) return [];
         var structure = WmlAuthoredStructureScanner.Scan(scenarioRaw);
-        var tree = WmlProjectionTreeParser.Parse(structure.MaskedText);
-        var scenario = tree.Roots.FirstOrDefault(node => node.TagName.Equals("scenario", StringComparison.OrdinalIgnoreCase));
-        if (scenario is null || !HasClosingLine(scenario, structure)) return [];
+        var tree = WmlProjectionTreeParser.ParseAuthored(scenarioRaw, structure);
+        var scenario = tree.Roots.FirstOrDefault(node => node.TagName.Equals(rootTag, StringComparison.OrdinalIgnoreCase));
+        if (scenario is not { HasClosingTag: true }) return [];
 
         var entries = new List<ScenarioContentSourceEntry>();
         var childRanges = scenario.Children.Select(child => (
             Start: structure.Lines[child.StartLine].StartOffset,
-            End: structure.Lines[Math.Clamp(child.EndLineExclusive - 1, 0, structure.Lines.Count - 1)].ContentEndOffset)).ToArray();
+            End: child.GetContentEndOffset(structure))).ToArray();
         foreach (var child in scenario.Children)
         {
-            if (!HasClosingLine(child, structure)) continue;
+            if (!child.HasClosingTag) continue;
             var first = structure.Lines[child.StartLine];
-            var last = structure.Lines[child.EndLineExclusive - 1];
+            var end = child.GetContentEndOffset(structure);
             var opening = structure.MaskedText.AsSpan(first.StartOffset, first.ContentEndOffset - first.StartOffset).Trim();
             var name = opening[1..^1].Trim().ToString();
             entries.Add(new ScenarioContentSourceEntry(ScenarioContentSourceKind.ChildTag, name,
-                first.StartOffset, last.ContentEndOffset,
-                scenarioRaw[first.StartOffset..last.ContentEndOffset], child.StartLine + 1)
+                first.StartOffset, end,
+                scenarioRaw[first.StartOffset..end], child.StartLine + 1)
             { IsConditional = structure.ConditionalLines[child.StartLine] });
         }
 
@@ -71,14 +98,6 @@ public static class ScenarioContentSourceInventory
             { IsConditional = structure.ConditionalLines[startLine] });
         }
         return entries.OrderBy(entry => entry.StartOffset).ToArray();
-    }
-
-    private static bool HasClosingLine(WmlProjectionNode node, WmlAuthoredStructure structure)
-    {
-        if (node.EndLineExclusive <= node.StartLine || node.EndLineExclusive > structure.Lines.Count) return false;
-        var line = structure.Lines[node.EndLineExclusive - 1];
-        return structure.MaskedText.AsSpan(line.StartOffset, line.ContentEndOffset - line.StartOffset).Trim()
-            .Equals($"[/{node.TagName}]", StringComparison.OrdinalIgnoreCase);
     }
 
     private static int FindLine(IReadOnlyList<WmlPhysicalSourceLine> lines, int offset)

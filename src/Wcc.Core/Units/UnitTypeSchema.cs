@@ -2,7 +2,7 @@ namespace Wcc.Core.Units;
 
 public static class UnitTypeSchema
 {
-    public static readonly HashSet<string> KnownKeys = new(StringComparer.OrdinalIgnoreCase)
+    public static readonly HashSet<string> KnownKeys = new(UnitGeneralFlags.Keys, StringComparer.OrdinalIgnoreCase)
     {
         "id",
         "name",
@@ -19,6 +19,7 @@ public static class UnitTypeSchema
         "alignment",
         "advances_to",
         "cost",
+        UnitRecallCostSource.Key,
         "usage",
         "description",
         "abilities_list"

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using Wcc.Core.Campaigns;
 using Wcc.Core.Library;
+using Wcc.Core.Projects;
 using Wcc.Core.Wml;
 
 namespace Wcc.App.ViewModels;
@@ -12,11 +13,32 @@ public partial class CampaignWindowViewModel
     private WccCampaignEntryCatalogProjection? _campaignEntryCatalog;
     private CampaignFieldConfiguration? _campaignEntryCatalogConfiguration;
     private WccCampaignEntry? _selectedCampaignEntry;
+    private WccCampaignEntry? _managedChapterScenarioEntry;
 
     /// <summary>Menu entries from the current immutable package capture, never independent projects.</summary>
     public IReadOnlyList<WccCampaignEntry> CampaignEntries => _campaignEntryCatalog?.Entries ?? [];
     public WccCampaignEntryCatalogProjection? CampaignEntryCatalog => _campaignEntryCatalog;
     public WccStaticSourceCaptureResult? CampaignEntryCapture => _campaignEntryCatalog?.Capture;
+    internal WccStaticSourceCaptureResult? LoadedCampaignSourceCapture => CampaignEntryCapture ?? _campaignPresetCapture;
+
+    // Scenario can ask under its own editor lock. Read the published menu and its
+    // binding without acquiring the campaign lock during a graph or preview refresh.
+    internal WmlCampaignEvaluationPlan? CapturedEventDifficultyPlan(WmlCampaignEvaluationPlan? preview,
+        WccLibrarySnapshot? snapshot, WccPackageRevisionId? rootRevision, string? addonsRoot, string? profileIdentity)
+    {
+        if (preview is null || snapshot is null || rootRevision is null || _campaignHasRawSourceChanges ||
+            _campaignProjectionBinding is not { } binding || !IsCurrentCampaignBinding(binding) ||
+            !ReferenceEquals(binding.Configuration.Snapshot, snapshot) || binding.Configuration.RootRevision != rootRevision ||
+            binding.Configuration.AddonsRoot != addonsRoot || binding.Configuration.RuntimeIdentity != profileIdentity ||
+            _campaignEntryCatalog is not { IsComplete: true, Entries: [var entry] } catalog ||
+            !ReferenceEquals(_campaignProjection, catalog.Menu) || !ReferenceEquals(entry, _selectedCampaignEntry) ||
+            entry.Plan is not { IsContextDiscoveryComplete: true } plan ||
+            !SamePresentationPath(plan.CampaignMainSourcePath, preview.CampaignMainSourcePath) ||
+            plan.CampaignMainTextHash != preview.CampaignMainTextHash || plan.CampaignId != preview.CampaignId ||
+            !plan.Contexts.Select(context => context.SemanticKey).SequenceEqual(preview.Contexts.Select(context => context.SemanticKey)))
+            return null;
+        return plan;
+    }
     public bool HasMultipleCampaignEntries => CampaignEntries.Count > 1;
     public bool CanSelectCampaignEntry => !IsCampaignUiLoading && !IsCampaignSourceLoading &&
         !IsCampaignFieldSaveBusy && CampaignEntries.Count != 0;
@@ -77,6 +99,7 @@ public partial class CampaignWindowViewModel
         _savedCampaignEntryPublication = null;
         _campaignEntryCatalogConfiguration = null;
         _selectedCampaignEntry = null;
+        _managedChapterScenarioEntry = null;
         RaiseCampaignEntryPropertiesChanged();
     }
 
@@ -89,7 +112,27 @@ public partial class CampaignWindowViewModel
             ?? catalog.Entries.FirstOrDefault(entry => entry.CampaignId == _campaignFieldConfiguration?.Plan?.CampaignId)
             ?? catalog.Entries.FirstOrDefault();
         BindSelectedCampaignAuthoring();
+        // Managed chapter navigation binds gameplay to this exact entry plan, even
+        // when the project currently has only one physical campaign block.
+        _managedChapterScenarioEntry = RequiresManagedChapterScenarioNavigation ? _selectedCampaignEntry : null;
         RaiseCampaignEntryPropertiesChanged();
+    }
+
+    internal WmlCampaignEvaluationPlan? CurrentOrdinaryCampaignPlan(WccProject project, WccLibrarySnapshot? snapshot,
+        string? targetCompatibility)
+    {
+        lock (_campaignFieldGate)
+        {
+            if (_campaignProjectionBinding is not { } binding || !IsCurrentCampaignBinding(binding) ||
+                !ReferenceEquals(project, binding.Project) || !ReferenceEquals(snapshot, binding.Configuration.Snapshot) ||
+                _campaignEntryCatalog is not { IsComplete: true, Entries.Count: 1, Capture.EntrySource: { } root } catalog ||
+                !ReferenceEquals(catalog.Entries[0], _selectedCampaignEntry) || !ReferenceEquals(_campaignProjection, catalog.Menu) ||
+                project.SourcePath is not { } path || !SamePresentationPath(root.Path, path) ||
+                root.Text != (project.CampaignRawTextSnapshot ?? project.Campaign?.OriginalText) ||
+                targetCompatibility is not null && targetCompatibility != catalog.Menu.Context.TargetCompatibility)
+                return null;
+            return EffectiveCampaignPlan is { IsContextDiscoveryComplete: true } plan ? plan : null;
+        }
     }
 
     private WccCampaignEntryCatalogProjection? ReusableCampaignEntryCatalog(CampaignFieldConfiguration configuration,

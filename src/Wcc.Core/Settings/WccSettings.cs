@@ -12,10 +12,16 @@ public sealed class WccSettings
     public int FormatVersion { get; set; } = WccSettingsFormat.CurrentVersion;
     public List<WccWesnothInstallationProfile> WesnothInstallationProfiles { get; set; } = new();
     public string? ActiveWesnothInstallationProfileId { get; set; }
+    public string AnimationPreviewBackground { get; set; } = "Checkered";
+    public string AnimationPreviewTerrain { get; set; } = "Transparent";
+    public bool AnimationPreviewShowImageOutlines { get; set; }
+    public bool AnimationInspectorTimingExpanded { get; set; } = true;
+    public bool AnimationInspectorPositioningExpanded { get; set; }
+    public bool AnimationInspectorEffectsExpanded { get; set; }
+    public bool AnimationInspectorAdvancedExpanded { get; set; }
 
     /// <summary>
-    /// Placeholder setting for later campaign/scenario Core import decisions.
-    /// Not acted on yet in v0.1, but persisted now so the UI can expose it.
+    /// Retained for round-tripping settings from earlier releases.
     /// </summary>
     public bool ImportCoreScenarios { get; set; }
 }

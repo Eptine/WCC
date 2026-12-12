@@ -19,7 +19,7 @@ public partial class AppShellViewModel
     private UnitTypeCreationWizardSetup WithUnitCopyChoices(UnitTypeCreationWizardSetup setup,
         WccLibrarySnapshot snapshot, WccPackageRevisionId core, IReadOnlyList<WmlStaticSource> sources,
         IReadOnlyList<WmlEvaluationContext> contexts, Func<bool> current, string? addonsPath,
-        WccStaticSourceCaptureResult? readyCapture = null)
+        WccStaticSourceCaptureResult? readyCapture = null, IReadOnlyList<WccUnitTypeAuthoredCopySource>? looseSources = null)
     {
         var corePackage = snapshot.PackagesById[snapshot.RevisionsById[core].PackageId];
         var visible = setup.Destination == UnitTypeCreationDestination.Library
@@ -38,8 +38,11 @@ public partial class AppShellViewModel
                 LibraryEntityId = entity.Id, LibraryPackageId = package.Id,
                 LibrarySourceFileId = file.Id, LibraryPackageRevisionId = file.PackageRevisionId,
                 LibraryContentHash = file.ContentHash, ResourceSourceLabel = sourceLabel, ResourceSourceHint = sourceHint,
-                RaceId = inherited?.EffectiveRace ?? entity.Summary.GetValueOrDefault("race") ?? "",
-                PreviewPathResolver = inherited?.PreviewDocument is { } preview
+                FindLibraryUnit = () => FindLibraryUnitPickerPresentation(snapshot, entity),
+                RaceId = inherited?.EffectiveRace ?? UnitTypeCatalogEntryVm.DecodeSourceRace(entity.Summary.GetValueOrDefault("race")) ?? "",
+                PreviewPathResolver = inherited is { RequiresCapturedImages: true } captured
+                    ? () => ReferenceEquals(captured, CachedIndexedUnitSummary(entity, file)) ? captured.PreviewPath : null
+                    : inherited?.PreviewDocument is { } preview
                     ? () => WccUnitPreviewPathResolver.Resolve(file.StoragePath, WccSourceOrigin.WccGenerated,
                         preview, installPath).ResolvedAbsolutePath
                     : WccUnitCatalogPreview.CreateResolver(entity, file, package, installPath)
@@ -50,12 +53,22 @@ public partial class AppShellViewModel
         var libraryOptions = WccLibraryCatalogProjection.Query(snapshot,
                 new() { EntityType = WccEntityTypes.UnitType, VisibleRevisionIds = visible, Take = int.MaxValue }).Items
             .Where(item => item.PackageId is { } packageId && snapshot.PackagesById.TryGetValue(packageId, out var package)
-                && package.SourceKind == WccPackageSourceKinds.WccManagedLibrary
-                && package.StorageMode == WccPackageStorageMode.ManagedSnapshot && package.IsAvailable
+                && package.IsAvailable && (package.SourceKind == WccPackageSourceKinds.WccManagedLibrary
+                    && package.StorageMode == WccPackageStorageMode.ManagedSnapshot ||
+                    setup.Destination == UnitTypeCreationDestination.Library && item.PackageRevisionId != core &&
+                    package.StorageMode == WccPackageStorageMode.ExternalReadOnly &&
+                    (package.SourceKind == WccPackageSourceKinds.WesnothMainline || package.SourceKind == WccPackageSourceKinds.WesnothAddon))
                 && !string.IsNullOrWhiteSpace(item.ExportSymbol)
                 && snapshot.EntitiesById[item.EntityId].ParentEntityId is null)
             .Select(item => UnitOption(snapshot.EntitiesById[item.EntityId], item.ExportSymbol!,
-                "WCC Library", item.SourceRelativePath)).ToArray();
+                item.PackageDisplayName, item.SourceRelativePath))
+            .Concat((looseSources ?? []).Select(unit => new CatalogPickerOptionVm
+            {
+                ValueId = unit.Id, DisplayName = unit.Name, EmissionKind = CatalogPickerEmissionKind.RegistryId,
+                LibraryEntityId = unit.EntityId, LibraryPackageId = unit.PackageId, LibrarySourceFileId = unit.SourceFileId,
+                LibraryPackageRevisionId = unit.RevisionId, LibraryContentHash = unit.Source.ContentHash,
+                ResourceSourceLabel = "Loose unit file", ResourceSourceHint = unit.Source.Path
+            })).ToArray();
         Task<WccStaticSourceCaptureResult>? coreCapture = readyCapture is null ? null : Task.FromResult(readyCapture);
         async Task<UnitTypeCopyChoice> Capture(CatalogPickerSelection selection)
         {
@@ -65,7 +78,9 @@ public partial class AppShellViewModel
                 matches[0].LibraryPackageRevisionId is not { } revision || matches[0].LibrarySourceFileId is not { } fileId)
                 throw new ArgumentException("Choose one exact captured Core or WCC Library unit.");
             WmlStaticSource source;
-            if (revision == core)
+            var loose = looseSources?.FirstOrDefault(candidate => candidate.EntityId == entity);
+            if (loose is not null) source = loose.Source;
+            else if (revision == core)
             {
                 var path = snapshot.SourceFilesById[fileId].StoragePath;
                 var captured = sources.Where(item => path is not null && PathsEqual(item.Path, path)).ToArray();
@@ -80,7 +95,8 @@ public partial class AppShellViewModel
                 source = new(content.SourceFile.StoragePath, content.SourceFileText);
             }
             if (!current()) throw new InvalidOperationException("The source or editing context changed. Reopen the wizard.");
-            var receipt = WccUnitTypeAuthoredCopyPlanner.CaptureSource(snapshot, revision, entity, source);
+            var receipt = loose ?? WccUnitTypeAuthoredCopyPlanner.CaptureSource(snapshot, revision, entity, source,
+                libraryImport: setup.Destination == UnitTypeCreationDestination.Library);
             if (WccUnitTypeAuthoredCopyPlanner.VerifySourceFreshness(receipt) is { } stale)
                 throw new InvalidOperationException(stale);
             if (setup.Destination == UnitTypeCreationDestination.Campaign && !receipt.IsCore)
@@ -118,20 +134,46 @@ public partial class AppShellViewModel
                 configuredAddonsPath: addonsPath, includeCoreUnits: true);
             var capture = await coreCapture;
             if (!current()) throw new InvalidOperationException("The source or editing context changed. Reopen the wizard.");
-            var problem = await Task.Run(() =>
+            async Task<string?> CheckCoreDependencies(WccUnitTypeAuthoredCopySource selectedSource) => await Task.Run(() =>
             {
                 if (contexts.Count == 0) return "The complete destination evaluation contexts are unavailable.";
                 var issues = DescribeUnitCopyIssues(contexts.Select(context =>
                 {
-                    var plan = WccUnitTypeDependencyPlanner.Plan(receipt, capture, context);
+                    var plan = WccUnitTypeDependencyPlanner.Plan(selectedSource, capture, context);
                     return (Context: context, Issues: plan.IsComplete ? Array.Empty<string>() : plan.Issues.Count == 0
                         ? new[] { "The captured dependency closure is incomplete." }
                         : plan.Issues.Select(issue => issue.Diagnostic).ToArray());
                 }).ToArray());
                 return issues.Length == 0 ? null : string.Join("\n", issues);
             });
-            if (!current()) throw new InvalidOperationException("The source or editing context changed. Reopen the wizard.");
-            return new(receipt, problem);
+            var symbols = Array.Empty<string>();
+            if (setup.Destination == UnitTypeCreationDestination.Library)
+            {
+                var inspected = UnitConditionalSource.Parse(receipt.RawText);
+                // The scanner already excludes definitions owned by the unit.
+                // File-level campaign definitions are left behind when this block is copied.
+                symbols = inspected.Symbols.Where(symbol => !IsEngineCondition(symbol) &&
+                        !snapshot.FindDefinitions(core, WccEntityTypes.MacroDefinition, symbol).Any())
+                    .Order(StringComparer.Ordinal).ToArray();
+                if (symbols.Length > 0 && inspected.Problem is not null) return new(receipt, inspected.Problem);
+            }
+            if (symbols.Length == 0) return new(receipt, await CheckCoreDependencies(receipt));
+            async Task<UnitTypeCopyChoice> Select(IReadOnlyDictionary<string,bool> choices)
+            {
+                if (!choices.Keys.All(symbols.Contains)) throw new ArgumentException("Unknown copy condition.");
+                var selectedSource = receipt;
+                string? problem;
+                try
+                {
+                    selectedSource = receipt.SelectLibraryBranches(choices);
+                    problem = await CheckCoreDependencies(selectedSource);
+                }
+                catch (ArgumentException invalid) { problem = invalid.Message; }
+                catch (InvalidOperationException invalid) { problem = invalid.Message; }
+                if (!current()) throw new InvalidOperationException("The source or editing context changed. Reopen the wizard.");
+                return new(selectedSource, problem) { ConditionSymbols = symbols, SelectConditions = Select };
+            }
+            return await Select(symbols.ToDictionary(symbol => symbol, _ => false, StringComparer.Ordinal));
         }
         return new(setup.CoreBases, setup.Races, setup.MovementTypes, setup.DestinationLabel, setup.OutputDirectory, setup.Validate)
         {
@@ -139,6 +181,11 @@ public partial class AppShellViewModel
             CaptureCopySource = Capture
         };
     }
+
+    private static bool IsEngineCondition(string symbol) =>
+        symbol is "MULTIPLAYER" or "EDITOR" or "TITLE_SCREEN" or "TEST" or "DEBUG_MODE" or "APPLE" or "SKIP_CORE"
+            or "CURRENT_FILE" or "CURRENT_DIRECTORY" or "LEFT_BRACE" or "RIGHT_BRACE" or "__WMLUNITS__" or "SCHEMA_VALIDATION"
+            or "WESNOTH_VERSION" or "WESNOTH_VERSION_MAJOR" or "WESNOTH_VERSION_MINOR" or "WESNOTH_VERSION_REVISION" or "WESNOTH_VERSION_SPECIAL";
 
     private static string[] DescribeUnitCopyIssues((WmlEvaluationContext Context, string[] Issues)[] contexts) =>
         contexts.SelectMany((item, index) => item.Issues.Select(diagnostic => (Index: index, item.Context, Diagnostic: diagnostic)))
@@ -167,21 +214,41 @@ public partial class AppShellViewModel
         var sourcePath = editor.CurrentUnitAsset?.SourcePath;
         var identity = editor.EditVersion;
         if (document is null || sourcePath is null) return null;
-        var model = await CreateLibraryUnitTypeWizardModelAsync();
+        var loose = !libraryInspector && (UnitSession.Scope == WccEditorSessionScope.LooseFile ||
+            SelectedProjectUnitEntry?.OwnedAsset is { } asset && _sidebarAttachments.TryGetValue(asset, out _)) &&
+            LibrarySnapshot?.GetStoragePathCandidates(sourcePath).Any() == false;
+        var model = loose ? await CreateLibraryUnitFileWizardModelAsync(sourcePath) : await CreateLibraryUnitTypeWizardModelAsync();
         if (model is null) return null;
         if (requestVersion != _unitCopyWizardVersion || !ReferenceEquals(document, editor.SelectedUnit?.Document) || editor.EditVersion != identity)
         { model.Dispose(); Status = "The selected unit changed. Reopen the copy wizard."; return null; }
-        var item = (libraryInspector ? SelectedInspectorUnitCatalogEntry : SelectedUnitCatalogEntry)?.LibraryItem;
-        if (LibrarySnapshot is not { } snapshot || item is null || item.PackageId is not { } packageId ||
-            item.PackageRevisionId is not { } revisionId || !snapshot.PackagesById.TryGetValue(packageId, out var package)
-            || !snapshot.SourceFilesById.TryGetValue(item.SourceFileId, out var file) || file.StoragePath is null
-            || !PathsEqual(file.StoragePath, sourcePath) || item.ExportSymbol != document.Unit.Id
-            || package.SourceKind != WccPackageSourceKinds.WccManagedLibrary && FindUnitCreationCore(snapshot, revisionId) != revisionId)
-        { model.Dispose(); Status = "Editable copies currently support saved Core and WCC Library unit sources. Use Create Unit Type for other starting points."; return null; }
-        model.IsCopyCoreMode = package.SourceKind != WccPackageSourceKinds.WccManagedLibrary;
-        model.IsCopyLibraryMode = package.SourceKind == WccPackageSourceKinds.WccManagedLibrary;
+        if (loose)
+        {
+            var picked = await model.PickCopyFileAsync(sourcePath, [], picker =>
+            {
+                var matching = picker.FilteredOptions.Where(option => option.ValueId == originalId).Take(2).ToArray();
+                return Task.FromResult<CatalogPickerSelection?>(matching.Length == 1 ? matching[0].ToSelection() : null);
+            });
+            if (picked && model.SelectedCopy is { } copy && copy.Id == originalId && copy.Source.Text == document.OriginalText &&
+                copy.StartOffset == document.BlockSpan.StartIndex && copy.StartOffset + copy.Length == document.BlockSpan.EndIndexExclusive &&
+                ReferenceEquals(document, editor.SelectedUnit?.Document) && editor.EditVersion == identity) return model;
+            model.Dispose(); Status = "This selection does not match one saved unit in the attached file."; return null;
+        }
+        var entityId = libraryInspector ? SelectedInspectorUnitCatalogEntry?.LibraryItem?.EntityId :
+            SelectedProjectUnitEntry?.LibraryEntityId ?? SelectedUnitCatalogEntry?.LibraryItem?.EntityId;
+        if (LibrarySnapshot is not { } snapshot)
+        { model.Dispose(); Status = "Refresh the Library before copying this unit."; return null; }
+        var files = snapshot.GetStoragePathCandidates(sourcePath).Select(file => file.Id).ToHashSet();
+        var matches = snapshot.FindEntities(WccEntityTypes.UnitType).Where(entity => entity.ParentEntityId is null &&
+            files.Contains(entity.SourceFileId) && entity.ExportSymbol == document.Unit.Id).ToArray();
+        var item = matches.FirstOrDefault(entity => entity.Id == entityId) ?? (matches.Length == 1 ? matches[0] : null);
+        if (item is null)
+        { model.Dispose(); Status = "Choose a saved, indexed Library unit to copy."; return null; }
+        var revisionId = snapshot.SourceFilesById[item.SourceFileId].PackageRevisionId;
+        var coreSource = FindUnitCreationCore(snapshot, revisionId) == revisionId;
+        model.IsCopyCoreMode = coreSource;
+        model.IsCopyLibraryMode = !coreSource;
         var selected = await model.PickCopySourceAsync(picker => Task.FromResult<CatalogPickerSelection?>(
-            picker.FilteredOptions.FirstOrDefault(option => option.LibraryEntityId == item.EntityId)?.ToSelection()));
+            picker.FilteredOptions.FirstOrDefault(option => option.LibraryEntityId == item.Id)?.ToSelection()));
         if (!selected)
         { Status = model.Validation ?? "The selected source is unavailable for copying."; model.Dispose(); return null; }
         // Only the indexed saved source is captured after the ordinary Save/Discard/Cancel choice.

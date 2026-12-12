@@ -9,6 +9,16 @@ public static class SchedulePresetCatalogBuilder
     {
         if (catalog is null) throw new ArgumentNullException(nameof(catalog));
         if (registry is null) throw new ArgumentNullException(nameof(registry));
+        RebuildFromMacroRegistry(catalog, registry, WccMacroCatalogBuilder.Build(registry));
+    }
+
+    /// <summary>Consumes one fresh classification of the same registry during a publication.</summary>
+    public static void RebuildFromMacroRegistry(SchedulePresetCatalog catalog, WccMacroRegistry registry,
+        IReadOnlyList<WccMacroCatalogEntry> classifiedMacros)
+    {
+        if (catalog is null) throw new ArgumentNullException(nameof(catalog));
+        if (registry is null) throw new ArgumentNullException(nameof(registry));
+        if (classifiedMacros is null) throw new ArgumentNullException(nameof(classifiedMacros));
 
         catalog.Clear();
 
@@ -19,10 +29,9 @@ public static class SchedulePresetCatalogBuilder
                 g => g.OrderBy(e => e.ScopeLabel, StringComparer.OrdinalIgnoreCase).ToList(),
                 StringComparer.OrdinalIgnoreCase);
 
-        var groupedCatalog = WccMacroCatalogBuilder.Build(registry);
         var slotMemo = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var macro in groupedCatalog
+        foreach (var macro in classifiedMacros
                      .Where(x => x.PurposeKind == WccMacroPurposeKind.Schedule)
                      .OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase))
         {

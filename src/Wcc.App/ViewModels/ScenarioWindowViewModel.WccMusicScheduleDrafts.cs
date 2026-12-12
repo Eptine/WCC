@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using Wcc.App.ViewModels.Wcc;
 using Wcc.Core.Library;
@@ -40,7 +41,12 @@ public partial class ScenarioWindowViewModel
         // during native Save/publication. It cannot authorize a source write.
         internal WmlStaticScalarProjection? DefinitionProjection { get; init; }
         internal RawEditorReferenceSnapshot? DefinitionReferences { get; init; }
+        internal MusicScheduleDraftPreview? Preview { get; set; }
     }
+
+    private sealed record MusicScheduleDraftPreview(long Version,
+        IReadOnlyList<WmlMacroExpansionDefinition> Definitions, WmlStaticScalarProjection? Projection,
+        WccScenarioInitialSettingsEdit Settings, WccScenarioInitialSettingsComposeResult Result);
 
     private bool CanCaptureWccMusicScheduleSource() => CanInspectWccScenarioSource() &&
         !IsReadOnly && _sourceHostSession.CanWrite &&
@@ -128,8 +134,8 @@ public partial class ScenarioWindowViewModel
             { problem = "There are no pending music or schedule changes."; return false; }
             problem = GetWccMusicScheduleBindingProblem(binding);
             if (problem is not null || !TryBuildWccMusicScheduleCandidate(fresh: true, out _, out problem)) return false;
-            var settings = CreateWccMusicScheduleSettings(binding.Range);
-            contribution = new(this, binding, _musicScheduleDraftVersion, settings);
+            // Submit the same immutable settings that produced the successful preview.
+            contribution = new(this, binding, _musicScheduleDraftVersion, binding.Preview!.Settings);
             return true;
         }
     }
@@ -137,11 +143,19 @@ public partial class ScenarioWindowViewModel
     public bool IsCurrentWccMusicScheduleContribution(WccMusicScheduleDraftContribution contribution)
     {
         lock (_wccInitialFieldRefreshGate)
+            return OwnsWccMusicScheduleContribution(contribution) &&
+                TryBuildWccMusicScheduleCandidate(fresh: true, out _, out _);
+    }
+
+    // Commit can move a definition in the same file. Its old indexed location
+    // is meaningful during review, while the frozen draft still identifies its editor.
+    private bool OwnsWccMusicScheduleContribution(WccMusicScheduleDraftContribution contribution)
+    {
+        lock (_wccInitialFieldRefreshGate)
             return ReferenceEquals(contribution.Editor, this) && HasWccMusicScheduleDrafts &&
                 ReferenceEquals(contribution.Binding, _musicScheduleSourceBinding) &&
                 contribution.Version == _musicScheduleDraftVersion && _musicScheduleSourceBinding is { } binding &&
-                GetWccMusicScheduleBindingProblem(binding) is null &&
-                TryBuildWccMusicScheduleCandidate(fresh: true, out _, out _);
+                GetWccMusicScheduleBindingProblem(binding) is null;
     }
 
     // The shared coordinator has already committed. The token only identifies which

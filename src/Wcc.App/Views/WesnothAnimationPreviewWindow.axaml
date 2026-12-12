@@ -1,0 +1,25 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:controls="using:Wcc.App.Views.Controls"
+        x:Class="Wcc.App.Views.WesnothAnimationPreviewWindow" x:CompileBindings="False"
+        Title="Preview with Wesnoth images" Classes="wccShell" WindowStartupLocation="CenterOwner"
+        Width="1000" Height="780" MinWidth="540" MinHeight="420">
+  <Window.Resources>
+    <ResourceDictionary><ResourceDictionary.MergedDictionaries>
+      <ResourceInclude Source="/Styles/WccControlThemes.axaml"/>
+    </ResourceDictionary.MergedDictionaries></ResourceDictionary>
+  </Window.Resources>
+  <Grid Margin="12" RowDefinitions="Auto,Auto,*,Auto" RowSpacing="8">
+    <TextBlock Text="{Binding EnginePreviewStatus}" TextWrapping="Wrap"/>
+    <ProgressBar Grid.Row="1" Minimum="0" Maximum="100" Value="{Binding EnginePreviewPercent}" ShowProgressText="True"/>
+    <controls:AnimationScenePreviewView Grid.Row="2" IsEnabled="{Binding EnginePreviewReady}"/>
+    <Grid Grid.Row="3" ColumnDefinitions="*,Auto" ColumnSpacing="10">
+      <Expander Header="Image failures" IsVisible="{Binding HasEnginePreviewFailures}">
+        <ScrollViewer MaxHeight="100"><ItemsControl ItemsSource="{Binding EnginePreviewFailures}">
+          <ItemsControl.ItemTemplate><DataTemplate><TextBlock Text="{Binding}" TextWrapping="Wrap"/></DataTemplate></ItemsControl.ItemTemplate>
+        </ItemsControl></ScrollViewer>
+      </Expander>
+      <Button Grid.Column="1" Content="{Binding EnginePreviewCloseLabel}" VerticalAlignment="Bottom" Click="CloseClicked" IsCancel="True"/>
+    </Grid>
+  </Grid>
+</Window>

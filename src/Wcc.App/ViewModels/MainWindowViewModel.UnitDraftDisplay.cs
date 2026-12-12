@@ -27,8 +27,8 @@ public partial class MainWindowViewModel
         PushUiEditsIntoModel();
         try
         {
-            var text = UnitTypeFileRenderer.RenderPatchedFile(
-                Units.Select(unit => CloneUnitDraftDocument(unit.Document)).ToArray());
+            var text = UnitTypeFileRenderer.RenderPatchedFileCore(
+                Units.Select(unit => CloneUnitDraftDocument(unit.Document)).ToArray(), null, null, RestoreUnitConditions);
             var documents = UnitTypeImporter.ImportAllFromText(text);
             return ordinal < documents.Count
                 ? new UnitDraftDisplayCandidate(text, ordinal, documents[ordinal]) : null;
@@ -54,7 +54,8 @@ public partial class MainWindowViewModel
             InternalId = document.InternalId,
             OriginalText = document.OriginalText,
             BlockSpan = document.BlockSpan,
-            EditableBlock = CloneUnitDraftBlock(document.EditableBlock),
+            EditableBlock = document.EditableBlock.Clone(),
+            AdvancementDraftBlock = document.AdvancementDraftBlock,
             Unit = document.Unit
         };
         // Patchers read these scalar models synchronously and write only the cloned blocks.
@@ -62,7 +63,7 @@ public partial class MainWindowViewModel
             clone.AttackDocuments.Add(new AttackDocument
             {
                 InternalId = attack.InternalId, Span = attack.Span,
-                EditableBlock = CloneUnitDraftBlock(attack.EditableBlock), Attack = attack.Attack
+                EditableBlock = attack.EditableBlock.Clone(), Attack = attack.Attack
             });
         clone.AnimationDocuments.AddRange(document.AnimationDocuments.Select(CloneUnitDraftAnimation));
         foreach (var variant in document.GenderVariantDocuments)
@@ -70,7 +71,7 @@ public partial class MainWindowViewModel
             var copy = new UnitGenderVariantDocument
             {
                 InternalId = variant.InternalId, Kind = variant.Kind, Span = variant.Span,
-                EditableBlock = CloneUnitDraftBlock(variant.EditableBlock), Variant = variant.Variant
+                EditableBlock = variant.EditableBlock.Clone(), Variant = variant.Variant
             };
             copy.AnimationDocuments.AddRange(variant.AnimationDocuments.Select(CloneUnitDraftAnimation));
             clone.GenderVariantDocuments.Add(copy);
@@ -81,22 +82,9 @@ public partial class MainWindowViewModel
     private static UnitAnimationDocument CloneUnitDraftAnimation(UnitAnimationDocument document) => new()
     {
         InternalId = document.InternalId, TagName = document.TagName, Span = document.Span,
-        EditableBlock = CloneUnitDraftBlock(document.EditableBlock),
+        EditableBlock = document.EditableBlock.Clone(),
         ApplyTo = document.ApplyTo, Flag = document.Flag
     };
-
-    private static WmlEditableBlock CloneUnitDraftBlock(WmlEditableBlock block)
-    {
-        var clone = new WmlEditableBlock
-        {
-            TagName = block.TagName, Lines = block.Lines.ToList(),
-            OpeningTagLineIndex = block.OpeningTagLineIndex,
-            ClosingTagLineIndex = block.ClosingTagLineIndex,
-            NewLine = block.NewLine, DefaultNewKeyIndent = block.DefaultNewKeyIndent
-        };
-        foreach (var entry in block.Known) clone.Known.Add(entry.Key, entry.Value);
-        return clone;
-    }
 
     private UnitTypeDocument? LocalEffectiveMappingDocument(WmlStaticScalarOwner? owner)
     {

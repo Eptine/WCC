@@ -169,6 +169,7 @@
                 <TextBlock Text="Difficulty / preview context" Classes="sectionHeading"/>
                 <ComboBox ItemsSource="{Binding ScenarioEditor.EvaluationContexts}"
                           SelectedItem="{Binding ScenarioEditor.SelectedEvaluationContext, Mode=TwoWay}"
+                          SelectionChanged="PreviewContextSelectionChanged"
                           HorizontalAlignment="Stretch" IsEnabled="{Binding HasCurrentScenarioDocument}">
                   <ComboBox.ItemTemplate>
                     <DataTemplate>
@@ -281,48 +282,43 @@
             <Grid>
               <DockPanel IsVisible="{Binding IsProjectUnitWorkspace}">
                 <StackPanel DockPanel.Dock="Top" Spacing="8">
-                  <TextBlock Text="Project Unit Types" FontWeight="Bold"/>
-                  <TextBlock Text="{Binding ProjectSessionLabel}"
-                             TextWrapping="Wrap"
-                             Opacity="0.72"/>
-
-                  <StackPanel Orientation="Horizontal" Spacing="8">
-                    <Button Content="Create Unit Type…" Click="CreateProjectUnitTypeClicked"
-                            icons:WccButtonIcon.Action="Add" icons:WccButtonIcon.ShowLabel="True"
-                            IsEnabled="{Binding CanCreateProjectUnitType}" ToolTip.Tip="{Binding UnitTypeCreationGuidance}"/>
-                  </StackPanel>
-
-                  <StackPanel Orientation="Horizontal" Spacing="8">
-                    <Button Content="Attach Unit File..."
-                            icons:WccButtonIcon.Action="Browse" icons:WccButtonIcon.ShowLabel="True"
-                            Click="AddCampaignUnitFromFileClicked"
-                            IsEnabled="{Binding CanModifyProjectUnits}"/>
-                    <Button Content="Remove from Project (later)"
-                            IsEnabled="False"
-                            ToolTip.Tip="Real removal must update the campaign include graph or explicitly remove/move a cfg file."/>
-                  </StackPanel>
-
-                  <Button Content="Manage Races..." icons:WccButtonIcon.Action="Manage" icons:WccButtonIcon.ShowLabel="True" ToolTip.Tip="Manage races in the Library" Click="OpenRaceManagerClicked"/>
-                  <TextBox Watermark="Search project and linked units"
-                           Text="{Binding ProjectUnitSearchText}"/>
-                  <TextBlock Text="Linked units are discovered from static WML references. Dynamic macro/Lua use is listed only when the index can detect it."
-                             TextWrapping="Wrap"
-                             Opacity="0.72"/>
-                  <TextBlock Text="P = project definition   L = linked/read-only   ? = unresolved"
-                             TextWrapping="Wrap"
-                             FontSize="11"/>
-                  <Button Content="Open Loose Unit File..."
-                          icons:WccButtonIcon.Action="Browse" icons:WccButtonIcon.ShowLabel="True"
-                          Click="OpenUnitCfgFromShellClicked"/>
+                  <TextBlock Text="{Binding ProjectUnitSidebarName}" FontWeight="Bold" TextTrimming="CharacterEllipsis"
+                             ToolTip.Tip="{Binding ProjectSessionLabel}"/>
+                  <Grid ColumnDefinitions="Auto,Auto,Auto,*,Auto" ColumnSpacing="6">
+                    <Button Content="Add unit" icons:WccButtonIcon.Action="Add" IsEnabled="{Binding CanModifyProjectUnits}"
+                            AutomationProperties.Name="Add a campaign unit" ToolTip.Tip="Add a campaign unit">
+                      <Button.Flyout><MenuFlyout>
+                        <MenuItem Header="Create a new unit…" Click="CreateProjectUnitTypeClicked" IsEnabled="{Binding CanCreateProjectUnitType}"/>
+                        <MenuItem Header="Copy from Core…" Tag="Core" Click="CreateProjectUnitTypeClicked" IsEnabled="{Binding CanCreateProjectUnitType}"/>
+                        <MenuItem Header="Copy from WCC Library…" Tag="Library" Click="CreateProjectUnitTypeClicked" IsEnabled="{Binding CanCreateProjectUnitType}"/>
+                        <MenuItem Header="Attach a unit file…" Click="AddCampaignUnitFromFileClicked"/>
+                      </MenuFlyout></Button.Flyout>
+                    </Button>
+                    <Button Grid.Column="1" Content="Remove unit" icons:WccButtonIcon.Action="Remove"
+                            IsEnabled="{Binding CanOpenSidebarUnitRemoval}" ToolTip.Tip="Remove a unit definition or detach a file">
+                      <Button.Flyout><MenuFlyout>
+                        <MenuItem Header="Remove this unit definition from its CFG…" IsEnabled="{Binding CanRemoveSidebarUnitDefinition}" Click="RemoveUnitDefinitionClicked"/>
+                        <MenuItem Header="Detach file from this editing session" IsEnabled="{Binding CanDetachSidebarUnit}" Click="DetachSidebarUnitClicked"/>
+                      </MenuFlyout></Button.Flyout>
+                    </Button>
+                    <Button Grid.Column="2" Content="Clone to WCC Library" icons:WccButtonIcon.Action="Copy" ToolTip.Tip="Clone this saved unit into the WCC Library"
+                            IsEnabled="{Binding CanCloneProjectSidebarUnit}" Click="CloneCurrentUnitClicked"/>
+                    <Button Grid.Column="4" Content="Manage races" icons:WccButtonIcon.Action="Manage" ToolTip.Tip="Manage races in the Library" Click="OpenRaceManagerClicked"/>
+                  </Grid>
+                  <TextBox Watermark="Search by name, ID or add-on"
+                           Text="{Binding ProjectUnitSearchText, Delay=100}"/>
                 </StackPanel>
 
-                <ScrollViewer HorizontalScrollBarVisibility="Disabled">
+                <icons:UnitResultsScrollViewer HorizontalScrollBarVisibility="Disabled" SearchText="{Binding ProjectUnitSearchText}">
                   <ItemsControl ItemsSource="{Binding ProjectUnitRaceGroups}"
                                 IsVisible="{Binding HasProjectUnitRaceGroups}"
                                 HorizontalAlignment="Stretch">
+                    <ItemsControl.ItemsPanel>
+                      <ItemsPanelTemplate><StackPanel/></ItemsPanelTemplate>
+                    </ItemsControl.ItemsPanel>
                     <ItemsControl.ItemTemplate>
                       <DataTemplate DataType="wccvm:ProjectUnitRaceGroupVm">
-                        <Expander IsExpanded="{Binding IsExpanded}"
+                        <Expander Classes="fieldCategory" IsExpanded="{Binding IsExpanded, Mode=TwoWay}"
                                   HorizontalAlignment="Stretch"
                                   Margin="0,0,0,6">
                           <Expander.Header>
@@ -330,14 +326,8 @@
                                        FontWeight="SemiBold"/>
                           </Expander.Header>
 
-                          <ItemsControl ItemsSource="{Binding Units}"
-                                        HorizontalAlignment="Stretch">
-                            <ItemsControl.ItemsPanel>
-                              <ItemsPanelTemplate>
-                                <UniformGrid Columns="3"/>
-                              </ItemsPanelTemplate>
-                            </ItemsControl.ItemsPanel>
-                            <ItemsControl.ItemTemplate>
+                          <icons:UnitTileGrid Units="{Binding Units}" RowHeight="116" HorizontalAlignment="Stretch">
+                            <icons:UnitTileGrid.TileTemplate>
                               <DataTemplate DataType="wccvm:ProjectUnitWorkspaceEntryVm">
                                 <Button Click="ProjectUnitTileClicked"
                                         Tag="{Binding}"
@@ -383,27 +373,23 @@
                                   </Border>
                                 </Button>
                               </DataTemplate>
-                            </ItemsControl.ItemTemplate>
-                          </ItemsControl>
+                            </icons:UnitTileGrid.TileTemplate>
+                          </icons:UnitTileGrid>
                         </Expander>
                       </DataTemplate>
                     </ItemsControl.ItemTemplate>
                   </ItemsControl>
-                </ScrollViewer>
+                </icons:UnitResultsScrollViewer>
               </DockPanel>
 
-              <DockPanel IsVisible="{Binding IsLooseUnitWorkspace}">
+              <DockPanel IsVisible="{Binding !HasOpenCampaignProject}">
                 <StackPanel DockPanel.Dock="Top" Spacing="8">
                   <TextBlock Text="Loose Unit Files" FontWeight="Bold"/>
-                  <TextBlock Text="Edit unit cfg files independently. Opening one closes the current campaign project."
-                             TextWrapping="Wrap"
-                             Opacity="0.72"/>
-                  <Button Content="Back to Project Units"
-                          Click="ShowProjectUnitWorkspaceClicked"
-                          IsVisible="{Binding CanReturnToProjectUnits}"/>
                   <StackPanel Orientation="Horizontal" Spacing="8">
                     <Button Content="Open Unit..." icons:WccButtonIcon.Action="Browse" icons:WccButtonIcon.ShowLabel="True" Click="OpenUnitCfgFromShellClicked"/>
                     <Button Content="Close Selected" icons:WccButtonIcon.Action="Close" ToolTip.Tip="Close the selected loose unit file" Click="RemoveStandaloneUnitClicked"/>
+                    <Button Content="Clone to WCC Library" icons:WccButtonIcon.Action="Copy" ToolTip.Tip="Copy the selected saved unit into the WCC Library"
+                            IsEnabled="{Binding HasCurrentUnitDocument}" Click="CloneCurrentUnitClicked"/>
                   </StackPanel>
                 </StackPanel>
 
@@ -455,12 +441,6 @@
             </Border>
 
             <DockPanel IsVisible="{Binding IsProjectUnitEditorVisible}">
-              <Border DockPanel.Dock="Top"
-                      Padding="8"
-                      Margin="10,0,10,6"
-                      BorderThickness="1">
-                <TextBlock Text="{Binding UnitSessionLabel}" TextWrapping="Wrap"/>
-              </Border>
 
               <controls:UnitEditorView x:Name="StandaloneUnitEditorView"
                                        DataContext="{Binding UnitEditor}"
@@ -472,10 +452,74 @@
       </TabItem>
 
 
+      <TabItem Header="{Binding Problems.Header}">
+        <Grid Margin="12" RowDefinitions="Auto,Auto,*" RowSpacing="8">
+          <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12">
+            <Button Content="Check saved campaign" IsEnabled="{Binding Problems.CanCheck}" Click="CheckCampaignProblemsClicked"/>
+            <TextBlock Grid.Column="1" Text="{Binding Problems.Status}" VerticalAlignment="Center" TextWrapping="Wrap"/>
+            <ComboBox Grid.Column="2" ItemsSource="{Binding Problems.Filters}" SelectedItem="{Binding Problems.Filter}"
+                      AutomationProperties.Name="Filter problems by severity"/>
+          </Grid>
+          <Expander Grid.Row="1" Header="Check coverage" IsVisible="{Binding Problems.CanInspect}">
+            <SelectableTextBlock Text="{Binding Problems.Coverage}" TextWrapping="Wrap"/>
+          </Expander>
+          <Grid Grid.Row="2" ColumnDefinitions="3*,2*" ColumnSpacing="16">
+            <ListBox ItemsSource="{Binding Problems.Findings}" SelectedItem="{Binding Problems.Selected}"
+                     IsEnabled="{Binding Problems.CanInspect}" AutomationProperties.Name="Campaign findings">
+              <ListBox.ItemTemplate>
+                <DataTemplate x:DataType="vm:CampaignProblem">
+                  <StackPanel Spacing="3" Margin="2,3">
+                    <TextBlock Text="{Binding Title}" TextWrapping="Wrap"/>
+                    <TextBlock Text="{Binding Finding.Location.Path}" FontSize="12" Opacity="0.75" TextTrimming="CharacterEllipsis"/>
+                  </StackPanel>
+                </DataTemplate>
+              </ListBox.ItemTemplate>
+            </ListBox>
+            <Grid Grid.Column="1" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto,*" RowSpacing="8" IsVisible="{Binding !!Problems.Selected}">
+              <StackPanel Spacing="4">
+                <SelectableTextBlock Text="{Binding Problems.Selected.Finding.Message}" TextWrapping="Wrap" FontWeight="SemiBold"/>
+                <SelectableTextBlock Text="{Binding Problems.Selected.Finding.SuggestedAction}" IsVisible="{Binding !!Problems.Selected.Finding.SuggestedAction}" TextWrapping="Wrap"/>
+              </StackPanel>
+              <TextBlock Grid.Row="1" Text="{Binding Problems.Selected.Context}" IsVisible="{Binding !!Problems.Selected.Context}" TextWrapping="Wrap"/>
+              <Expander Grid.Row="2" Header="Details">
+                <ScrollViewer MaxHeight="180"><SelectableTextBlock Text="{Binding Problems.Selected.Detail}" TextWrapping="Wrap"/></ScrollViewer>
+              </Expander>
+              <ComboBox Grid.Row="3" ItemsSource="{Binding Problems.Selected.Locations}" SelectedItem="{Binding Problems.SelectedLocation}"
+                        HorizontalAlignment="Stretch" AutomationProperties.Name="Finding source location">
+                <ComboBox.ItemTemplate><DataTemplate x:DataType="vm:CampaignProblemLocation">
+                  <TextBlock Text="{Binding Label}" TextWrapping="Wrap"/>
+                </DataTemplate></ComboBox.ItemTemplate>
+              </ComboBox>
+              <WrapPanel Grid.Row="4">
+                <Button Content="Open in editor" IsEnabled="{Binding Problems.CanOpenEditor}" Click="OpenProblemInEditorClicked" Margin="0,0,8,0"/>
+                <Button Content="{Binding Problems.RawSourceAction}" IsEnabled="{Binding Problems.CanViewSource}" Click="ViewProblemSourceClicked"/>
+                <Button Content="Add macro" IsVisible="{Binding Problems.CanAddMacro}" Click="AddMissingMacroClicked" Margin="8,0,0,0"/>
+                <Button Content="Stage line formatting" IsVisible="{Binding Problems.CanFormatScenarioLine}" Click="StageProblemFormattingClicked" Margin="8,0,0,0"/>
+              </WrapPanel>
+              <Grid Grid.Row="5" ColumnDefinitions="*,Auto" ColumnSpacing="8" IsVisible="{Binding Problems.CanCorrectMacroName}">
+                <TextBox Text="{Binding Problems.CorrectedMacroName, Mode=TwoWay}" Watermark="Corrected macro name"
+                         AutomationProperties.Name="Corrected macro name"/>
+                <Button Grid.Column="1" Content="Stage name correction" IsEnabled="{Binding Problems.CanStageMacroCorrection}"
+                        Click="StageMacroCorrectionClicked"/>
+              </Grid>
+              <TextBlock Grid.Row="6" Text="{Binding Problems.ActionStatus}" TextWrapping="Wrap" IsVisible="{Binding !!Problems.ActionStatus}"/>
+              <TextBox Grid.Row="7" IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap"
+                       VerticalContentAlignment="Top" FontFamily="monospace" Text="{Binding Problems.SelectedLocation.SourceText, Mode=OneWay}"
+                       SelectionStart="{Binding Problems.SelectedLocation.SelectionStart, Mode=OneWay}"
+                       SelectionEnd="{Binding Problems.SelectedLocation.SelectionEnd, Mode=OneWay}"
+                       AutomationProperties.Name="Captured saved source excerpt"/>
+            </Grid>
+          </Grid>
+        </Grid>
+      </TabItem>
       </TabControl>
 
-      <views:CatalogInspectorView IsVisible="{Binding IsLibraryWorkspace}" Margin="0,44,0,0"
-                                  IsEnabled="{Binding CanInteractWithEditors}" Opacity="{Binding EditorContentOpacity}"/>
+      <Grid IsVisible="{Binding IsLibraryWorkspace}" Margin="0,44,0,0">
+        <views:CatalogInspectorView IsVisible="{Binding IsStandaloneLibraryCurrent}"
+                                    IsEnabled="{Binding CanInteractWithEditors}" Opacity="{Binding EditorContentOpacity}"/>
+        <TextBlock IsVisible="{Binding !IsStandaloneLibraryCurrent}" Text="{Binding LibraryIndexStatus}"
+                   HorizontalAlignment="Center" VerticalAlignment="Center" TextWrapping="Wrap"/>
+      </Grid>
       <!-- The toolbar stays outside this host; the universal status remains above it. -->
       <Border x:Name="ShellLoadingOverlay" ZIndex="10" IsVisible="{Binding IsShellBusy}"
               Background="#C4181D25" HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
@@ -488,13 +532,21 @@
           </StackPanel>
         </Border>
       </Border>
-      <Border x:Name="ShellStatusDisplay" ZIndex="20" Classes="panel" HorizontalAlignment="Right" VerticalAlignment="Top" Padding="10,6"
-              BorderThickness="1" MaxWidth="600" Margin="0,0,0,8" ToolTip.Tip="{Binding ShellStatusDetail}">
+      <Button x:Name="ShellStatusDisplay" ZIndex="20" HorizontalAlignment="Right" VerticalAlignment="Top" Padding="10,6"
+              BorderThickness="1" MaxWidth="600" Margin="0,0,0,8" ToolTip.Tip="Show status and timings"
+              AutomationProperties.Name="Show status and timings">
+        <Button.Flyout>
+          <Flyout Placement="BottomEdgeAlignedRight" OverlayDismissEventPassThrough="True">
+            <TextBox Text="{Binding ShellStatusDetail, Mode=OneWay}" IsReadOnly="True" AcceptsReturn="True"
+                     TextWrapping="Wrap" MaxWidth="650" MaxHeight="480" AutomationProperties.Name="Status and timings"
+                     ScrollViewer.VerticalScrollBarVisibility="Auto"/>
+          </Flyout>
+        </Button.Flyout>
         <Grid ColumnDefinitions="12,*" ColumnSpacing="9">
           <Ellipse Width="10" Height="10" Fill="{Binding ShellStatusBrush}" VerticalAlignment="Center"/>
           <TextBlock Grid.Column="1" Text="{Binding ShellStatusText}" MaxLines="1" TextTrimming="CharacterEllipsis"/>
         </Grid>
-      </Border>
+      </Button>
     </Grid>
   </DockPanel>
 </Window>

@@ -27,8 +27,14 @@ public sealed class ProjectUnitWorkspaceEntryVm : ViewModelBase
 {
     private static readonly SemaphoreSlim PreviewLoadGate = new(4, 4);
     private readonly Func<string?>? _previewPathResolver;
+    private readonly Func<CancellationToken, Task<string?>>? _previewPathResolverAsync;
     private Bitmap? _previewBitmap;
     private bool _previewLoadStarted;
+    private CancellationTokenSource? _previewLoadCancellation;
+    private int _previewGeneration;
+    private Task? _previewLoadTask;
+    private bool _previewRetired;
+    private readonly object _previewLifetimeSync = new();
     private bool _isSelected;
 
     private ProjectUnitWorkspaceEntryVm(
@@ -44,7 +50,9 @@ public sealed class ProjectUnitWorkspaceEntryVm : ViewModelBase
         WccEntityId? libraryEntityId,
         IReadOnlyList<WccEntityId>? candidateEntityIds,
         string? candidateSummary,
-        Func<string?>? previewPathResolver)
+        Func<string?>? previewPathResolver,
+        Func<CancellationToken, Task<string?>>? previewPathResolverAsync = null,
+        string? packageSearchFields = null)
     {
         Kind = kind;
         SelectionKey = selectionKey;
@@ -53,12 +61,14 @@ public sealed class ProjectUnitWorkspaceEntryVm : ViewModelBase
         RaceId = raceId;
         OriginLabel = originLabel;
         DetailLabel = detailLabel;
+        SearchText = string.Join(" ", unitTypeId, displayName, raceId, originLabel, detailLabel, packageSearchFields);
         OwnedAsset = ownedAsset;
         OwnedDocumentInternalId = ownedDocumentInternalId;
         LibraryEntityId = libraryEntityId;
         CandidateEntityIds = candidateEntityIds ?? Array.Empty<WccEntityId>();
         CandidateSummary = candidateSummary;
         _previewPathResolver = previewPathResolver;
+        _previewPathResolverAsync = previewPathResolverAsync;
     }
 
     public ProjectUnitWorkspaceEntryKind Kind { get; }
@@ -117,8 +127,7 @@ public sealed class ProjectUnitWorkspaceEntryVm : ViewModelBase
 
     public bool HasNoPreviewBitmap => _previewBitmap is null;
 
-    public string SearchText =>
-        $"{UnitTypeId} {DisplayName} {RaceId} {OriginLabel} {DetailLabel}";
+    public string SearchText { get; }
 
     public static ProjectUnitWorkspaceEntryVm CreateOwned(
         UnitFileAsset asset,
@@ -126,7 +135,8 @@ public sealed class ProjectUnitWorkspaceEntryVm : ViewModelBase
         string? unitTypeId,
         string? displayName,
         string? raceId,
-        Func<string?>? previewPathResolver = null)
+        Func<string?>? previewPathResolver = null,
+        string? packageSearchFields = null)
     {
         var normalizedId = string.IsNullOrWhiteSpace(unitTypeId) ? "(unnamed)" : unitTypeId.Trim();
         var normalizedName = string.IsNullOrWhiteSpace(displayName) ? normalizedId : displayName.Trim();
@@ -144,7 +154,7 @@ public sealed class ProjectUnitWorkspaceEntryVm : ViewModelBase
             null,
             null,
             null,
-            previewPathResolver);
+            previewPathResolver, packageSearchFields: packageSearchFields);
     }
 
     public static ProjectUnitWorkspaceEntryVm CreateReferenced(
@@ -154,7 +164,9 @@ public sealed class ProjectUnitWorkspaceEntryVm : ViewModelBase
         string? raceId,
         string packageName,
         string sourceFileName,
-        Func<string?>? previewPathResolver = null)
+        Func<string?>? previewPathResolver = null,
+        Func<CancellationToken, Task<string?>>? previewPathResolverAsync = null,
+        string? packageSearchFields = null)
     {
         var normalizedId = string.IsNullOrWhiteSpace(unitTypeId) ? "(unnamed)" : unitTypeId.Trim();
         var normalizedName = string.IsNullOrWhiteSpace(displayName) ? normalizedId : displayName.Trim();
@@ -172,7 +184,8 @@ public sealed class ProjectUnitWorkspaceEntryVm : ViewModelBase
             entityId,
             null,
             null,
-            previewPathResolver);
+            previewPathResolver,
+            previewPathResolverAsync, packageSearchFields);
     }
 
     public static ProjectUnitWorkspaceEntryVm CreateUnresolved(
@@ -203,20 +216,66 @@ public sealed class ProjectUnitWorkspaceEntryVm : ViewModelBase
 
     private void StartPreviewLoadIfNeeded()
     {
-        if (_previewLoadStarted || _previewPathResolver is null)
+        if (_previewRetired || _previewLoadStarted || _previewPathResolver is null && _previewPathResolverAsync is null)
             return;
 
         _previewLoadStarted = true;
-        _ = LoadPreviewAsync();
+        var cancellation = new CancellationTokenSource();
+        lock (_previewLifetimeSync) _previewLoadCancellation = cancellation;
+        _previewLoadTask = LoadPreviewAsync(_previewGeneration, cancellation);
     }
 
-    private async Task LoadPreviewAsync()
+    internal void RefreshPreview()
     {
-        await PreviewLoadGate.WaitAsync();
+        if (_previewPathResolverAsync is null || _previewRetired) return;
+        _previewGeneration++;
+        CancelPreviewLoad();
+        _previewLoadStarted = false;
+        _previewBitmap?.Dispose();
+        _previewBitmap = null;
+        OnPropertyChanged(nameof(PreviewBitmap));
+        OnPropertyChanged(nameof(HasNoPreviewBitmap));
+    }
+
+    internal void RetirePreview()
+    {
+        if (_previewPathResolverAsync is null || _previewRetired) return;
+        _previewRetired = true;
+        _previewGeneration++;
+        CancelPreviewLoad();
+        _previewBitmap?.Dispose();
+        _previewBitmap = null;
+    }
+
+    private void CancelPreviewLoad()
+    {
+        lock (_previewLifetimeSync)
+        {
+            _previewLoadCancellation?.Cancel();
+            _previewLoadCancellation = null;
+        }
+    }
+
+    private async Task LoadPreviewAsync(int generation, CancellationTokenSource cancellation)
+    {
+        var token = cancellation.Token;
         Bitmap? bitmap = null;
+        var entered = false;
         try
         {
-            bitmap = await Task.Run(() => BitmapFileLoader.TryLoad(_previewPathResolver?.Invoke()));
+            var path = _previewPathResolverAsync is { } resolveAsync
+                ? await resolveAsync(token) : await Task.Run(() => _previewPathResolver?.Invoke(), token);
+            await PreviewLoadGate.WaitAsync(token);
+            entered = true;
+            bitmap = await Task.Run(() => BitmapFileLoader.TryLoad(path), token);
+            await Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                if (token.IsCancellationRequested || generation != _previewGeneration) return;
+                _previewBitmap = bitmap;
+                bitmap = null;
+                OnPropertyChanged(nameof(PreviewBitmap));
+                OnPropertyChanged(nameof(HasNoPreviewBitmap));
+            });
         }
         catch
         {
@@ -225,14 +284,13 @@ public sealed class ProjectUnitWorkspaceEntryVm : ViewModelBase
         }
         finally
         {
-            PreviewLoadGate.Release();
+            if (entered) PreviewLoadGate.Release();
+            bitmap?.Dispose();
+            lock (_previewLifetimeSync)
+            {
+                if (ReferenceEquals(_previewLoadCancellation, cancellation)) _previewLoadCancellation = null;
+                cancellation.Dispose();
+            }
         }
-
-        await Dispatcher.UIThread.InvokeAsync(() =>
-        {
-            _previewBitmap = bitmap;
-            OnPropertyChanged(nameof(PreviewBitmap));
-            OnPropertyChanged(nameof(HasNoPreviewBitmap));
-        });
     }
 }

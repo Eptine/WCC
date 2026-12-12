@@ -25,6 +25,7 @@ public static class WmlKeyValueExtractor
         int last  = FindLastNonEmptyLineIndex(lines);
 
         int depth = 0;
+        var closingDepth = new WmlClosingLineDepth();
 
         for (int idx = 0; idx < lines.Length; idx++)
         {
@@ -34,10 +35,11 @@ public static class WmlKeyValueExtractor
             if (line.Length == 0)
                 continue;
 
+            var tagCode = line.StartsWith('[') ? WmlInlineCommentSplitter.Split(line).Value : line;
             // Skip ONLY the wrapper tags of THIS block (not nested tags!)
-            if (idx == first && IsOpeningTagLine(line, block.TagName))
+            if (idx == first && IsOpeningTagLine(tagCode, block.TagName))
                 continue;
-            if (idx == last && IsClosingTagLine(line, block.TagName))
+            if (idx == last && IsClosingTagLine(tagCode, block.TagName))
                 continue;
 
             // Comments / preprocessor / macros: preserve as-is
@@ -48,15 +50,15 @@ public static class WmlKeyValueExtractor
             }
 
             // Tag lines inside the block => nested structure, preserve and adjust depth
-            if (IsAnyOpeningTagLine(line))
+            if (IsAnyOpeningTagLine(tagCode))
             {
                 depth++;
                 result.UnknownLines.Add(lineRaw);
                 continue;
             }
-            if (IsAnyClosingTagLine(line))
+            if (IsAnyClosingTagLine(tagCode))
             {
-                depth = Math.Max(0, depth - 1); // be tolerant
+                depth = closingDepth.AfterClose(tagCode, lines, idx, depth);
                 result.UnknownLines.Add(lineRaw);
                 continue;
             }

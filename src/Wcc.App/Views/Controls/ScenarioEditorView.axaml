@@ -9,10 +9,6 @@
              x:DataType="vm:ScenarioWindowViewModel"
              x:Name="root">
 
-  <UserControl.DataTemplates>
-    <DataTemplate DataType="vm:WccInitialFieldEditorGroup"><local:WccInitialFieldGroupView/></DataTemplate>
-  </UserControl.DataTemplates>
-
   <DockPanel Margin="6">
 
     <StackPanel DockPanel.Dock="Top" Spacing="8"
@@ -45,7 +41,8 @@
         <ComboBox Grid.Column="1"
                   ItemsSource="{Binding EvaluationContexts}"
                   IsEnabled="{Binding IsPreviewContextSelectionEnabled}"
-                  SelectedItem="{Binding SelectedEvaluationContext}">
+                  SelectedItem="{Binding SelectedEvaluationContext, Mode=TwoWay}"
+                  SelectionChanged="PreviewContextSelectionChanged">
           <ComboBox.ItemTemplate>
             <DataTemplate DataType="wml:WmlEvaluationContext">
               <TextBlock Text="{Binding DisplayName}"/>
@@ -198,14 +195,14 @@
                         Classes="primary" HorizontalAlignment="Left" IsEnabled="{Binding CanOpenWccStoryEditing}"/>
                 <TextBlock Text="{Binding WccScenarioFieldEditorsStatus}" IsVisible="{Binding HasWccScenarioFieldEditorsStatus}"
                            TextWrapping="Wrap" Foreground="#D9BF85"/>
-                <Grid ColumnDefinitions="*,1,*" ColumnSpacing="18">
+                <Grid Name="SettingsFieldColumns" DataContext="{Binding InitialSettingsContent}" ColumnDefinitions="*,1,*" ColumnSpacing="18">
                   <StackPanel Spacing="8">
-                    <ItemsControl ItemsSource="{Binding WccScenarioFieldGroupsLeft}"/>
+                    <local:WccInitialFieldPanel ItemsSource="{Binding WccScenarioFieldGroupsLeft}"/>
                     <local:WccMusicScheduleView/>
                   </StackPanel>
                   <Border Grid.Column="1" Background="#665C503B"/>
                   <StackPanel Grid.Column="2" Spacing="8">
-                    <ItemsControl ItemsSource="{Binding WccScenarioFieldGroupsRight}"/>
+                    <local:WccInitialFieldPanel ItemsSource="{Binding WccScenarioFieldGroupsRight}"/>
                     <Expander Header="Additional code" Classes="fieldCategory" IsExpanded="False">
                       <StackPanel Spacing="8">
                         <local:WccScenarioContentView/>
@@ -219,7 +216,7 @@
         </Border>
 
         <Border IsVisible="{Binding IsShowingInitialSides}">
-          <DockPanel Margin="0,0,8,0">
+          <DockPanel DataContext="{Binding InitialSidesContent}" Margin="0,0,8,0">
             <Button DockPanel.Dock="Bottom" Content="Show / hide fields" Click="SideFieldVisibilityClicked"
                     local:WccButtonIcon.Action="FieldSettings" local:WccButtonIcon.ShowLabel="True"
                     HorizontalAlignment="Right" Margin="0,8,0,0" ToolTip.Tip="Choose visible side and leader fields"/>
@@ -244,14 +241,14 @@
                       </Button>
                     </Grid>
                     <TextBlock Text="{Binding SideConditionalInfo}" TextWrapping="Wrap" Foreground="#D9BF85"/>
-                    <ItemsControl ItemsSource="{Binding WccSideFieldGroups}"/>
+                    <local:WccInitialFieldPanel Name="SideFieldGroups" ItemsSource="{Binding WccSideFieldGroups}"/>
                   </StackPanel>
                   <Border Grid.Column="1" Background="#665C503B"/>
                   <StackPanel Grid.Column="2" Spacing="8">
                     <Grid ColumnDefinitions="*,Auto">
                       <TextBlock Text="Leaders" Classes="sectionHeading" FontSize="17" VerticalAlignment="Center"/>
                       <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6">
-                      <Button Name="AddLeaderFromPresetButton" Content="Preset…" local:WccButtonIcon.Action="Preset" Click="AddLeaderPresetClicked" IsEnabled="{Binding CanAddWccLeaderFromPreset}" ToolTip.Tip="{Binding WccPresetApplicationGuidance}"/>
+                      <Button Name="AddLeaderFromPresetButton" Content="Preset…" local:WccButtonIcon.Action="Preset" Click="AddLeaderPresetClicked" IsEnabled="{Binding CanAddWccLeaderFromPreset, FallbackValue=False}" ToolTip.Tip="{Binding WccPresetApplicationGuidance}"/>
                       <Button Content="⋮" Classes="fieldIcon" ToolTip.Tip="Leader actions">
                         <Button.Flyout>
                           <Flyout>
@@ -267,8 +264,8 @@
                       </Button>
                       </StackPanel>
                     </Grid>
-                    <ListBox ItemsSource="{Binding WccInitialLeaders}" SelectedItem="{Binding SelectedWccInitialLeader, Mode=TwoWay}"
-                             MaxHeight="240" Classes="leaderCards">
+                    <ListBox Name="SideLeaders" ItemsSource="{Binding WccInitialLeaders}" SelectedItem="{Binding SelectedWccInitialLeader, Mode=TwoWay}"
+                             IsVisible="{Binding !ShowAuthoredRawLeaders}" MaxHeight="240" Classes="leaderCards">
                       <ListBox.ItemsPanel><ItemsPanelTemplate><UniformGrid Columns="2"/></ItemsPanelTemplate></ListBox.ItemsPanel>
                       <ListBox.ItemTemplate>
                         <DataTemplate DataType="wccvm:WccInitialLeaderVm">
@@ -289,6 +286,16 @@
                         </DataTemplate>
                       </ListBox.ItemTemplate>
                     </ListBox>
+                    <ListBox Name="AuthoredSideLeaders" IsVisible="{Binding ShowAuthoredRawLeaders}" ItemsSource="{Binding AuthoredRawLeaders}"
+                             SelectedItem="{Binding SelectedAuthoredRawLeader, Mode=TwoWay}" MaxHeight="240" Classes="leaderCards"
+                             ToolTip.Tip="Choose a leader from this side's working source for RAW editing.">
+                      <ListBox.ItemsPanel><ItemsPanelTemplate><UniformGrid Columns="2"/></ItemsPanelTemplate></ListBox.ItemsPanel>
+                      <ListBox.ItemTemplate>
+                        <DataTemplate DataType="wccvm:ScenarioLeaderVm">
+                          <TextBlock Text="{Binding DisplayName}" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                        </DataTemplate>
+                      </ListBox.ItemTemplate>
+                    </ListBox>
                     <Grid ColumnDefinitions="*,*" ColumnSpacing="10">
                       <StackPanel>
                         <TextBlock Text="Unit image" Classes="sectionHeading"/>
@@ -299,7 +306,7 @@
                         <local:WccFieldImagePreviewView DataContext="{Binding WccSelectedLeaderPortraitPreview}" MinHeight="100"/>
                       </StackPanel>
                     </Grid>
-                    <ItemsControl ItemsSource="{Binding WccLeaderFieldGroups}"/>
+                    <local:WccInitialFieldPanel ItemsSource="{Binding WccLeaderFieldGroups}"/>
                   </StackPanel>
                 </Grid>
               </StackPanel>
@@ -307,7 +314,8 @@
           </DockPanel>
         </Border>
 
-        <ScrollViewer IsVisible="{Binding IsShowingMapEvents}" HorizontalScrollBarVisibility="Disabled">
+        <Border IsVisible="{Binding IsShowingMapEvents}">
+          <ScrollViewer Name="MapEventContents" DataContext="{Binding MapEventsContent}" HorizontalScrollBarVisibility="Disabled">
           <StackPanel Margin="8" Spacing="14">
             <Expander Header="Map" Classes="fieldCategory" IsExpanded="True">
               <local:WccScenarioMapWorkspaceView/>
@@ -316,7 +324,8 @@
               <local:WccScenarioEventWorkspaceView/>
             </Expander>
           </StackPanel>
-        </ScrollViewer>
+          </ScrollViewer>
+        </Border>
         </Grid>
         <Border Grid.Column="0" Grid.Row="1" IsVisible="{Binding ShowLoadingIndicators, ElementName=root}">
         <Border Background="#99191D25" IsVisible="{Binding IsScenarioUiLoading}">

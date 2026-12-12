@@ -112,7 +112,7 @@ public partial class WccScenarioEventWorkspaceView : UserControl
             await OpenDraftAsync(workspace.Editor, draft,
                 draft.IsMacroGroup ? "Edit event macro invocation RAW" : "Edit event RAW",
                 draft.IsMacroGroup
-                    ? "Edit this one local macro invocation. It changes the whole event group, keeps the shared definition unchanged, and joins the global Save. Save checks its event count in every context."
+                    ? "Edit the local invocation that supplies this event group. Apply stages the invocation text for Save."
                     : "Edit this local event. The captured source is checked again when staging and on the shared Save.");
         else
         {
@@ -131,7 +131,7 @@ public partial class WccScenarioEventWorkspaceView : UserControl
     {
         if (_workspace is not { } workspace || sender is not Control { DataContext: WccScenarioEventRowVm row }) return;
         workspace.SelectedRow = row;
-        if (workspace.BeginDraft(row) is not { CanRemove: true } draft) return;
+        if (workspace.BeginDraft(row, captureHelpers: true) is not { CanRemove: true } draft) return;
         workspace.Editor.RemoveWccEventDraft(draft);
     }
 

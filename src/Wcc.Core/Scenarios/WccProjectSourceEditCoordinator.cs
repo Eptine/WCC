@@ -11,8 +11,13 @@ namespace Wcc.Core.Scenarios;
 /// is guarded per file; a partial I/O failure is explicit recovery, never rollback.
 /// Hosts invalidate this publication before changing source, access or scope.
 /// </summary>
-public sealed class WccProjectSourceEditCoordinator
+public sealed partial class WccProjectSourceEditCoordinator
 {
+    // Different file stems still contribute IDs to the same project registry.
+    // Keep other creators' temporary stages out of each other's namespace check.
+    private static readonly SemaphoreSlim[] UnitRegistrationGates =
+        Enumerable.Range(0, 64).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
+
     private delegate Task<WccTextAtomicBatchReplaceResult> BatchWriter(
         IReadOnlyList<WccTextAtomicBatchCandidate> candidates,
         Func<IReadOnlyList<WccTextDiskRevision>, CancellationToken, Task<string?>> verifyBeforeFirstReplace,
@@ -44,75 +49,152 @@ public sealed class WccProjectSourceEditCoordinator
         CancellationToken cancellationToken);
     private readonly MutationBatchWriter? _mutationBatchWriter;
     private readonly bool _collectDiagnostics;
+    private readonly bool _verifyLiveScenarioInputs;
     private readonly object _stateGate = new();
+    private readonly object _diagnosticsGate = new();
     private readonly SemaphoreSlim _operations = new(1, 1);
     private Binding? _binding;
+    private WccWriterBaselines? _pendingWriterBaselines;
+    private WccWriterBaselines? _committedWriterBaselines;
+    private object _writerBaselineEpoch = new();
     private WccProjectSourceEditResult? _recovery;
     private WccSourceSaveDiagnostics? _lastDiagnostics;
+    private WccSourceSaveDiagnostics? _lastPrepareDiagnostics;
     public WccProjectSourceEditResult? Recovery { get { lock (_stateGate) return _recovery; } }
-    public WccSourceSaveDiagnostics? LastDiagnostics { get { lock (_stateGate) return _lastDiagnostics; } }
+    public WccSourceSaveDiagnostics? LastDiagnostics { get { lock (_diagnosticsGate) return _lastDiagnostics; } }
+    public WccSourceSaveDiagnostics? LastPrepareDiagnostics { get { lock (_diagnosticsGate) return _lastPrepareDiagnostics; } }
 
     public WccProjectSourceEditCoordinator() : this(collectDiagnostics: false) { }
-    public WccProjectSourceEditCoordinator(bool collectDiagnostics)
+    public WccProjectSourceEditCoordinator(bool collectDiagnostics) : this(collectDiagnostics, verifyLiveScenarioInputs: false) { }
+    /// <summary>A standalone scenario editor has no opening-package freshness guard.
+    /// Recheck its scalar transaction's live source closure when using loaded field views.</summary>
+    public WccProjectSourceEditCoordinator(bool collectDiagnostics, bool verifyLiveScenarioInputs)
     {
         _batchWriter = WccTextAtomicBatchReplacer.ReplaceAsync;
         _mixedBatchWriter = WccTextAtomicBatchReplacer.ReplaceAsync;
         _resourceBatchWriter = WccTextAtomicBatchReplacer.ReplaceAsync;
         _mutationBatchWriter = WccTextAtomicBatchReplacer.ReplaceAsync;
         _collectDiagnostics = collectDiagnostics;
+        _verifyLiveScenarioInputs = verifyLiveScenarioInputs;
     }
 
     // Private deterministic I/O seam; review and opaque-ticket guards still run.
     private WccProjectSourceEditCoordinator(BatchWriter batchWriter) => _batchWriter = batchWriter;
 
+    private object? _pendingSession;
+
     public void SetSession(IEnumerable<WccScenarioFieldEditSessionState> states)
     {
         lock (_stateGate)
         {
-            _binding = null;
-            ArgumentNullException.ThrowIfNull(states);
-            var published = states.ToArray();
-            if (published.Length is 0 or > 8 || published.Any(state => state is null || state.Source is null
-                    || state.Snapshot is null || state.Owner is null || state.Context is null
-                    || string.IsNullOrWhiteSpace(state.ProjectIdentity) || string.IsNullOrWhiteSpace(state.ProjectRevision)
-                    || !Path.IsPathFullyQualified(state.ProjectRootPath))
-                || published.Select(state => state.Source.Path).Distinct(PathComparer).Count() != published.Length)
-                throw new ArgumentException("A bounded unique complete source/session publication is required.", nameof(states));
-            var first = published[0];
-            var manifestText = JsonSerializer.Serialize(first.Snapshot.Manifest);
-            var planText = JsonSerializer.Serialize(first.Plan);
-            var packageRawIntentText = JsonSerializer.Serialize(first.EntryReview);
-            if (published.Any(state => state.ProjectIdentity != first.ProjectIdentity
-                    || !PathComparer.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(state.ProjectRootPath)),
-                        Path.TrimEndingDirectorySeparator(Path.GetFullPath(first.ProjectRootPath)))
-                    || state.RootRevisionId != first.RootRevisionId || state.ProfileIdentity != first.ProfileIdentity
-                    || !SameOptionalDirectory(state.ConfiguredAddonsPath, first.ConfiguredAddonsPath)
-                    || JsonSerializer.Serialize(state.Snapshot.Manifest) != manifestText
-                    || JsonSerializer.Serialize(state.Plan) != planText
-                    || JsonSerializer.Serialize(state.EntryReview) != packageRawIntentText))
-                throw new ArgumentException("Combined sources must share the exact project, pinned manifest, profile and campaign context plan.", nameof(states));
-            var manifest = JsonSerializer.Deserialize<WccLibraryManifest>(manifestText)
-                ?? throw new ArgumentException("The source manifest could not be frozen.", nameof(states));
-            var snapshot = WccLibrarySnapshotBuilder.Build(manifest, []);
-            var frozen = published.Select(state => state with
-            {
-                Snapshot = snapshot,
-                ProjectRootPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(state.ProjectRootPath)),
-                ConfiguredAddonsPath = NormalizeOptionalDirectory(state.ConfiguredAddonsPath)
-            }).ToArray();
-            _binding = new(Array.AsReadOnly(frozen), Array.AsReadOnly(published), WccContentHash.ComputeText(manifestText));
+            InvalidateSession();
+            PublishBinding(FreezeBinding(states));
         }
     }
 
-    public void InvalidateSession() { lock (_stateGate) _binding = null; }
+    /// <summary>Freeze the source manifest away from the UI. Any intervening
+    /// session change revokes this request even while its snapshot is being built.</summary>
+    public async Task<bool> SetSessionAsync(IEnumerable<WccScenarioFieldEditSessionState> states, CancellationToken cancellationToken)
+    {
+        var request = new object();
+        lock (_stateGate)
+        {
+            InvalidateSession();
+            _pendingSession = request;
+        }
+        try
+        {
+            var capturedStates = states.ToArray();
+            var frozen = await Task.Run(() => FreezeBinding(capturedStates), cancellationToken).ConfigureAwait(false);
+            lock (_stateGate)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!ReferenceEquals(request, _pendingSession)) return false;
+                PublishBinding(frozen);
+                return true;
+            }
+        }
+        finally
+        {
+            lock (_stateGate)
+                if (ReferenceEquals(request, _pendingSession)) _pendingSession = null;
+        }
+    }
+
+    private void PublishBinding(Binding binding)
+    {
+        _binding = binding;
+        if (_committedWriterBaselines?.BelongsTo(binding.States[0]) == false) _committedWriterBaselines = null;
+    }
+
+    private static Binding FreezeBinding(IEnumerable<WccScenarioFieldEditSessionState> states)
+    {
+        ArgumentNullException.ThrowIfNull(states);
+        var published = states.ToArray();
+        if (published.Length is 0 or > 8 || published.Any(state => state is null || state.Source is null
+                || state.Snapshot is null || state.Owner is null || state.Context is null
+                || string.IsNullOrWhiteSpace(state.ProjectIdentity) || string.IsNullOrWhiteSpace(state.ProjectRevision)
+                || !Path.IsPathFullyQualified(state.ProjectRootPath))
+            || published.Select(state => state.Source.Path).Distinct(PathComparer).Count() != published.Length)
+            throw new ArgumentException("A bounded unique complete source/session publication is required.", nameof(states));
+        var first = published[0];
+        var manifestText = JsonSerializer.Serialize(first.Snapshot.Manifest);
+        var planText = JsonSerializer.Serialize(first.Plan);
+        var packageRawIntentText = JsonSerializer.Serialize(first.EntryReview);
+        if (published.Skip(1).Any(state => state.ProjectIdentity != first.ProjectIdentity
+                || !PathComparer.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(state.ProjectRootPath)),
+                    Path.TrimEndingDirectorySeparator(Path.GetFullPath(first.ProjectRootPath)))
+                || state.RootRevisionId != first.RootRevisionId || state.ProfileIdentity != first.ProfileIdentity
+                || !SameOptionalDirectory(state.ConfiguredAddonsPath, first.ConfiguredAddonsPath)
+                || JsonSerializer.Serialize(state.Snapshot.Manifest) != manifestText
+                || JsonSerializer.Serialize(state.Plan) != planText
+                || JsonSerializer.Serialize(state.EntryReview) != packageRawIntentText))
+            throw new ArgumentException("Combined sources must share the exact project, pinned manifest, profile and campaign context plan.", nameof(states));
+        var manifest = JsonSerializer.Deserialize<WccLibraryManifest>(manifestText)
+            ?? throw new ArgumentException("The source manifest could not be frozen.", nameof(states));
+        var snapshot = WccLibrarySnapshotBuilder.Build(manifest, []);
+        var frozen = published.Select(state => state with
+        {
+            Snapshot = snapshot,
+            ProjectRootPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(state.ProjectRootPath)),
+            ConfiguredAddonsPath = NormalizeOptionalDirectory(state.ConfiguredAddonsPath)
+        }).ToArray();
+        return new(Array.AsReadOnly(frozen), Array.AsReadOnly(published), WccContentHash.ComputeText(manifestText));
+    }
+
+    public void InvalidateSession()
+    {
+        lock (_stateGate)
+        {
+            _mediaSession = new();
+            _binding = null;
+            _pendingSession = null;
+            _pendingWriterBaselines = null;
+        }
+    }
+
+    /// <summary>Releases optional cross-save preprocessing receipts when the project is closed or switched.</summary>
+    public void DiscardWriterBaselines()
+    {
+        lock (_stateGate)
+        {
+            _writerBaselineEpoch = new();
+            _pendingWriterBaselines = null;
+            _committedWriterBaselines = null;
+        }
+    }
 
     public ValueTask<WccProjectSourceEditResult> PrepareAsync(IEnumerable<WccProjectSourceEditRequest> requests,
-        CancellationToken cancellationToken = default) => _collectDiagnostics
-        ? ObserveAsync("ProjectPrepare", diagnostics => PrepareCoreAsync(requests, cancellationToken, diagnostics))
-        : PrepareCoreAsync(requests, cancellationToken, null);
+        CancellationToken cancellationToken = default) => PrepareAsync(requests, cancellationToken, null);
+
+    public ValueTask<WccProjectSourceEditResult> PrepareAsync(IEnumerable<WccProjectSourceEditRequest> requests,
+        CancellationToken cancellationToken, IProgress<string>? progress) => _collectDiagnostics
+        ? ObserveAsync("ProjectPrepare", diagnostics => PrepareCoreAsync(requests, cancellationToken, diagnostics, progress))
+        : PrepareCoreAsync(requests, cancellationToken, null, progress);
 
     private async ValueTask<WccProjectSourceEditResult> PrepareCoreAsync(IEnumerable<WccProjectSourceEditRequest> requests,
-        CancellationToken cancellationToken, WccSourceSaveDiagnosticCollector? diagnostics)
+        CancellationToken cancellationToken, WccSourceSaveDiagnosticCollector? diagnostics, IProgress<string>? progress,
+        Func<WccScenarioFieldEditSessionState, WccProjectSourceEditResult?>? checkFieldAdmission = null)
     {
         if (requests is null) return new(WccProjectSourceEditStatus.InvalidRequest, "Combined source requests are required.");
         var captured = requests.ToArray();
@@ -148,11 +230,18 @@ public sealed class WccProjectSourceEditCoordinator
         try
         {
             Binding binding;
+            WccWriterBaselines? committedBaselines;
+            object writerBaselineEpoch;
             using var sessionMeasurement = diagnostics?.Measure(WccSourceSavePhase.SessionValidation);
             lock (_stateGate)
             {
                 if (CheckBinding() is { } refusal) return refusal;
                 binding = _binding!;
+                if (checkFieldAdmission?.Invoke(binding.States[0]) is { } fieldRefusal) return fieldRefusal;
+                writerBaselineEpoch = _writerBaselineEpoch;
+                _pendingWriterBaselines = null;
+                committedBaselines = _committedWriterBaselines;
+                _committedWriterBaselines = null;
             }
             diagnostics?.Add(WccSourceSaveCount.SessionStates, binding.States.Count);
             if (captured.Any(request => !binding.States.Any(state => SameSource(state.Source, request.Source))
@@ -183,6 +272,9 @@ public sealed class WccProjectSourceEditCoordinator
             if (RecheckStories(storyEdits) is { } storyRefusal) return storyRefusal;
             if (unitUpdates.Length > 1 || unitUpdates.Length != 0 && unitEdits.Length != 0)
                 return new(WccProjectSourceEditStatus.InvalidRequest, "Save one existing unit or create one unit at a time.");
+            if (unitUpdates.Any(edit => edit.LoadedSnapshot is { } loaded &&
+                !ReferenceEquals(loaded, binding.Published[0].Snapshot)))
+                return new(WccProjectSourceEditStatus.StaleSession, "The unit's loaded provider catalog changed.");
             if (RecheckUnitUpdates(unitUpdates) is { } unitUpdateRefusal) return unitUpdateRefusal;
             if (unitEdits.Length > 1)
                 return new(WccProjectSourceEditStatus.InvalidRequest, "Create one unit type at a time in the collected save.");
@@ -211,7 +303,8 @@ public sealed class WccProjectSourceEditCoordinator
                     PathComparer.Equals(candidate.Source.Path, ownership.Source.Path))))
                 return new(WccProjectSourceEditStatus.InvalidRequest,
                     "Save preset definitions before creating a scenario when both update the package authoring companion. Both drafts are retained.");
-            var replacementSources = (packageEdit is null ? captured.Select(request => request.Source) : packageEdit.SourceReplacements.Select(file => file.Source))
+            var requestSources = packageEdit is null ? captured.Select(request => request.Source) : packageEdit.SourceReplacements.Select(file => file.Source);
+            var replacementSources = (WccScenarioFieldStaticReviewer.IsLoadedUnitOnly(captured) ? [] : requestSources)
                 .Concat(attachedCandidates.Select(candidate => candidate.Source)).Concat(unitUpdates.Select(edit => edit.OriginalSource))
                 .Concat(WccScenarioStoryPlanner.PlanCombinedDefinitionCandidates(storyEdits).Select(candidate => candidate.Source))
                 .Concat(ownershipCandidates.Select(candidate => candidate.Source)).ToArray();
@@ -284,8 +377,19 @@ public sealed class WccProjectSourceEditCoordinator
                 diagnostics?.Add(WccSourceSaveCount.CapturedDiskBytes, disk.Revision.RawByteLength);
                 disks.Add(disk.Revision);
             }
+            var nextBaselines = new WccWriterBaselines(binding.States[0], writerBaselineEpoch);
             var proof = await WccScenarioFieldStaticReviewer.ReviewProjectWithDiagnosticsAsync(binding.States,
-                Array.AsReadOnly(captured), cancellationToken, diagnostics).ConfigureAwait(false);
+                Array.AsReadOnly(captured), cancellationToken, diagnostics, committedBaselines, nextBaselines, progress,
+                binding.Published.FirstOrDefault(state => SameSource(state.Source, captured[0].Source))?.Snapshot).ConfigureAwait(false);
+            if (_verifyLiveScenarioInputs && captured is [{ Fields.Count: > 0 }] && binding.States is [{ ReviewScope: WccScenarioFieldReviewScope.Scenario }] &&
+                !proof.IncludesCoreUnitData && proof.Candidate is { Files.Count: 1, SourceCreates.Count: 0, BinaryCreates.Count: 0,
+                    SourceDeletes.Count: 0, BinaryDeletes.Count: 0, DirectoryCreates.Count: 0, DirectoryRemovals.Count: 0 })
+            {
+                proof = proof with { VerifyLiveScenarioInputs = true };
+                if (proof.UsesLoadedSource && await WccScenarioFieldStaticReviewer.VerifyProjectPreparedWithResourcesAsync(
+                        binding.States, proof, [], [], cancellationToken, diagnostics).ConfigureAwait(false) is { } drift)
+                    return new(WccProjectSourceEditStatus.ReviewChanged, drift);
+            }
             using var finalMeasurement = diagnostics?.Measure(WccSourceSavePhase.FinalValidation);
             lock (_stateGate)
             {
@@ -327,17 +431,23 @@ public sealed class WccProjectSourceEditCoordinator
                     if (!observed.IsCaptured || observed.Revision is null || !disk.IsSameRevisionAs(observed.Revision))
                         return new(WccProjectSourceEditStatus.DiskRevisionRefused, "An owned file changed during removal review.");
                 }
+                _pendingWriterBaselines = (nextBaselines.Count > 0 || nextBaselines.UnitRegistryPreview is not null) &&
+                    ReferenceEquals(_writerBaselineEpoch, nextBaselines.Epoch)
+                    ? nextBaselines : null;
+                diagnostics?.Add(WccSourceSaveCount.StagedWriterBaselines, _pendingWriterBaselines?.Count ?? 0);
+                diagnostics?.Add(WccSourceSaveCount.StagedWriterBaselineBytes, _pendingWriterBaselines?.EstimatedBytes ?? 0);
                 var ticket = new WccProjectSourceEditTicket(this, new Prepared(binding, proof, Array.AsReadOnly(disks.ToArray()))
-                    { DirectoryRemovalRoutes = directoryRemovalRoutes, DeletionDisks = Array.AsReadOnly(deletionDisks.ToArray()), Absences = Array.AsReadOnly(absences.ToArray()), CopiedSources = Array.AsReadOnly(copiedSources),
+                    { WriterBaselineMarker = _pendingWriterBaselines?.TicketMarker, DirectoryRemovalRoutes = directoryRemovalRoutes, DeletionDisks = Array.AsReadOnly(deletionDisks.ToArray()), Absences = Array.AsReadOnly(absences.ToArray()), CopiedSources = Array.AsReadOnly(copiedSources),
                         Materializations = Array.AsReadOnly(materializations), UnitUpdates = Array.AsReadOnly(unitUpdates), Stories = Array.AsReadOnly(storyEdits) });
                 return new(WccProjectSourceEditStatus.Prepared,
-                    "All pending sources are reviewed together in the menu and every declared play context.", ticket, proof.Candidate);
+                    "The proposed source edits are ready to write.", ticket, proof.Candidate);
             }
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
             or InvalidOperationException or ArgumentException or NotSupportedException)
         {
-            return new(WccProjectSourceEditStatus.ReviewRefused, "The combined source review was refused: " + exception.Message);
+            return new(WccProjectSourceEditStatus.ReviewRefused, checkFieldAdmission is null
+                ? "The combined source review was refused: " + exception.Message : exception.Message);
         }
         finally { _operations.Release(); }
     }
@@ -353,12 +463,30 @@ public sealed class WccProjectSourceEditCoordinator
         if (ticket is null || !ticket.BelongsTo(this) || ticket.Proof is not Prepared prepared)
             return new(WccProjectSourceEditStatus.InvalidTicket, "This combined save ticket belongs to another coordinator.");
         if (!ticket.TryConsume()) return new(WccProjectSourceEditStatus.TicketAlreadyConsumed, "This combined ticket was already attempted.");
-        using (diagnostics?.Measure(WccSourceSavePhase.QueueWait))
-            await _operations.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            using (diagnostics?.Measure(WccSourceSavePhase.QueueWait))
+                await _operations.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            var pending = Volatile.Read(ref _pendingWriterBaselines);
+            if (pending is not null && ReferenceEquals(pending.TicketMarker, prepared.WriterBaselineMarker))
+                Interlocked.CompareExchange(ref _pendingWriterBaselines, null, pending);
+            throw;
+        }
+        try
+        {
+            WccWriterBaselines? staged = null;
             lock (_stateGate)
+            {
+                if (_pendingWriterBaselines is { } pending && ReferenceEquals(pending.TicketMarker, prepared.WriterBaselineMarker))
+                {
+                    staged = pending;
+                    _pendingWriterBaselines = null;
+                }
                 if (CheckBinding(prepared.Binding) is { } refusal) return refusal;
+            }
             foreach (var disk in prepared.Disks)
                 if (RecheckDiskWithDiagnostics(disk, diagnostics) is { } changed) return changed;
             foreach (var absence in prepared.Absences)
@@ -379,30 +507,97 @@ public sealed class WccProjectSourceEditCoordinator
             var binaryCreations = prepared.Review.Candidate.BinaryCreates.Select(item => new WccBinaryAtomicBatchCreationCandidate(
                 prepared.Absences.Single(absence => PathComparer.Equals(absence.SourcePath, item.DestinationPath)), item.SourceRevision)).ToArray();
             var deletions = prepared.DeletionDisks.Select(item => new WccBinaryAtomicBatchDeletionCandidate(item)).ToArray();
+            var literalUnitCreation = prepared.Review.Files.Any(file =>
+                WccScenarioFieldStaticReviewer.IsLiteralUnitCreation(file.Request.UnitTypeCreation));
+            WccProjectSourceEditStatus? fieldRefusalStatus = null;
+            Action<WccProjectSourceEditStatus>? reportFieldRefusal = prepared.Review.Files.Any(file => file.Request.RequiresDeclaredFieldReview)
+                ? status => fieldRefusalStatus = status : null;
+            WccTextDiskRevision[]? reviewedTextStages = null;
+            WccBinaryDiskRevision[] reviewedBinaryStages = [];
             diagnostics?.Add(WccSourceSaveCount.RequestedFiles, candidates.Length + creations.Length + binaryCreations.Length + deletions.Length);
-            diagnostics?.Add(WccSourceSaveCount.BatchWriteAttempts);
-            using var writeMeasurement = diagnostics?.Measure(WccSourceSavePhase.BatchWrite);
+            var hasWrites = candidates.Length + creations.Length + binaryCreations.Length + deletions.Length != 0;
+            if (hasWrites) diagnostics?.Add(WccSourceSaveCount.BatchWriteAttempts);
+            using var writeMeasurement = hasWrites ? diagnostics?.Measure(WccSourceSavePhase.BatchWrite) : null;
             async Task<string?> VerifyStages(IReadOnlyList<WccTextDiskRevision> ownedStages, CancellationToken token)
             {
                 using var freshnessMeasurement = diagnostics?.Measure(WccSourceSavePhase.CommitFreshness);
                 diagnostics?.Add(WccSourceSaveCount.CommitFreshnessChecks);
-                lock (_stateGate) if (CheckBinding(prepared.Binding) is { } refusal) return refusal.Diagnostic;
+                lock (_stateGate)
+                    if (CheckBinding(prepared.Binding) is { } refusal)
+                    {
+                        reportFieldRefusal?.Invoke(refusal.Status);
+                        return refusal.Diagnostic;
+                    }
+                if (prepared.Binding.PhysicalProjectRoot is not null)
+                {
+                    // The native batch stages existing-file replacements in canonical destination order.
+                    var ordered = candidates.OrderBy(candidate => candidate.Expected.SourcePath, PathComparer).ToArray();
+                    if (ordered.Length != ownedStages.Count) return "The staged RAW files differ from the reviewed destinations.";
+                    for (var index = 0; index < ordered.Length; index++)
+                    {
+                        var candidate = ordered[index];
+                        var original = candidate.Expected;
+                        var stage = ownedStages[index];
+                        if (stage.SourceParentIdentity != original.SourceParentIdentity || stage.ProjectRootIdentity != original.ProjectRootIdentity ||
+                            stage.EncodingKind != original.EncodingKind || stage.DecodedTextSha256 != candidate.CandidateTextSha256 ||
+                            stage.Text != candidate.CandidateText)
+                            return "A staged RAW file differs from the reviewed text, encoding or source directory.";
+                    }
+                    reviewedTextStages = ownedStages.ToArray();
+                    return null;
+                }
                 if (RecheckCopiedSources(prepared.CopiedSources) is { } copiedSourceChanged) return copiedSourceChanged.Diagnostic;
                 if (RecheckMaterializedSources(prepared.Materializations) is { } materializedSourceChanged) return materializedSourceChanged.Diagnostic;
                 if (RecheckUnitUpdates(prepared.UnitUpdates) is { } unitUpdateChanged) return unitUpdateChanged.Diagnostic;
                 if (RecheckStories(prepared.Stories, checkAbsence: false) is { } storyChanged) return storyChanged.Diagnostic;
                 if (RecheckBinaryReuses(prepared.Review.Candidate.BinaryReuses) is { } binaryReuseChanged) return binaryReuseChanged.Diagnostic;
-                return await WccScenarioFieldStaticReviewer.VerifyProjectPreparedWithDiagnosticsAsync(prepared.Binding.States,
-                    prepared.Review, ownedStages, token, diagnostics).ConfigureAwait(false);
+                var result = await WccScenarioFieldStaticReviewer.VerifyProjectPreparedWithResourcesAsync(prepared.Binding.States,
+                    prepared.Review, ownedStages, [], token, diagnostics, reportFieldRefusal).ConfigureAwait(false);
+                if (prepared.Review.VerifyLiveScenarioInputs && result is null) reviewedTextStages = ownedStages.ToArray();
+                return result;
             }
             WccTextAtomicBatchReplaceResult GuardCommit(Func<WccTextAtomicBatchReplaceResult> commit)
             {
-                using var nativeMeasurement = diagnostics?.Measure(WccSourceSavePhase.NativeCommit);
-                diagnostics?.Add(WccSourceSaveCount.NativeCommitAttempts);
+                using var nativeMeasurement = hasWrites ? diagnostics?.Measure(WccSourceSavePhase.NativeCommit) : null;
+                if (hasWrites) diagnostics?.Add(WccSourceSaveCount.NativeCommitAttempts);
+                if (literalUnitCreation)
+                {
+                    if (reviewedTextStages is null)
+                        return new(WccTextAtomicBatchReplaceStatus.Refused, "The new unit and its companion files have no verified staging receipts.");
+                    if (WccScenarioFieldStaticReviewer.RecheckUnitRegistrationInputs(prepared.Binding.States,
+                        prepared.Review, reviewedTextStages, reviewedBinaryStages, cancellationToken, diagnostics) is { } changed)
+                        return new(WccTextAtomicBatchReplaceStatus.Refused, changed);
+                }
+                if (prepared.Review.VerifyLiveScenarioInputs)
+                {
+                    if (reviewedTextStages is null)
+                        return new(WccTextAtomicBatchReplaceStatus.Refused, "The scenario fields have no verified staging receipts.");
+                    if (WccScenarioFieldStaticReviewer.RecheckLiveScenarioInputs(prepared.Binding.States[0],
+                        prepared.Review, reviewedTextStages, cancellationToken, diagnostics, reportFieldRefusal) is { } drift)
+                        return new(WccTextAtomicBatchReplaceStatus.Refused, drift);
+                }
                 lock (_stateGate)
                 {
                     if (CheckBinding(prepared.Binding) is { } refusal)
+                    {
+                        reportFieldRefusal?.Invoke(refusal.Status);
                         return new(WccTextAtomicBatchReplaceStatus.Refused, refusal.Diagnostic);
+                    }
+                    if (prepared.Binding.LinkedDefinition?.CheckCapturedScope() is { } changedScope)
+                        return new(WccTextAtomicBatchReplaceStatus.Refused, changedScope);
+                    if (prepared.Binding.PhysicalProjectRoot is not null)
+                    {
+                        if (reviewedTextStages is null)
+                            return new(WccTextAtomicBatchReplaceStatus.Refused, "The applied RAW files have no verified staging receipts.");
+                        // Native replacement owns only changed destinations. Protect any unchanged editor participating in this Save too.
+                        foreach (var disk in prepared.Disks.Where(disk => !candidates.Any(candidate => ReferenceEquals(candidate.Expected, disk))))
+                            if (RecheckDiskWithDiagnostics(disk, diagnostics) is { } changed)
+                                return new(WccTextAtomicBatchReplaceStatus.Refused, changed.Diagnostic);
+                        if (prepared.Binding.AppliedRaw?.UnitRemoval is not null)
+                            foreach (var absence in prepared.Absences)
+                                if (RecheckAbsence(absence) is { } appeared)
+                                    return new(WccTextAtomicBatchReplaceStatus.Refused, appeared.Diagnostic);
+                    }
                     if (RecheckCopiedSources(prepared.CopiedSources) is { } copiedSourceChanged)
                         return new(WccTextAtomicBatchReplaceStatus.Refused, copiedSourceChanged.Diagnostic);
                     if (RecheckMaterializedSources(prepared.Materializations) is { } materializedSourceChanged)
@@ -413,11 +608,19 @@ public sealed class WccProjectSourceEditCoordinator
                         return new(WccTextAtomicBatchReplaceStatus.Refused, storyChanged.Diagnostic);
                     if (RecheckBinaryReuses(prepared.Review.Candidate.BinaryReuses) is { } binaryReuseChanged)
                         return new(WccTextAtomicBatchReplaceStatus.Refused, binaryReuseChanged.Diagnostic);
+                    if (WccStaticSourceCapture.CheckWriterPathInputs(prepared.Review.WriterPathInputs, cancellationToken) is { } wmlInputChanged)
+                    {
+                        reportFieldRefusal?.Invoke(WccProjectSourceEditStatus.ReviewRefused);
+                        return new(WccTextAtomicBatchReplaceStatus.Refused, wmlInputChanged);
+                    }
+                    if (WccScenarioFieldStaticReviewer.RecheckBinaryLookups(prepared.Review.BinaryLookups, cancellationToken) is { } binaryConflict)
+                        return new(WccTextAtomicBatchReplaceStatus.Refused, binaryConflict);
                     return commit();
                 }
             }
-            Task<string?> VerifyMixedStages(IReadOnlyList<WccTextAtomicBatchStagedFile> stages, CancellationToken token)
+            async Task<string?> VerifyMixedStages(IReadOnlyList<WccTextAtomicBatchStagedFile> stages, CancellationToken token)
             {
+                reviewedTextStages = null;
                 var expected = candidates.Select(candidate => (candidate.Expected.SourcePath,
                         candidate.CandidateTextSha256, IsCreation: false))
                     .Concat(creations.Select(candidate => (candidate.ExpectedAbsence.SourcePath,
@@ -425,11 +628,15 @@ public sealed class WccProjectSourceEditCoordinator
                 if (stages.Count != expected.Length || stages.Select(stage => stage.SourcePath).Distinct(PathComparer).Count() != stages.Count
                     || stages.Any(stage => !expected.Any(file => PathComparer.Equals(file.SourcePath, stage.SourcePath)
                         && file.IsCreation == stage.IsCreation && file.CandidateTextSha256 == stage.Revision.DecodedTextSha256)))
-                    return Task.FromResult<string?>("The staged files do not match every exact reviewed destination and payload.");
-                return VerifyStages(Array.AsReadOnly(stages.Select(stage => stage.Revision).ToArray()), token);
+                    return "The staged files do not match every exact reviewed destination and payload.";
+                var revisions = stages.Select(stage => stage.Revision).ToArray();
+                var result = await VerifyStages(Array.AsReadOnly(revisions), token).ConfigureAwait(false);
+                if (literalUnitCreation && result is null) reviewedTextStages = revisions;
+                return result;
             }
             async Task<string?> VerifyResourceStages(IReadOnlyList<WccAtomicBatchStagedFile> stages, CancellationToken token)
             {
+                reviewedTextStages = null;
                 var textExpected = candidates.Select(item => (Path: item.Expected.SourcePath, Hash: item.CandidateTextSha256, Create: false))
                     .Concat(creations.Select(item => (Path: item.ExpectedAbsence.SourcePath, Hash: item.CandidateTextSha256, Create: true))).ToArray();
                 var textStages = stages.Where(item => item.TextRevision is not null && item.BinaryRevision is null).ToArray();
@@ -454,28 +661,42 @@ public sealed class WccProjectSourceEditCoordinator
                 if (RecheckUnitUpdates(prepared.UnitUpdates) is { } unitUpdateChanged) return unitUpdateChanged.Diagnostic;
                 if (RecheckStories(prepared.Stories, checkAbsence: false) is { } storyChanged) return storyChanged.Diagnostic;
                 if (RecheckBinaryReuses(prepared.Review.Candidate.BinaryReuses) is { } binaryReuseChanged) return binaryReuseChanged.Diagnostic;
-                return await WccScenarioFieldStaticReviewer.VerifyProjectPreparedWithResourcesAsync(prepared.Binding.States,
-                    prepared.Review, Array.AsReadOnly(textStages.Select(item => item.TextRevision!).ToArray()),
-                    Array.AsReadOnly(binaryStages.Concat(deletionStages).Select(item => item.BinaryRevision!).ToArray()), token, diagnostics).ConfigureAwait(false);
+                var textRevisions = textStages.Select(item => item.TextRevision!).ToArray();
+                var binaryRevisions = binaryStages.Concat(deletionStages).Select(item => item.BinaryRevision!).ToArray();
+                var result = await WccScenarioFieldStaticReviewer.VerifyProjectPreparedWithResourcesAsync(prepared.Binding.States,
+                    prepared.Review, Array.AsReadOnly(textRevisions), Array.AsReadOnly(binaryRevisions), token, diagnostics).ConfigureAwait(false);
+                if (literalUnitCreation && result is null)
+                {
+                    reviewedTextStages = textRevisions;
+                    reviewedBinaryStages = binaryRevisions;
+                }
+                return result;
             }
             async Task<WccTextAtomicBatchReplaceResult> VerifyUnchangedSources()
             {
                 if (await VerifyStages([], cancellationToken).ConfigureAwait(false) is { } changed)
                     return new(WccTextAtomicBatchReplaceStatus.Refused, changed);
                 return GuardCommit(() => new(WccTextAtomicBatchReplaceStatus.Succeeded,
-                    "The checked sources already match the requested unit draft."));
+                    "The checked sources already match the requested drafts."));
             }
-            var save = candidates.Length == 0 && creations.Length == 0 && binaryCreations.Length == 0 && deletions.Length == 0
-                ? await VerifyUnchangedSources().ConfigureAwait(false)
-                : deletions.Length != 0
-                ? await _mutationBatchWriter!(candidates, creations, binaryCreations, deletions, VerifyResourceStages, GuardCommit, cancellationToken).ConfigureAwait(false)
-                : binaryCreations.Length != 0
-                ? await _resourceBatchWriter!(candidates, creations, binaryCreations, VerifyResourceStages, GuardCommit, cancellationToken).ConfigureAwait(false)
-                : creations.Length == 0
-                ? await _batchWriter(candidates, VerifyStages, GuardCommit, cancellationToken).ConfigureAwait(false)
-                : await _mixedBatchWriter!(candidates, creations,
-                    VerifyMixedStages,
-                    GuardCommit, cancellationToken).ConfigureAwait(false);
+            var registrationGate = prepared.Review.Files.Any(file => file.Request.UnitTypeCreation is not null)
+                ? UnitRegistrationGates[(uint)PathComparer.GetHashCode(prepared.Binding.States[0].ProjectRootPath) % (uint)UnitRegistrationGates.Length]
+                : null;
+            if (registrationGate is not null) await registrationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            WccTextAtomicBatchReplaceResult save;
+            try
+            {
+                save = !hasWrites
+                    ? await VerifyUnchangedSources().ConfigureAwait(false)
+                    : deletions.Length != 0
+                    ? await _mutationBatchWriter!(candidates, creations, binaryCreations, deletions, VerifyResourceStages, GuardCommit, cancellationToken).ConfigureAwait(false)
+                    : binaryCreations.Length != 0
+                    ? await _resourceBatchWriter!(candidates, creations, binaryCreations, VerifyResourceStages, GuardCommit, cancellationToken).ConfigureAwait(false)
+                    : creations.Length == 0
+                    ? await _batchWriter(candidates, VerifyStages, GuardCommit, cancellationToken).ConfigureAwait(false)
+                    : await _mixedBatchWriter!(candidates, creations, VerifyMixedStages, GuardCommit, cancellationToken).ConfigureAwait(false);
+            }
+            finally { registrationGate?.Release(); }
             // Native file batches release their retained route handles before returning.
             // Empty-directory cleanup is part of this same checked coordinator operation,
             // before publication, and never turns a completed file Save into a failure.
@@ -492,20 +713,23 @@ public sealed class WccProjectSourceEditCoordinator
             }
             writeMeasurement?.Dispose();
             diagnostics?.Add(WccSourceSaveCount.ReplacedFiles, save.Files.Count(file => file.WasReplaced));
-            var result = new WccProjectSourceEditResult(save.Status switch
-            {
-                WccTextAtomicBatchReplaceStatus.Succeeded => WccProjectSourceEditStatus.Succeeded,
-                WccTextAtomicBatchReplaceStatus.SucceededWithCleanupWarning => WccProjectSourceEditStatus.SucceededWithCleanupWarning,
-                WccTextAtomicBatchReplaceStatus.RecoveryRequired => WccProjectSourceEditStatus.RecoveryRequired,
-                _ => save.Files.Any(file => file.Save?.Status == WccTextAtomicReplaceStatus.FileInUse)
-                    ? WccProjectSourceEditStatus.FileInUse : WccProjectSourceEditStatus.SaveRefused
-            }, save.Diagnostic, candidate: prepared.Review.Candidate,
-                files: save.Files.Select(file => new WccProjectSourceFileOutcome(file.SourcePath, file.Save, file.WasReplaced, file.Diagnostic)
-                    { WasCreated = file.WasCreated, WasDeleted = file.WasDeleted })) { RemovedDirectories = save.RemovedDirectories };
+            if (reportFieldRefusal is not null && save.Files.Any(file => file.Save?.Status is
+                    WccTextAtomicReplaceStatus.StaleRevision or WccTextAtomicReplaceStatus.UnsafePath))
+                fieldRefusalStatus = WccProjectSourceEditStatus.DiskRevisionRefused;
+            var result = CreateBatchResult(prepared.Binding.PhysicalProjectRoot ?? prepared.Binding.States[0].ProjectRootPath,
+                prepared.Review.Candidate, save, prepared.Review.UsesLoadedSource, fieldRefusalStatus);
             lock (_stateGate)
             {
                 if (result.Status == WccProjectSourceEditStatus.RecoveryRequired) _recovery = result;
-                if (result.IsSuccess || result.Status == WccProjectSourceEditStatus.RecoveryRequired) _binding = null;
+                if (result.IsSuccess || result.Status == WccProjectSourceEditStatus.RecoveryRequired)
+                {
+                    _committedWriterBaselines = result.CommittedChanges is not null && ReferenceEquals(_binding, prepared.Binding)
+                        && ReferenceEquals(staged?.Epoch, _writerBaselineEpoch)
+                        ? staged : null;
+                    if (_committedWriterBaselines is not null) _committedWriterBaselines.CommittedChanges = result.CommittedChanges;
+                    _pendingWriterBaselines = null;
+                    _binding = null;
+                }
             }
             return result;
         }
@@ -515,6 +739,26 @@ public sealed class WccProjectSourceEditCoordinator
             return new(WccProjectSourceEditStatus.SaveRefused, "The combined source save was refused: " + exception.Message);
         }
         finally { _operations.Release(); }
+    }
+
+    private static WccProjectSourceEditResult CreateBatchResult(string root, WccProjectSourceEditCandidate candidate,
+        WccTextAtomicBatchReplaceResult save, bool usesLoadedSource = false, WccProjectSourceEditStatus? refusalStatus = null)
+    {
+        return new WccProjectSourceEditResult(save.Status switch
+        {
+            WccTextAtomicBatchReplaceStatus.Succeeded => WccProjectSourceEditStatus.Succeeded,
+            WccTextAtomicBatchReplaceStatus.SucceededWithCleanupWarning => WccProjectSourceEditStatus.SucceededWithCleanupWarning,
+            WccTextAtomicBatchReplaceStatus.RecoveryRequired => WccProjectSourceEditStatus.RecoveryRequired,
+            _ => refusalStatus ?? (save.Files.Any(file => file.Save?.Status == WccTextAtomicReplaceStatus.FileInUse)
+                ? WccProjectSourceEditStatus.FileInUse : WccProjectSourceEditStatus.SaveRefused)
+        }, save.Diagnostic, candidate: candidate,
+            files: save.Files.Select(file => new WccProjectSourceFileOutcome(file.SourcePath, file.Save, file.WasReplaced, file.Diagnostic)
+                { WasCreated = file.WasCreated, WasDeleted = file.WasDeleted }))
+        {
+            RemovedDirectories = save.RemovedDirectories,
+            UsedLoadedSourceReview = save.IsSuccess && usesLoadedSource,
+            CommittedChanges = WccCommittedSourceChangeSet.TryCreate(root, candidate, save)
+        };
     }
 
     private async ValueTask<WccProjectSourceEditResult> ObserveAsync(string operationName,
@@ -535,7 +779,11 @@ public sealed class WccProjectSourceEditCoordinator
         finally
         {
             var snapshot = diagnostics.Complete(status, cancelled, failed);
-            lock (_stateGate) _lastDiagnostics = snapshot;
+            lock (_diagnosticsGate)
+            {
+                _lastDiagnostics = snapshot;
+                if (operationName == "ProjectPrepare") _lastPrepareDiagnostics = snapshot;
+            }
         }
     }
 
@@ -545,7 +793,10 @@ public sealed class WccProjectSourceEditCoordinator
         if (expected is not null && !ReferenceEquals(expected, _binding))
             return new(WccProjectSourceEditStatus.StaleSession, "A source, context, index, access or project publication changed.");
         if (_binding is null) return new(WccProjectSourceEditStatus.SessionUnavailable, "No current combined source editing session is bound.");
-        if (_binding.States.Any(state => !state.IsWritable)) return new(WccProjectSourceEditStatus.ReadOnly, "A pending source is read-only.");
+        if (_binding.FindingRaw is { } raw && !raw.IsCurrent())
+            return new(WccProjectSourceEditStatus.StaleSession, "The open campaign or finding changed. Rerun checks and reopen its RAW source.");
+        if (_binding.IndexedDefinition is { IsWritable: false } || _binding.AppliedRaw is { IsWritable: false } || _binding.States.Any(state => !state.IsWritable))
+            return new(WccProjectSourceEditStatus.ReadOnly, "A pending source is read-only.");
         if (_binding.Published.Any(state => WccContentHash.ComputeText(JsonSerializer.Serialize(state.Snapshot.Manifest)) != _binding.ManifestHash))
             return new(WccProjectSourceEditStatus.StaleSession, "The published pinned package manifest changed.");
         return null;
@@ -596,13 +847,21 @@ public sealed class WccProjectSourceEditCoordinator
         WccScenarioFieldRouteAnalyzer.SameSource(left, right) && left.IsAuthored && right.IsAuthored;
     private static string? NormalizeOptionalDirectory(string? path) => path is null ? null :
         Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
-    private static bool SameOptionalDirectory(string? left, string? right) =>
+    internal static bool SameOptionalDirectory(string? left, string? right) =>
         PathComparer.Equals(NormalizeOptionalDirectory(left), NormalizeOptionalDirectory(right));
     private static readonly StringComparer PathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
     private sealed record Binding(IReadOnlyList<WccScenarioFieldEditSessionState> States,
-        IReadOnlyList<WccScenarioFieldEditSessionState> Published, string ManifestHash);
+        IReadOnlyList<WccScenarioFieldEditSessionState> Published, string ManifestHash)
+    {
+        internal AppliedRawSession? AppliedRaw { get; init; }
+        internal IndexedDefinitionSession? IndexedDefinition { get; init; }
+        internal WccRawMacroDefinitionEditSession? LinkedDefinition { get; init; }
+        internal FindingRawSession? FindingRaw { get; init; }
+        internal string? PhysicalProjectRoot => AppliedRaw?.ProjectRoot ?? IndexedDefinition?.ProjectRoot ?? LinkedDefinition?.OpeningRevision.ProjectRootPath ?? FindingRaw?.Disk.ProjectRootPath;
+    }
     private sealed record Prepared(Binding Binding, WccProjectPreparedReview Review, IReadOnlyList<WccTextDiskRevision> Disks)
     {
+        internal object? WriterBaselineMarker { get; init; }
         internal IReadOnlyList<WccBinaryDiskRevision> DeletionDisks { get; init; } = [];
         internal IReadOnlyList<WccTextDiskFileAbsence> DirectoryRemovalRoutes { get; init; } = [];
         internal IReadOnlyList<WccTextDiskFileAbsence> Absences { get; init; } = Array.Empty<WccTextDiskFileAbsence>();

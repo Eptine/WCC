@@ -152,6 +152,7 @@ public partial class ScenarioWindowViewModel
             foreach (var document in documents)
             {
                 if (!Current()) return;
+                RememberImportedRawOwners(document);
                 Scenarios.Add(new ScenarioDocVm(document));
                 if (!Current()) return;
             }

@@ -296,7 +296,12 @@ public partial class CampaignEditorView : UserControl
 
         if (file is null) return;
         if (!ReferenceEquals(DataContext, vm) || !vm.IsCurrentCampaignSourceExport(snapshot)) return;
-        await File.WriteAllTextAsync(file.Path.LocalPath, snapshot.SourceText);
+        if (top.DataContext is AppShellViewModel shell && shell.IsOpenCampaignPath(file.Path.LocalPath))
+        {
+            if (await shell.WriteOpenCampaignExportAsync(file.Path.LocalPath, snapshot.SourceText) is { } problem)
+            { vm.Status = problem; return; }
+        }
+        else await File.WriteAllTextAsync(file.Path.LocalPath, snapshot.SourceText);
         vm.Status = "Saved patched campaign file.";
     }
 
@@ -417,11 +422,7 @@ public partial class CampaignEditorView : UserControl
             !ReferenceEquals(top.DataContext as AppShellViewModel, shell) || !vm.IsCurrentCampaignSourceExport(snapshot)) return;
 
         var result = vm.ExportProject(folder.Path.LocalPath);
-        if (result is null)
-        {
-            vm.Status = "Nothing to export.";
-            return;
-        }
+        if (result is null) return;
 
         vm.Status = $"Exported {result.WrittenFiles.Count} file(s).";
     }
@@ -567,7 +568,7 @@ public partial class CampaignEditorView : UserControl
         if (sender is not Button button || button.Tag is not string key)
             return;
 
-        ToolTip.SetTip(button, vm.GetTextDomainFieldReason(key) ?? "This field is read-only in v0.1.");
+        ToolTip.SetTip(button, vm.GetTextDomainFieldReason(key) ?? "Inspect the WML for this field.");
     }
 
     private void CampaignFieldRawPointerEntered(object? sender, PointerEventArgs e)
@@ -578,7 +579,7 @@ public partial class CampaignEditorView : UserControl
         if (sender is not Button button || button.Tag is not string key)
             return;
 
-        ToolTip.SetTip(button, vm.GetCampaignFieldReason(key) ?? "This field is read-only in v0.1.");
+        ToolTip.SetTip(button, vm.GetCampaignFieldReason(key) ?? "Inspect the WML for this field.");
     }
 
     private void OpenTextDomainFieldRawClicked(object? sender, RoutedEventArgs e)

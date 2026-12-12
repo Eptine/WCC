@@ -8,10 +8,7 @@ internal static partial class WccScenarioFieldStaticReviewer
     private static void ValidateCampaignStructureBinding(WccCampaignStructureEdit edit,
         WccScenarioFieldEditSessionState state, WmlStaticScalarOwner anchor, WmlCampaignEvaluationPlan? plan)
     {
-        if (state.ReviewScope != WccScenarioFieldReviewScope.CampaignMenu || plan is null
-            || !ReferenceEquals(edit.Source, state.Source) || !IsCampaignMenuSource(state, plan, anchor)
-            || edit.Snapshot.Authoring?.CampaignDefine != plan.CampaignDefine
-            || !edit.DifficultyRows.Select(row => row.Define).SequenceEqual(plan.Difficulties.Select(row => row.Define), StringComparer.Ordinal))
+        if (!MatchesCampaignStructureSession(edit, state, anchor, plan))
             throw new InvalidOperationException("Campaign structure requires its exact main-file menu session and fixed declared gameplay contexts.");
         var fresh = WccCampaignStructurePlanner.Read(state.Source, edit.Snapshot.Authoring);
         if (!fresh.CanEdit || !fresh.DifficultyRows.SequenceEqual(edit.Snapshot.DifficultyRows)
@@ -19,6 +16,13 @@ internal static partial class WccScenarioFieldStaticReviewer
         ValidateCampaignStructureOwner(fresh, anchor);
         _ = WccCampaignStructurePlanner.BuildEdit(fresh, edit.DifficultyRows, edit.PathRows);
     }
+
+    private static bool MatchesCampaignStructureSession(WccCampaignStructureEdit edit,
+        WccScenarioFieldEditSessionState state, WmlStaticScalarOwner anchor, WmlCampaignEvaluationPlan? plan) =>
+        state.ReviewScope == WccScenarioFieldReviewScope.CampaignMenu && plan is not null &&
+        ReferenceEquals(edit.Source, state.Source) && IsCampaignMenuSource(state, plan, anchor) &&
+        edit.Snapshot.Authoring?.CampaignDefine == plan.CampaignDefine &&
+        edit.DifficultyRows.Select(row => row.Define).SequenceEqual(plan.Difficulties.Select(row => row.Define), StringComparer.Ordinal);
 
     private static void ValidateCampaignStructureOwner(WccCampaignStructureSnapshot snapshot, WmlStaticScalarOwner owner)
     {
@@ -144,17 +148,17 @@ internal static partial class WccScenarioFieldStaticReviewer
     }
 
     private static WmlCampaignEvaluationPlan CampaignStructureExpectedPlan(WmlCampaignEvaluationPlan original,
-        WccProjectComposedFile? file)
-    {
-        if (file?.Request.CampaignStructure is null) return original;
-        var snapshot = CandidateCampaignStructure(file);
-        return new(original.CampaignId, original.CampaignDefine,
+        WccProjectComposedFile? file) => file?.Request.CampaignStructure is null ? original :
+            CampaignStructureExpectedPlan(original, CandidateCampaignStructure(file));
+
+    private static WmlCampaignEvaluationPlan CampaignStructureExpectedPlan(WmlCampaignEvaluationPlan original,
+        WccCampaignStructureSnapshot candidate) =>
+        new(original.CampaignId, original.CampaignDefine,
             original.Difficulties.Select((difficulty, index) => difficulty with
             {
-                IsDefault = snapshot.DifficultyRows[index].IsDefault
+                IsDefault = candidate.DifficultyRows[index].IsDefault
             }), original.Contexts, original.Diagnostics, original.CampaignMainSourcePath,
-            file.Candidate.CandidateSource.Text, original.IsContextDiscoveryComplete);
-    }
+            candidate.Source.Text, original.IsContextDiscoveryComplete);
 
     /// <summary>
     /// Includes have caller receipts, not macro output frames. Follow only exact

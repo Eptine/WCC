@@ -5,19 +5,69 @@ namespace Wcc.Core.Scenarios;
 
 internal static partial class WccScenarioFieldStaticReviewer
 {
+    private static bool IsRawEventTextOnly(WccProjectSourceEditRequest request) =>
+        request.InitialSettings is { Events.Count: > 0, Music: null, Schedule: null, SideFlags.Count: 0 } settings &&
+        settings.Events.All(edit => edit.IsRawText) && request.RawPatches.Count == 0 &&
+        HasNoStructuredOperationsOutsideInitialSettings(request);
+
+    private static WccProjectPreparedReview ReviewRawEventText(IReadOnlyList<WccScenarioFieldEditSessionState> states,
+        IReadOnlyList<WccProjectSourceEditRequest> requests, WccStaticSourceCaptureResult capture,
+        WmlStaticSingleplayerEnvironment environment, CancellationToken cancellationToken, WccSourceSaveDiagnosticCollector? diagnostics,
+        IProgress<string>? progress)
+    {
+        var files = new List<WccProjectComposedFile>();
+        foreach (var request in requests)
+        {
+            var state = states.Single(state => PathComparer.Equals(state.Source.Path, request.Source.Path));
+            ReportSourceReviewContext(progress, "Checking original event source", state.Context, false);
+            var baseline = EvaluateWithDiagnostics(capture, state.Context, state.Plan, environment, null, cancellationToken, diagnostics);
+            // Source editing can repair unresolved output. Rebind the unique physical
+            // scenario opening independently of the scalar writer's semantic owner key.
+            if (state.ReviewScope != WccScenarioFieldReviewScope.Scenario ||
+                state.Owner is not { TagName: "scenario", Parent: null, OpeningOrigin: { } opening } ||
+                !WccScenarioFieldRouteAnalyzer.SameSource(opening.Source, request.Source) ||
+                !IsExactProjectScenarioRange(request.Source, opening, request.InitialSettings!.ScenarioRange))
+                throw new InvalidOperationException("The RAW event needs the exact current authored scenario in the selected campaign context.");
+            var owners = baseline.Projection.Owners.Where(owner => owner is { TagName: "scenario", Parent: null, OpeningOrigin: { } origin } &&
+                origin.StartOffset == opening.StartOffset && origin.Length == opening.Length &&
+                WccScenarioFieldRouteAnalyzer.SameSource(origin.Source, request.Source)).Take(2).ToArray();
+            if (owners.Length != 1)
+                throw new InvalidOperationException("The RAW event scenario has no unique physical opening in this campaign context.");
+            progress?.Report("Checking the event replacement against its original source…");
+            var file = WccProjectSourceEditComposer.Compose(request);
+            CheckRawInvocationTargets(file, baseline, owners[0]);
+            files.Add(file);
+        }
+        var candidate = new WccProjectSourceEditCandidate(files.Select(file =>
+            new WccProjectSourceFileCandidate(file.Candidate.Source, file.Candidate.CandidateSource, file.Candidate.Patches)));
+        return new(candidate, files.AsReadOnly(), ProjectClosureIdentity(capture, diagnostics),
+            Array.AsReadOnly(states.Select(ScopeIdentity).ToArray()));
+    }
+
+    private static void CheckRawInvocationTargets(WccProjectComposedFile file, PairedEvaluation baseline,
+        WmlStaticScalarOwner owner)
+    {
+        foreach (var region in file.Regions.Where(region => region.EventEdit is
+                     { IsRawText: true, Kind: WccScenarioEventSourceEditKind.ReplaceMacroInvocation }))
+        {
+            var spans = baseline.GetProjectRegionSpans(region.Before);
+            if (!owner.DirectChildren.Any(child => child.TagName == "event" && child.OpeningOutputOffset is { } start &&
+                    spans.Any(span => span.Start <= start && start < span.End)))
+                throw new InvalidOperationException("The selected invocation has no event in the current source.");
+        }
+    }
+
     private static void ValidateEventDirectiveClosure(WccScenarioInitialSettingsEdit settings,
         WccStaticSourceCaptureResult capture)
     {
-        if (settings.Events.Count == 0) return;
+        if (settings.Events.All(edit => edit.IsRawText)) return;
         // A helper that only changes preprocessor state has no output frame.
         // Check every captured declaration of a referenced name, including
         // inactive branches/shadows, rather than assuming that silence is pure.
-        var declarations = capture.Sources.SelectMany(EventPhysicalDeclarations)
-            .GroupBy(declaration => declaration.Definition.Name, StringComparer.Ordinal)
-            .ToDictionary(group => group.Key, group => group.ToArray(), StringComparer.Ordinal);
+        ILookup<string, (WmlMacroExpansionDefinition Definition, string Body)>? declarations = null;
         var visited = new HashSet<string>(StringComparer.Ordinal);
         var steps = 0;
-        foreach (var edit in settings.Events)
+        foreach (var edit in settings.Events.Where(edit => !edit.IsRawText))
         {
             if (edit.Target is { } target) Inspect(target.Text, 0);
             if (edit.EventText is { } text) Inspect(text, 0);
@@ -45,14 +95,16 @@ internal static partial class WccScenarioFieldStaticReviewer
                 }
                 if (call.Name.Contains('{') || call.Name.Contains('}'))
                     throw new InvalidOperationException("A computed event helper name needs full RAW source review.");
-                if (!declarations.TryGetValue(call.Name, out var choices))
+                declarations ??= capture.Sources.SelectMany(EventPhysicalDeclarations)
+                    .ToLookup(declaration => declaration.Definition.Name, StringComparer.Ordinal);
+                if (!declarations.Contains(call.Name))
                 {
                     // A bare name can also load included WML or an untracked
                     // inline declaration. Absence from the physical inventory
                     // never proves that a silent invocation has no state effect.
                     throw new InvalidOperationException("An event helper has no exact physical captured declaration; included or unknown WML needs full RAW source review.");
                 }
-                foreach (var declaration in choices)
+                foreach (var declaration in declarations[call.Name])
                 {
                     var definition = declaration.Definition;
                     if (!WmlMacroDefinitionTemplate.TryParse(definition, out var template, out var templateProblem))

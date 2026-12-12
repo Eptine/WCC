@@ -14,14 +14,12 @@ public sealed class WccScenarioFieldReviewResult
 {
     internal WccScenarioFieldReviewResult(bool isReady, string diagnostic,
         WccScenarioFieldCandidate? candidate = null, string? reviewIdentity = null,
-        IEnumerable<WccScenarioFieldContextReview>? contexts = null,
-        WccScenarioFieldReviewProof? proof = null)
+        IEnumerable<WccScenarioFieldContextReview>? contexts = null)
     {
         IsReadyForReview = isReady;
         Diagnostic = diagnostic;
         Candidate = candidate;
         ReviewIdentity = reviewIdentity;
-        Proof = proof;
         Contexts = Array.AsReadOnly((contexts ?? []).Select(context => context with
         {
             CoupledEffects = Array.AsReadOnly(context.CoupledEffects.ToArray())
@@ -35,12 +33,7 @@ public sealed class WccScenarioFieldReviewResult
     public IReadOnlyList<WccScenarioFieldContextReview> Contexts { get; }
     public int CoupledEffectCount => Contexts.Sum(context => context.CoupledEffects.Count);
     public bool AuthorizesPersistence => false;
-    internal WccScenarioFieldReviewProof? Proof { get; }
 }
-
-/// <summary>Trusted evidence retained only by an opaque coordinator-issued ticket.</summary>
-internal sealed record WccScenarioFieldReviewProof(
-    string ClosureIdentity, string ScopeIdentity, WccScenarioFieldCandidate Candidate);
 
 /// <summary>
 /// Paired WCC evaluation of the complete declared context scope. Authored input
@@ -51,184 +44,6 @@ internal static partial class WccScenarioFieldStaticReviewer
 {
     private static readonly StringComparer PathComparer = OperatingSystem.IsWindows()
         ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-
-    public static async Task<WccScenarioFieldReviewResult> ReviewAsync(
-        WccScenarioFieldEditSessionState state, WccScenarioFieldRoute route,
-        WmlFieldOperation operation, string? requestedValue, CancellationToken cancellationToken)
-    {
-        try
-        {
-            if (state.EntryReview is not null)
-                return Refuse("Selected-entry edits use the collected source review and its ordinary recipe validators.");
-            if (state.ReviewScope == WccScenarioFieldReviewScope.CampaignMenu || route.Owner.TagName is "campaign" or "difficulty")
-                return Refuse("Campaign menu fields require the collected CampaignMenu review; use the collected Save operation.");
-            if (!WccScenarioFieldValueCodec.TryGetDefinition(route.Owner.TagName, route.Key, out var definition))
-                return Refuse("This field has no supported initial-field editing semantics; use RAW source.");
-            var scopeRefusal = CheckScope(state);
-            if (scopeRefusal is not null) return Refuse(scopeRefusal);
-
-            var entryPath = state.Plan?.CampaignMainSourcePath ?? state.Source.Path;
-            var capture = await WccStaticSourceCapture.CaptureAsync(state.Snapshot,
-                state.RootRevisionId, entryPath, cancellationToken: cancellationToken,
-                configuredAddonsPath: state.ConfiguredAddonsPath).ConfigureAwait(false);
-            var captureRefusal = CheckCapture(state, capture);
-            if (captureRefusal is not null) return Refuse(captureRefusal);
-
-            if (!WmlStaticSingleplayerEnvironment.TryCreate(capture.CoreVersion, out var environment))
-                return Refuse("The exact pinned Core version cannot supply a known singleplayer environment.");
-            var contextRefusal = WccScenarioFieldContextScope.Verify(capture, state.Plan, state.Context, environment!, cancellationToken);
-            if (contextRefusal is not null) return Refuse(contextRefusal);
-            var closureIdentity = ClosureIdentity(capture);
-            var contexts = state.Plan?.Contexts ?? new[] { state.Context };
-            WccScenarioFieldCandidate? candidate = null;
-            var contextResults = new List<WccScenarioFieldContextReview>();
-            var identity = new StringBuilder();
-            Add(identity, state.ProjectIdentity); Add(identity, state.ProjectRevision);
-            Add(identity, state.RootRevisionId.ToString()); Add(identity, state.ProfileIdentity ?? "");
-            Add(identity, closureIdentity);
-
-            // Bind the requested route again to fresh evaluated evidence, rather
-            // than trusting its public enum, booleans or a previously cached owner.
-            var selected = Evaluate(capture, state.Context, state.Plan, environment!, null, cancellationToken);
-            if (!selected.Evaluation.IsComplete || selected.Projection.Diagnostics.Count != 0)
-                return Refuse("The current WCC context has unresolved or malformed expanded WML; use RAW source."
-                    + CompletenessDiagnosticDetail(selected, state.Context, "Existing context"));
-            var freshOwner = FindOwner(selected.Projection, state.Owner, null);
-            if (freshOwner is null)
-                return Refuse("The selected field cannot be matched to one exact current owner and invocation chain.");
-            if (WccScenarioFieldContentScope.CheckOwner(freshOwner) is { } selectedContentRefusal)
-                return Refuse(selectedContentRefusal);
-            var currentRoute = WccScenarioFieldRouteAnalyzer.Analyze(
-                freshOwner, route.Key, state.Source, state.Context);
-            if (!EquivalentRoute(route, currentRoute))
-                return Refuse("The winning value, parameter definition or editable source route changed.");
-            candidate = WccScenarioFieldCandidatePlanner.Plan(currentRoute, state.Source, operation, requestedValue);
-            if (candidate.CandidateSource.Text == state.Source.Text)
-                return Refuse("The proposed source operation does not change the authored text.");
-
-            foreach (var context in contexts)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var baseline = context.SemanticKey == state.Context.SemanticKey ? selected
-                    : Evaluate(capture, context, state.Plan, environment!, null, cancellationToken);
-                var proposed = Evaluate(capture, context, state.Plan, environment!, candidate, cancellationToken);
-                if (!baseline.Evaluation.IsComplete || !proposed.Evaluation.IsComplete
-                    || baseline.Projection.Diagnostics.Count != 0 || proposed.Projection.Diagnostics.Count != 0)
-                {
-                    var baselineIncomplete = !baseline.Evaluation.IsComplete || baseline.Projection.Diagnostics.Count != 0;
-                    return Refuse("A declared context contains unresolved or malformed expanded WML; the local edit needs RAW review."
-                        + CompletenessDiagnosticDetail(baselineIncomplete ? baseline : proposed, context,
-                            baselineIncomplete ? "Existing context" : "Proposed context"));
-                }
-
-                var oldOwner = FindOwner(baseline.Projection, state.Owner, null);
-                var newOwner = FindOwner(proposed.Projection, state.Owner, candidate);
-                if (oldOwner is null || newOwner is null)
-                    return Refuse("The exact edited owner is absent, ambiguous or structurally uncertain in a declared context.");
-                if ((WccScenarioFieldContentScope.CheckOwner(oldOwner)
-                    ?? WccScenarioFieldContentScope.CheckOwner(newOwner)) is { } contentRefusal)
-                    return Refuse(contentRefusal);
-                ValidateCompositeFieldContext(candidate, oldOwner, newOwner);
-                var oldValue = oldOwner.ResolveField(route.Key);
-                var newValue = newOwner.ResolveField(route.Key);
-                if (route.Origin == WccScenarioFieldOrigin.Absent
-                    && oldValue.State != WmlStaticScalarResolutionState.ProvenAbsent)
-                    return Refuse("Insertion requires proven field absence in every declared context.");
-                if (route.Origin != WccScenarioFieldOrigin.Absent
-                    && (oldValue.State != WmlStaticScalarResolutionState.Known || !WccScenarioFieldValueCodec.IsSupportedResolvedValue(definition, oldValue.ValueText)
-                        && !IsFreshKnownEmptyComposite(oldOwner, route.Key, state.Source)))
-                    return Refuse("The current field is not a known supported scalar in every declared context.");
-                if (!(operation == WmlFieldOperation.Remove && route.Kind == WccScenarioFieldRouteKind.DirectToken
-                      && newValue.State == WmlStaticScalarResolutionState.ProvenAbsent)
-                    && (newValue.State != WmlStaticScalarResolutionState.Known || !WccScenarioFieldValueCodec.IsSupportedResolvedValue(definition, newValue.ValueText)))
-                    return Refuse("The edited field is not a known supported scalar in every declared context.");
-                if (context.SemanticKey == state.Context.SemanticKey && operation != WmlFieldOperation.Remove
-                    && !WccScenarioFieldValueCodec.Equivalent(definition, newValue.ValueText, candidate.RequestedValue))
-                    return Refuse("The candidate does not resolve to the requested value for the selected field.");
-
-                var effects = CompareOwners(baseline.Projection, proposed.Projection, oldOwner,
-                    newOwner, currentRoute, candidate, baseline.Evaluation.Text, proposed.Evaluation.Text,
-                    out var effectRefusal);
-                if (effectRefusal is not null) return Refuse(effectRefusal);
-                if (HasUntrackedOutputChange(baseline, proposed))
-                    return Refuse("The operation changes expanded WML without exact assignment evidence; its coupled output needs RAW review.");
-                contextResults.Add(new(context.SemanticKey, context.DisplayName,
-                    oldValue.ValueText, newValue.ValueText, effects));
-                Add(identity, context.SemanticKey);
-                Add(identity, WccContentHash.ComputeText(baseline.Evaluation.Text));
-                Add(identity, WccContentHash.ComputeText(proposed.Evaluation.Text));
-                foreach (var effect in effects) Add(identity, effect);
-            }
-
-            // A dependency or namespace mutation during paired review must not
-            // publish an otherwise valid candidate against old source evidence.
-            var finalCapture = await WccStaticSourceCapture.CaptureAsync(state.Snapshot,
-                state.RootRevisionId, entryPath, cancellationToken: cancellationToken,
-                configuredAddonsPath: state.ConfiguredAddonsPath).ConfigureAwait(false);
-            captureRefusal = CheckCapture(state, finalCapture);
-            if (captureRefusal is not null || ClosureIdentity(finalCapture) != closureIdentity)
-                return Refuse(captureRefusal ?? "The source closure or add-on namespace changed during review.");
-
-            Add(identity, candidate.CandidateSource.ContentHash);
-            Add(identity, candidate.ReplacementStart.ToString(CultureInfo.InvariantCulture));
-            Add(identity, candidate.ReplacementLength.ToString(CultureInfo.InvariantCulture));
-            Add(identity, candidate.ReplacementText);
-            var effectsCount = contextResults.Sum(result => result.CoupledEffects.Count);
-            return new(true, effectsCount == 0
-                    ? "The local source operation is valid in every declared context."
-                    : "The local parameter also changes its own event code; those authored balancing effects are listed for review.",
-                candidate, WccContentHash.ComputeText(identity.ToString()), contextResults,
-                new(closureIdentity, ScopeIdentity(state), candidate));
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
-            or InvalidOperationException or ArgumentException or NotSupportedException)
-        {
-            return Refuse("The WCC source review was refused: " + exception.Message);
-        }
-    }
-
-    /// <summary>
-    /// The paired result is reusable only with the same immutable proposal and
-    /// freshly captured complete inputs. This checks source membership, ordering,
-    /// namespace/existence evidence, bytes, Core version and campaign contexts;
-    /// it grants no authority to a caller-supplied public review result.
-    /// </summary>
-    internal static async Task<WccScenarioFieldEditResult?> VerifyPreparedAsync(
-        WccScenarioFieldEditSessionState state, WccScenarioFieldReviewProof proof,
-        WccScenarioFieldCandidate candidate, CancellationToken cancellationToken)
-    {
-        try
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (state.ReviewScope == WccScenarioFieldReviewScope.CampaignMenu || candidate.Route.Owner.TagName is "campaign" or "difficulty")
-                return new(WccScenarioFieldEditStatus.ReviewRefused,
-                    "Campaign menu fields require the collected CampaignMenu review; use the collected Save operation.");
-            if (!ReferenceEquals(candidate, proof.Candidate) || ScopeIdentity(state) != proof.ScopeIdentity)
-                return new(WccScenarioFieldEditStatus.ReviewChanged,
-                    "The prepared proposal or campaign context changed after review.");
-            var scopeRefusal = CheckScope(state);
-            if (scopeRefusal is not null)
-                return new(WccScenarioFieldEditStatus.ReviewRefused, scopeRefusal);
-            var capture = await WccStaticSourceCapture.CaptureAsync(state.Snapshot,
-                state.RootRevisionId, state.Plan?.CampaignMainSourcePath ?? state.Source.Path,
-                cancellationToken: cancellationToken, configuredAddonsPath: state.ConfiguredAddonsPath)
-                .ConfigureAwait(false);
-            var captureRefusal = CheckCapture(state, capture);
-            if (captureRefusal is not null)
-                return new(WccScenarioFieldEditStatus.ReviewRefused, captureRefusal);
-            if (ClosureIdentity(capture) != proof.ClosureIdentity)
-                return new(WccScenarioFieldEditStatus.ReviewChanged,
-                    "The source closure, dependency namespace or Core version changed after review.");
-            cancellationToken.ThrowIfCancellationRequested();
-            return null;
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
-            or InvalidOperationException or ArgumentException or NotSupportedException)
-        {
-            return new(WccScenarioFieldEditStatus.ReviewRefused,
-                "The WCC source verification was refused: " + exception.Message);
-        }
-    }
 
     private static string ScopeIdentity(WccScenarioFieldEditSessionState state)
     {
@@ -331,10 +146,7 @@ internal static partial class WccScenarioFieldStaticReviewer
     {
         var text = new StringBuilder();
         Add(text, capture.CoreVersion ?? "");
-        // Captured resolver membership identities include all source roots,
-        // complete directory order and the explicitly selected add-on namespace.
-        Add(text, capture.IncludeResolver.Resolve("./__wcc_field_closure_identity__.cfg",
-            capture.EntrySource!).MembershipIdentity);
+        Add(text, WccStaticSourceCapture.GetWriterNamespaceIdentity(capture));
         foreach (var source in capture.Sources.OrderBy(source => source.Path, StringComparer.Ordinal))
         { Add(text, source.Path); Add(text, source.ContentHash); }
         foreach (var source in capture.PreludeSources)
@@ -342,23 +154,36 @@ internal static partial class WccScenarioFieldStaticReviewer
         return WccContentHash.ComputeText(text.ToString());
     }
 
-    private static PairedEvaluation Evaluate(WccStaticSourceCaptureResult capture, WmlEvaluationContext context,
-        WmlCampaignEvaluationPlan? plan, WmlStaticSingleplayerEnvironment environment,
-        WccScenarioFieldSourceChange? candidate, CancellationToken cancellationToken)
-        => EvaluateWithDiagnostics(capture, context, plan, environment, candidate, cancellationToken, null);
-
     private static PairedEvaluation EvaluateWithDiagnostics(WccStaticSourceCaptureResult capture, WmlEvaluationContext context,
         WmlCampaignEvaluationPlan? plan, WmlStaticSingleplayerEnvironment environment,
         WccScenarioFieldSourceChange? candidate, CancellationToken cancellationToken,
-        WccSourceSaveDiagnosticCollector? diagnostics)
+        WccSourceSaveDiagnosticCollector? diagnostics) =>
+        EvaluateWriterRequest(capture, context, plan, environment, candidate, cancellationToken, diagnostics,
+            null, null, null, compactPlanningView: false);
+
+    private static PairedEvaluation EvaluateCapturedCandidate(WccStaticSourceCaptureResult capture, WmlEvaluationContext context,
+        WmlCampaignEvaluationPlan? plan, WmlStaticSingleplayerEnvironment environment, CancellationToken cancellationToken,
+        WccSourceSaveDiagnosticCollector? diagnostics, WccScenarioFieldSourceChange? change = null,
+        PairedEvaluation? baseline = null, WmlStaticScalarOwner? selectedMenu = null)
+        => EvaluateWriterRequest(capture, context, plan, environment, change, cancellationToken, diagnostics,
+            baseline, selectedMenu, null, compactPlanningView: false, captureIsCandidate: true);
+
+    private static PairedEvaluation EvaluateWriterRequest(WccStaticSourceCaptureResult capture, WmlEvaluationContext context,
+        WmlCampaignEvaluationPlan? plan, WmlStaticSingleplayerEnvironment environment, WccScenarioFieldSourceChange? candidate,
+        CancellationToken cancellationToken, WccSourceSaveDiagnosticCollector? diagnostics, PairedEvaluation? baseline,
+        WmlStaticScalarOwner? selectedMenu, WmlCheckedEvaluation? checkedBaseline, bool compactPlanningView,
+        WmlStaticEvaluator.IncludePrefix? prefix = null, bool captureIsCandidate = false, WmlStaticSource? onlyChangedUnit = null)
     {
-        using var analysisMeasurement = diagnostics?.Measure(candidate is null
-            ? WccSourceSavePhase.BaselineAnalysis : WccSourceSavePhase.CandidateAnalysis);
-        diagnostics?.Add(candidate is null ? WccSourceSaveCount.BaselineAnalyses : WccSourceSaveCount.CandidateAnalyses);
+        var isCandidate = candidate is not null || captureIsCandidate;
+        using var analysisMeasurement = diagnostics?.Measure(isCandidate
+            ? WccSourceSavePhase.CandidateAnalysis : WccSourceSavePhase.BaselineAnalysis);
+        diagnostics?.Add(isCandidate ? WccSourceSaveCount.CandidateAnalyses : WccSourceSaveCount.BaselineAnalyses);
         var source = capture.EntrySource!;
         var resolver = capture.IncludeResolver;
         var preludes = capture.PreludeSources;
-        if (candidate is not null)
+        // A candidate capture already owns its complete resolver, including new
+        // or removed files. The change still maps selected-owner coordinates.
+        if (!captureIsCandidate && candidate is not null)
         {
             source = Substitute(source, candidate);
             resolver = new CandidateResolver(resolver, candidate);
@@ -368,17 +193,58 @@ internal static partial class WccScenarioFieldStaticReviewer
         var undefined = (plan?.Difficulties.Select(difficulty => difficulty.Define) ?? [])
             .Concat(["EDITOR", "MULTIPLAYER"])
             .Where(symbol => !context.DefinedSymbols.Contains(symbol)).Distinct(StringComparer.Ordinal).ToArray();
-        WmlStaticEvaluationResult result;
-        diagnostics?.Add(WccSourceSaveCount.PreprocessingEvaluations);
-        using (diagnostics?.Measure(WccSourceSavePhase.Preprocessing))
-            result = new WmlStaticEvaluator().Evaluate(new(source, context, allPreludes, undefined,
-                IsInitialEnvironmentComplete: true, IncludeResolver: resolver,
-                Limits: WmlStaticEvaluationLimits.Campaign), cancellationToken);
+        var request = new WmlStaticEvaluationRequest(source, context, allPreludes, undefined,
+            IsInitialEnvironmentComplete: true, IncludeResolver: resolver, Limits: WmlStaticEvaluationLimits.Campaign);
+        if (baseline is not null && candidate is not null && (resolver is CandidateResolver || onlyChangedUnit is not null) &&
+            TryReuseUntouchedCandidate(capture, request, resolver as CandidateResolver, candidate, baseline, selectedMenu,
+                cancellationToken, diagnostics, onlyChangedUnit) is { } reused)
+            return reused;
+        var result = checkedBaseline?.TryRebind(request, cancellationToken);
+        if (result is null)
+        {
+            diagnostics?.Add(WccSourceSaveCount.PreprocessingEvaluations);
+            using (diagnostics?.Measure(WccSourceSavePhase.Preprocessing))
+            {
+                var evaluator = new WmlStaticEvaluator();
+                if (prefix is null)
+                    result = evaluator.Evaluate(request, cancellationToken);
+                else if (candidate is null)
+                    result = evaluator.EvaluateRecordingPrefix(request, prefix, cancellationToken);
+                else
+                {
+                    result = evaluator.EvaluateWithPrefix(request, prefix, cancellationToken);
+                    if (prefix.ReusedDirectoryMembers > 0)
+                    {
+                        diagnostics?.Add(WccSourceSaveCount.ReusedIncludePrefixes);
+                        diagnostics?.Add(WccSourceSaveCount.ReusedIncludeMembers, prefix.ReusedDirectoryMembers);
+                        diagnostics?.Add(WccSourceSaveCount.ReusedPreprocessorInvocations, prefix.ReusedInvocationCount);
+                    }
+                }
+            }
+        }
+        else diagnostics?.Add(WccSourceSaveCount.ReboundWriterBaselines);
         diagnostics?.ObserveEvaluation(result);
         WmlStaticScalarProjection projection;
         diagnostics?.Add(WccSourceSaveCount.ScalarProjections);
         using (diagnostics?.Measure(WccSourceSavePhase.ScalarProjection))
-            projection = WmlStaticScalarProjection.Create(result, cancellationToken);
+        {
+            if (baseline is not null && candidate is not null &&
+                (baseline.Evaluation.MaskedOriginalEvaluation is null || baseline.SelectedMenuRanges is not null &&
+                    selectedMenu is not null && OwnerKey(selectedMenu, null) is { } key && OwnerKey(selectedMenu, candidate) == key) &&
+                baseline.Projection.TryProjectWriterCandidate(result, baseline.SelectedMenuRanges, cancellationToken,
+                    out var derived, out var replayed))
+            {
+                projection = derived!;
+                result = projection.SourceEvaluation!;
+                diagnostics?.Add(baseline.Evaluation.Text.Length != result.Text.Length ? WccSourceSaveCount.PrefixWriterProjections
+                    : replayed ? WccSourceSaveCount.ReplayedWriterRoots : WccSourceSaveCount.IdenticalWriterProjections);
+            }
+            else projection = compactPlanningView
+                ? WmlStaticScalarProjection.CreateForScenarioCatalog(result, cancellationToken, out _)
+                : WmlStaticScalarProjection.Create(result, cancellationToken);
+        }
+        if (compactPlanningView && !projection.HasCompleteOwnerInventory)
+            diagnostics?.Add(WccSourceSaveCount.DirectPlanningViews);
         diagnostics?.ObserveProjection(projection);
         return new(result, projection) { Diagnostics = diagnostics, CancellationToken = cancellationToken };
     }
@@ -403,28 +269,19 @@ internal static partial class WccScenarioFieldStaticReviewer
         return owners.Length == 1 ? owners[0] : null;
     }
 
-    private static IReadOnlyList<string> CompareOwners(WmlStaticScalarProjection baseline,
-        WmlStaticScalarProjection proposed, WmlStaticScalarOwner oldTarget, WmlStaticScalarOwner newTarget,
-        WccScenarioFieldRoute route, WccScenarioFieldCandidate candidate, string baselineText,
-        string proposedText, out string? refusal) =>
-        CompareOwners(baseline, proposed, [new(oldTarget, newTarget, route) { Edit = candidate }], candidate,
-            baselineText, proposedText, out refusal);
-
-    private static IReadOnlyList<string> CompareOwners(WmlStaticScalarProjection baseline,
-        WmlStaticScalarProjection proposed, IReadOnlyList<ReviewedFieldTarget> targets,
-        WccScenarioFieldSourceChange candidate, string baselineText,
-        string proposedText, out string? refusal)
-    {
-        return CompareOwnersWithDiagnostics(baseline, proposed, targets, candidate, baselineText, proposedText, out refusal, null);
-    }
-
     private static IReadOnlyList<string> CompareOwnersWithDiagnostics(WmlStaticScalarProjection baseline,
         WmlStaticScalarProjection proposed, IReadOnlyList<ReviewedFieldTarget> targets,
         WccScenarioFieldSourceChange candidate,
-        string baselineText, string proposedText, out string? refusal, WccSourceSaveDiagnosticCollector? diagnostics)
+        string baselineText, string proposedText, out string? refusal, WccSourceSaveDiagnosticCollector? diagnostics,
+        Action<WmlStaticSource, string>? recordEffect = null)
     {
         refusal = null;
         var effects = new List<string>();
+        if (!baseline.HasCompleteOwnerInventory || !proposed.HasCompleteOwnerInventory)
+        {
+            refusal = "Whole-output review needs complete owner inventories; a retained scenario view cannot establish unchanged outside output.";
+            return effects;
+        }
         if (baseline.Owners.Count != proposed.Owners.Count)
         {
             refusal = "The operation changes expanded owner structure; its local target scope is unclear.";
@@ -518,10 +375,7 @@ internal static partial class WccScenarioFieldStaticReviewer
                 if (!HasEventAncestor(newOwner)
                     || !newOwner.Fields.TryGetValue(key, out var field)
                     || ExactCurrentContribution(field) is not { } contribution
-                    || !targets.Any(item => item.Route.Kind is WccScenarioFieldRouteKind.OptionalArgument or WccScenarioFieldRouteKind.ScalarArgument
-                                            && item.Route.Invocation is { } invocation
-                                            && contribution.ExpansionStack.Any(frame =>
-                                                frame.InvocationOrigins.Any(origin => SameMappedRange(invocation, origin, candidate)))))
+                    || !targets.Any(item => HasCaller(item, contribution)))
                 {
                     refusal = newOwner.Fields.TryGetValue(key, out var changedField)
                         && changedField.Contributions.Any(item => item.CompositeAssignmentKeys.Count != 0)
@@ -529,10 +383,20 @@ internal static partial class WccScenarioFieldStaticReviewer
                         : "The source operation changes another field outside its verified local event consumers; use RAW review.";
                     return effects;
                 }
-                effects.Add($"{newOwner.TagName}.{key}: {oldValue.ValueText ?? "(absent)"} → {newValue.ValueText ?? "(absent)"}");
+                var effect = $"{newOwner.TagName}.{key}: {oldValue.ValueText ?? "(absent)"} → {newValue.ValueText ?? "(absent)"}";
+                effects.Add(effect);
+                if (recordEffect is not null)
+                    foreach (var source in targets.Where(item => !IsCampaignMenuScalar(item.Route.Owner, item.Route.Key) && HasCaller(item, contribution))
+                                 .Select(item => item.Route.Source).DistinctBy(source => source.Path, PathComparer))
+                        recordEffect(source, effect);
             }
         }
         return Array.AsReadOnly(effects.ToArray());
+
+        bool HasCaller(ReviewedFieldTarget target, WmlStaticScalarContribution value) =>
+            target.Route.Kind is WccScenarioFieldRouteKind.OptionalArgument or WccScenarioFieldRouteKind.ScalarArgument &&
+            target.Route.Invocation is { } call && value.ExpansionStack.Any(frame =>
+                frame.InvocationOrigins.Any(origin => SameMappedRange(call, origin, candidate)));
     }
 
     private sealed record ReviewedFieldTarget(WmlStaticScalarOwner OldOwner,
@@ -619,27 +483,88 @@ internal static partial class WccScenarioFieldStaticReviewer
             && SameMappedRange(frame.Definition, after[index].Definition, candidate)
             && SameMappedOrigins(frame.InvocationOrigins, after[index].InvocationOrigins, candidate)).All(same => same);
 
-    private static bool HasUntrackedOutputChange(PairedEvaluation baseline, PairedEvaluation proposed) =>
-        StripTrackedAssignments(baseline) != StripTrackedAssignments(proposed);
+    private static bool HasUntrackedOutputChange(PairedEvaluation baseline, PairedEvaluation proposed)
+    {
+        var before = baseline.Evaluation.Text;
+        var after = proposed.Evaluation.Text;
+        var beforeSpans = TrackedAssignmentSpans(baseline);
+        var afterSpans = TrackedAssignmentSpans(proposed);
+        return HasUntrackedOutputChange(before, after, beforeSpans, afterSpans, baseline.Diagnostics);
+    }
 
-    private static string StripTrackedAssignments(PairedEvaluation evaluated)
+    private static bool HasUntrackedOutputChange(string before, string after, (int Start, int Length)[] beforeSpans,
+        (int Start, int Length)[] afterSpans, WccSourceSaveDiagnosticCollector? diagnostics)
+    {
+        // Replacements may have different lengths. Compare each untouched gap at
+        // its own offsets before allocating normalized copies of two large outputs.
+        if (beforeSpans.Length == afterSpans.Length)
+        {
+            int left = 0, right = 0;
+            bool equal = true;
+            for (var i = 0; i < beforeSpans.Length; i++)
+            {
+                var a = beforeSpans[i];
+                var b = afterSpans[i];
+                if (!before.AsSpan(left, a.Start - left).SequenceEqual(after.AsSpan(right, b.Start - right)))
+                {
+                    equal = false;
+                    break;
+                }
+                left = a.Start + a.Length;
+                right = b.Start + b.Length;
+            }
+            if (equal && before.AsSpan(left).SequenceEqual(after.AsSpan(right)))
+            {
+                diagnostics?.Add(WccSourceSaveCount.ExactUntrackedOutputMatches);
+                return false;
+            }
+        }
+        return StripTrackedAssignments(before, beforeSpans) != StripTrackedAssignments(after, afterSpans);
+    }
+
+    private static (int Start, int Length)[] TrackedAssignmentSpans(PairedEvaluation evaluated)
     {
         var text = evaluated.Evaluation.Text;
         var spans = evaluated.Projection.Owners.SelectMany(owner => owner.Fields.Values)
             .SelectMany(field => field.Contributions)
-            .Where(contribution => contribution.AssignmentOutputOffset >= 0
-                && contribution.AssignmentOutputLength >= 0
-                && contribution.AssignmentOutputOffset <= text.Length - contribution.AssignmentOutputLength
-                && contribution.AssignmentOrigins.Sum(origin => origin.Length) == contribution.AssignmentOutputLength
-                && string.Concat(contribution.AssignmentOrigins.Select(origin => origin.Text)) ==
-                    text.Substring(contribution.AssignmentOutputOffset, contribution.AssignmentOutputLength))
+            .Where(contribution => AssignmentMatchesOrigins(text, contribution))
             .Select(contribution => (Start: contribution.AssignmentOutputOffset, Length: contribution.AssignmentOutputLength))
             .Distinct().OrderBy(span => span.Start).ToArray();
+        // Keep the same first span at an overlapping offset as the ordinary strip.
+        int end = 0, count = 0;
+        foreach (var span in spans)
+        {
+            if (span.Start < end) continue;
+            spans[count++] = span;
+            end = span.Start + span.Length;
+        }
+        if (count != spans.Length) Array.Resize(ref spans, count);
+        return spans;
+    }
+
+    private static bool AssignmentMatchesOrigins(string text, WmlStaticScalarContribution contribution)
+    {
+        var position = contribution.AssignmentOutputOffset;
+        var length = contribution.AssignmentOutputLength;
+        if (position < 0 || length < 0 || position > text.Length - length) return false;
+        var end = position + length;
+        foreach (var origin in contribution.AssignmentOrigins)
+        {
+            if (origin.Length < 0 || origin.Length > end - position ||
+                origin.StartOffset < 0 || origin.StartOffset > origin.Source.Text.Length - origin.Length ||
+                !text.AsSpan(position, origin.Length).SequenceEqual(origin.Source.Text.AsSpan(origin.StartOffset, origin.Length)))
+                return false;
+            position += origin.Length;
+        }
+        return position == end;
+    }
+
+    private static string StripTrackedAssignments(string text, (int Start, int Length)[] spans)
+    {
         var remaining = new StringBuilder();
         var position = 0;
         foreach (var span in spans)
         {
-            if (span.Start < position) continue;
             remaining.Append(text, position, span.Start - position);
             position = span.Start + span.Length;
         }
@@ -786,7 +711,6 @@ internal static partial class WccScenarioFieldStaticReviewer
         OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 
     private static void Add(StringBuilder text, string value) => text.Append(value.Length).Append(':').Append(value);
-    private static WccScenarioFieldReviewResult Refuse(string diagnostic) => new(false, diagnostic);
 
     private static WmlStaticSource Substitute(WmlStaticSource source, WccScenarioFieldSourceChange candidate) =>
         candidate.Substitute(source);
@@ -800,7 +724,7 @@ internal static partial class WccScenarioFieldStaticReviewer
             SubstituteResolution(baseline is IWmlStaticExistenceResolver existence
                 ? existence.ResolveExistence(includePath, includingSource) : baseline.Resolve(includePath, includingSource));
 
-        private WmlStaticIncludeResolution SubstituteResolution(WmlStaticIncludeResolution resolution)
+        internal WmlStaticIncludeResolution SubstituteResolution(WmlStaticIncludeResolution resolution)
         {
             var sources = Array.AsReadOnly(resolution.Sources.Select(source => Substitute(source, candidate)).ToArray());
             return resolution with
@@ -814,6 +738,7 @@ internal static partial class WccScenarioFieldStaticReviewer
 
     private sealed record PairedEvaluation(WmlStaticEvaluationResult Evaluation, WmlStaticScalarProjection Projection)
     {
+        public IReadOnlyList<(int Start, int End)>? SelectedMenuRanges { get; init; }
         public WccSourceSaveDiagnosticCollector? Diagnostics { get; init; }
         public CancellationToken CancellationToken { get; init; }
         private ProjectRegionSpanCache? _projectRegionSpans;

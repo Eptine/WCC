@@ -1,0 +1,102 @@
+<UserControl xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:icons="using:Wcc.App.Views.Controls" x:Class="Wcc.App.Views.Controls.AnimationScenePreviewView" x:CompileBindings="False">
+  <UserControl.Styles>
+    <Style Selector="Border.overlay ComboBox"><Setter Property="MinHeight" Value="23"/><Setter Property="FontSize" Value="12"/>
+      <Setter Property="Padding" Value="5,1"/><Setter Property="HorizontalAlignment" Value="Stretch"/></Style>
+    <Style Selector="Border.overlay CheckBox"><Setter Property="MinHeight" Value="22"/><Setter Property="FontSize" Value="12"/></Style>
+    <Style Selector="Border.overlay Button"><Setter Property="MinHeight" Value="22"/><Setter Property="Padding" Value="5,1"/></Style>
+  </UserControl.Styles>
+  <Grid RowDefinitions="*,Auto">
+    <Border x:Name="SceneCanvas" BorderBrush="#56606E" BorderThickness="1" Background="Transparent" ClipToBounds="True" Focusable="True"
+            ToolTip.Tip="Click to select the front image. Shift-click again to select the next image behind it. Drag to move. Scroll to zoom. Middle-drag or Space-drag to pan.">
+      <icons:AnimationSceneCanvas x:Name="SceneContent" IsHitTestVisible="False" TerrainImagePath="{Binding AnimationPreviewTerrainImage}"
+                                 ShowImageOutlines="{Binding AnimationCanvasSettings.ShowImageOutlines}" BackgroundMode="{Binding AnimationCanvasSettings.Background}"/>
+    </Border>
+    <Grid x:Name="PreviewLayout" HorizontalAlignment="Left" Width="194" Margin="7" RowDefinitions="*,Auto" RowSpacing="6">
+      <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" VerticalAlignment="Top">
+        <Border Classes="overlay animationOverlay">
+          <StackPanel Spacing="4">
+            <Grid ColumnDefinitions="Auto,*" ColumnSpacing="6" RowDefinitions="Auto,Auto,Auto,Auto,Auto" RowSpacing="2">
+              <TextBlock Text="Facing" VerticalAlignment="Center"/>
+              <ComboBox Grid.Column="1" ItemsSource="{Binding AnimationPreviewDirectionOptions}" SelectedItem="{Binding AnimationPreviewDirection, Mode=TwoWay}"/>
+              <TextBlock Grid.Row="1" Text="Outcome" VerticalAlignment="Center"/>
+              <icons:AnimationOutcomeComboBox Grid.Row="1" Grid.Column="1" ItemsSource="{Binding AnimationPreviewOutcomeOptions}" SelectedItem="{Binding AnimationPreviewOutcome, Mode=TwoWay}"
+                        ToolTip.Tip="Hit leaves the defender alive. Kill previews a fatal strike. Both play effects marked hits=yes."/>
+              <TextBlock Grid.Row="2" Text="Ground" VerticalAlignment="Center"/>
+              <ComboBox x:Name="TerrainChoice" Grid.Row="2" Grid.Column="1" ItemsSource="{Binding AnimationPreviewTerrainOptions}"
+                        SelectedItem="{Binding AnimationPreviewTerrain, Mode=TwoWay}" ToolTip.Tip="{Binding AnimationPreviewTerrainNotice}"/>
+              <TextBlock Grid.Row="3" Text="Backdrop" VerticalAlignment="Center"/>
+              <ComboBox x:Name="CanvasBackground" Grid.Row="3" Grid.Column="1" ItemsSource="{Binding AnimationCanvasSettings.Options}" SelectedItem="{Binding AnimationCanvasSettings.Background, Mode=TwoWay}"/>
+              <TextBlock Grid.Row="4" Text="Speed %" VerticalAlignment="Center"/>
+              <ComboBox Grid.Row="4" Grid.Column="1" ItemsSource="{Binding AnimationPreviewSpeedOptions}" SelectedItem="{Binding AnimationPreviewSpeedPercent, Mode=TwoWay}"/>
+            </Grid>
+            <Button x:Name="NextMatchingTake" Content="{Binding AnimationPreviewTakeLabel}" Click="NextMatchingTakeClicked"
+                    AutomationProperties.Name="Show next matching take" icons:WccButtonIcon.Action="Next" icons:WccButtonIcon.ShowLabel="True"
+                    IsVisible="{Binding HasAnimationPreviewTakes}" HorizontalAlignment="Stretch"
+                    ToolTip.Tip="Preview the next equally matching variation. Facing, ground and outcome stay the same."/>
+            <ItemsControl ItemsSource="{Binding AnimationPreviewConditions}" IsVisible="{Binding HasAnimationPreviewConditions}">
+              <ItemsControl.ItemTemplate><DataTemplate><StackPanel ToolTip.Tip="{Binding Help}"><TextBlock Text="{Binding DisplayName}" FontSize="11" TextWrapping="Wrap"/>
+                <ComboBox ItemsSource="{Binding Choices}" IsEnabled="{Binding IsApplicable}" AutomationProperties.Name="{Binding DisplayName}"
+                          AutomationProperties.HelpText="{Binding Help}" SelectedValueBinding="{Binding Value}" SelectedValue="{Binding SelectedValue, Mode=TwoWay}"/></StackPanel></DataTemplate></ItemsControl.ItemTemplate>
+            </ItemsControl>
+            <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="3">
+              <Button Content="−" Click="ZoomOutClicked" ToolTip.Tip="Zoom out" MinWidth="27"/>
+              <TextBlock x:Name="ZoomLabel" Grid.Column="1" Text="200%" VerticalAlignment="Center" HorizontalAlignment="Center"/>
+              <Button Grid.Column="2" Content="+" Click="ZoomInClicked" ToolTip.Tip="Zoom in" MinWidth="27"/>
+            </Grid>
+            <Grid ColumnDefinitions="*,*" ColumnSpacing="4">
+              <Button Content="1:1" Click="ActualSizeClicked" HorizontalAlignment="Stretch" ToolTip.Tip="Show source pixels at actual size"/>
+              <Button Grid.Column="1" Content="Fit" Click="FitClicked" HorizontalAlignment="Stretch" ToolTip.Tip="Fit the animation to the canvas"/>
+            </Grid>
+            <CheckBox x:Name="ShowOpponent" Content="Opponent" IsVisible="{Binding CanPreviewOpponent}" IsChecked="{Binding AnimationPreviewShowOpponent, Mode=TwoWay}"
+                      ToolTip.Tip="Preview the Core Elvish Fighter’s defense on the target hex"/>
+            <CheckBox x:Name="ImageOutlines" Content="Image outlines" IsChecked="{Binding AnimationCanvasSettings.ShowImageOutlines, Mode=TwoWay}"
+                      ToolTip.Tip="Show the full bounds of each image, including transparent edges."/>
+          </StackPanel>
+        </Border>
+      </ScrollViewer>
+      <Border Grid.Row="1" Classes="overlay animationOverlay">
+        <StackPanel Spacing="1">
+          <Grid ColumnDefinitions="*,*">
+            <CheckBox Content="Loop" IsChecked="{Binding AnimationPreviewLoop, Mode=TwoWay}"/>
+            <CheckBox Grid.Column="1" Content="Sound" IsChecked="{Binding AnimationSoundEnabled, Mode=TwoWay}"/>
+          </Grid>
+          <CheckBox x:Name="NeutralStart" Content="Neutral start" IsChecked="{Binding AnimationPreviewNeutralStart, Mode=TwoWay}"
+                    ToolTip.Tip="Play 150 ms of the neutral unit pose before the animation"/>
+          <CheckBox x:Name="NeutralEnd" Content="Neutral end" IsChecked="{Binding AnimationPreviewNeutralEnd, Mode=TwoWay}"
+                    ToolTip.Tip="Play 150 ms of the neutral unit pose after the animation"/>
+          <CheckBox x:Name="WaitForAudio" Content="Wait for audio" IsChecked="{Binding AnimationPreviewWaitForAudio, Mode=TwoWay}"
+                    ToolTip.Tip="Extend one-shot playback until its final sound finishes"/>
+          <CheckBox x:Name="NeutralAudioTail" Content="Neutral during audio tail" IsChecked="{Binding AnimationPreviewNeutralAudioTail, Mode=TwoWay}"
+                    IsEnabled="{Binding AnimationPreviewWaitForAudio}" ToolTip.Tip="Show the neutral unit while the final sound finishes"/>
+        </StackPanel>
+      </Border>
+    </Grid>
+    <Button HorizontalAlignment="Right" VerticalAlignment="Top" Margin="7" Content="Preview details" icons:WccButtonIcon.Action="Info">
+      <Button.Flyout><Flyout><StackPanel Spacing="5" MaxWidth="360">
+        <TextBlock Text="{Binding AnimationPreviewSummary}" TextWrapping="Wrap"/>
+        <TextBlock Text="{Binding AnimationPreviewStatus}" TextWrapping="Wrap"/>
+        <TextBlock Text="{Binding AnimationSoundStatus}" TextWrapping="Wrap"/>
+        <ItemsControl ItemsSource="{Binding AnimationPreviewFidelityMessages}"><ItemsControl.ItemTemplate>
+          <DataTemplate><TextBlock Text="{Binding}" TextWrapping="Wrap" FontSize="11"/></DataTemplate>
+        </ItemsControl.ItemTemplate></ItemsControl>
+      </StackPanel></Flyout></Button.Flyout>
+    </Button>
+    <Border Classes="overlay animationOverlay" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="204,0,8,0"
+            IsVisible="{Binding HasNoMatchingAnimationPreview}" IsHitTestVisible="False">
+      <TextBlock Text="{Binding AnimationPreviewStatus}" MaxWidth="240" TextWrapping="Wrap" TextAlignment="Center"/>
+    </Border>
+    <TextBlock x:Name="LayerDetails" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="7" Background="#DC1B2631"
+               IsVisible="False" TextWrapping="Wrap" MaxWidth="260" FontSize="11"/>
+    <Grid x:Name="Transport" Grid.Row="1" ColumnDefinitions="Auto,Auto,Auto,Auto,*,Auto" ColumnSpacing="5" Margin="0,5,0,0" IsEnabled="{Binding CanControlAnimationPreview}">
+      <Button Content="Restart" Click="RestartClicked" ToolTip.Tip="Restart playback"><Button.ContentTemplate><DataTemplate>
+        <Image Source="/Assets/Wcc/Icons/AnimationEditor/play_startover.png" Width="24" Height="24"/></DataTemplate></Button.ContentTemplate></Button>
+      <Button Grid.Column="1" Content="Previous" icons:WccButtonIcon.Action="Previous" Click="PreviousClicked"/>
+      <Button Grid.Column="2" Content="Play" icons:WccButtonIcon.Action="Play" IsVisible="{Binding !IsAnimationPreviewPlaying}" Click="PlayClicked"/>
+      <Button Grid.Column="2" Content="Pause" icons:WccButtonIcon.Action="Pause" IsVisible="{Binding IsAnimationPreviewPlaying}" Click="PlayClicked"/>
+      <Button Grid.Column="3" Content="Next" icons:WccButtonIcon.Action="Next" Click="NextClicked"/>
+      <Slider Grid.Column="4" Minimum="{Binding AnimationPreviewMinimumMs}" Maximum="{Binding AnimationPreviewMaximumMs}" Value="{Binding AnimationPreviewPositionMs, Mode=TwoWay}"/>
+      <TextBlock Grid.Column="5" Text="{Binding AnimationPreviewPositionLabel}" VerticalAlignment="Center" FontSize="11"/>
+    </Grid>
+  </Grid>
+</UserControl>

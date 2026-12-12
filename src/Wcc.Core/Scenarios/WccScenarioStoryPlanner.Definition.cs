@@ -209,11 +209,11 @@ public static partial class WccScenarioStoryPlanner
     {
         if (actual.OpeningOutputOffset is not { } opening || actual.ClosingOutputOffset is not { } closing
             || actual.ClosingOrigin is not { } closingOrigin
-            || expected.OpeningDomain != WmlTextDomainCapture.BeforeOffset(evaluation.Text, opening)
-            || expected.ClosingDomain != WmlTextDomainCapture.BeforeOffset(evaluation.Text, closing + closingOrigin.Length)) return false;
+            || expected.OpeningDomain != evaluation.GetTextDomainBeforeOffset(opening)
+            || expected.ClosingDomain != evaluation.GetTextDomainBeforeOffset(closing + closingOrigin.Length)) return false;
         foreach (var (key, field) in expected.Fields.Where(pair => Translated(pair.Value.Value.Text)))
             if (!actual.Fields.TryGetValue(key, out var value) || value.WinningContribution is not { } contribution
-                || field.Domain != WmlTextDomainCapture.BeforeOffset(evaluation.Text, contribution.AssignmentOutputOffset)) return false;
+                || field.Domain != evaluation.GetTextDomainBeforeOffset(contribution.AssignmentOutputOffset)) return false;
         foreach (var child in expected.Children.Where(child => child.TravelMacroName is null))
         {
             var captured = actual.DirectChildren.SingleOrDefault(node => node.OpeningOrigin is { } origin

@@ -1,4 +1,5 @@
 using Wcc.Core.Wml;
+using Wcc.Core.Wml.Checking;
 
 namespace Wcc.Core.Scenarios;
 
@@ -8,6 +9,7 @@ public enum WccScenarioEventSourceEditKind { AddLiteral, ReplaceLiteral, RemoveL
 public sealed record WccScenarioEventSourceEdit(WccScenarioEventSourceEditKind Kind,
     WmlStaticSourceRange? Target = null, string? EventText = null)
 {
+    public bool IsRawText { get; init; }
     public WccCampaignLocalPresetEntry? Preset { get; init; }
     public WccScenarioEventGraphSeed? GraphSeed { get; init; }
     public WccScenarioEventGraphSeed? PreviousGraphSeed { get; init; }
@@ -23,6 +25,8 @@ public sealed record WccScenarioEventSourcePlan(WccScenarioFieldSourcePatch? Pat
 /// <summary>Lossless source composition only; an invocation is not assumed to produce events.</summary>
 public static class WccScenarioEventSourcePlanner
 {
+    private static readonly WmlCheckService RawStructure = new([new WmlStructureCheckModule()]);
+
     public static WccScenarioEventSourcePlan Plan(WmlStaticSourceRange scenarioRange, WccScenarioEventSourceEdit edit)
     {
         ArgumentNullException.ThrowIfNull(scenarioRange);
@@ -30,9 +34,24 @@ public static class WccScenarioEventSourcePlanner
         var source = scenarioRange.Source;
         if (!source.IsAuthored || scenarioRange.StartOffset < 0 || scenarioRange.Length < 0 ||
             scenarioRange.StartOffset > source.Text.Length - scenarioRange.Length ||
-            WmlSingleBlockValidator.Validate(scenarioRange.Text, "scenario") is { IsValid: false })
+            WmlSingleBlockValidator.ValidateStructuredBlock(scenarioRange.Text, "scenario") is { IsValid: false })
             return Refused("The event needs an exact complete authored scenario range.");
         if (!Enum.IsDefined(edit.Kind)) return Refused("The event operation is unsupported.");
+        if (edit.IsRawText && (edit.Kind is not (WccScenarioEventSourceEditKind.AddLiteral or
+                WccScenarioEventSourceEditKind.ReplaceLiteral or WccScenarioEventSourceEditKind.ReplaceMacroInvocation)
+                || edit.GraphSeed is not null || edit.PreviousGraphSeed is not null || edit.Preset is not null))
+            return Refused("RAW event text needs one authored event or invocation.");
+        if (edit.IsRawText && edit.EventText is { } raw)
+        {
+            var structure = RawStructure.Check([new(source.Path, raw)], [WmlCheckModuleId.Structure]);
+            var error = structure.Diagnostics.FirstOrDefault(item => item.Severity == WmlCheckSeverity.Error &&
+                item.Confidence == WmlCheckConfidence.Proven);
+            if (error is not null)
+                return Refused($"Event RAW line {error.Location.Line}: {error.Message}");
+            if (edit.Kind is WccScenarioEventSourceEditKind.AddLiteral or WccScenarioEventSourceEditKind.ReplaceLiteral &&
+                WmlSingleBlockValidator.FindUnclosedConditionalTag(raw) is { } conditionalProblem)
+                return Refused(conditionalProblem);
+        }
         if (edit.GraphSeed is { } graphSeed)
         {
             if (edit.Kind is not (WccScenarioEventSourceEditKind.AddLiteral or WccScenarioEventSourceEditKind.ReplaceLiteral)
@@ -58,9 +77,9 @@ public static class WccScenarioEventSourcePlanner
         {
             if (edit.EventText is null || WmlSingleBlockValidator.Validate(edit.EventText, "event") is { IsValid: false })
                 return Refused("An event draft must contain exactly one balanced literal [event] block.");
-            if (HasUnsafeControls(edit.EventText))
+            if (!edit.IsRawText && HasUnsafeControls(edit.EventText))
                 return Refused("Event drafts cannot change preprocessor definitions, translation domains or global directive state. Use full RAW source.");
-            if (edit.Kind == WccScenarioEventSourceEditKind.AddLiteral)
+            if (!edit.IsRawText && edit.Kind == WccScenarioEventSourceEditKind.AddLiteral)
             {
                 var text = edit.EventText.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
                 var values = WmlKeyValueExtractor.Extract(new WmlBlock("event", text),
@@ -73,7 +92,7 @@ public static class WccScenarioEventSourcePlanner
         {
             if (edit.EventText is null || !WmlMacroInvocationSyntaxScanner.TryParseSingle(edit.EventText.Trim(), out _))
                 return Refused("An event invocation draft must contain one complete balanced macro invocation, without other root content.");
-            if (HasUnsafeControls(edit.EventText))
+            if (!edit.IsRawText && HasUnsafeControls(edit.EventText))
                 return Refused("Event invocation drafts cannot change global preprocessor state. Use full RAW source.");
         }
         else if (edit.EventText is not null && edit.Kind != WccScenarioEventSourceEditKind.AddMacroInvocation)
@@ -105,7 +124,7 @@ public static class WccScenarioEventSourcePlanner
         }
         else if (entry.Kind != ScenarioContentSourceKind.ChildTag || entry.Name != "event")
             return Refused("Only a direct literal [event], without amendments or generated ownership, can be replaced or removed.");
-        if (HasUnsafeControls(target.Text))
+        if (!edit.IsRawText && HasUnsafeControls(target.Text))
             return Refused("This event carries global preprocessor state and needs full RAW source.");
         var replacement = edit.Kind is WccScenarioEventSourceEditKind.ReplaceLiteral or WccScenarioEventSourceEditKind.ReplaceMacroInvocation
             ? edit.EventText! : string.Empty;

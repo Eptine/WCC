@@ -34,7 +34,8 @@ internal static class UnitTypeStructuredTextDomainComposer
         var replacements = new List<(int Start, int End, string Text)>();
         foreach (var key in fields.Order(StringComparer.Ordinal))
         {
-            var requested = Value(document, key)!;
+            var requested = Value(document, key)!.Replace("\r\n", "\n", StringComparison.Ordinal)
+                .Replace("\n", block.NewLine, StringComparison.Ordinal);
             var attack = FindAttack(document, key);
             var target = block;
             var targetKey = key;

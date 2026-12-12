@@ -12,6 +12,9 @@ public sealed class PresetManagerWindowViewModel : ViewModelBase, IDisposable
 {
     private readonly AppShellViewModel _shell;
     private readonly IPresetManagerAdapter _adapter;
+    private readonly bool _embedded;
+    private readonly ObservableCollection<PresetManagerItemVm> _entries = new();
+    private bool _entriesNeedRefresh;
     private readonly List<PresetManagerItemVm> _allEntries = new();
     private readonly List<Task> _rawTextLoads = new();
     private long _duplicateEpoch;
@@ -19,21 +22,31 @@ public sealed class PresetManagerWindowViewModel : ViewModelBase, IDisposable
     private bool _disposed;
 
     public PresetManagerWindowViewModel(AppShellViewModel shell, IPresetManagerAdapter adapter)
+        : this(shell, adapter, embedded: false) { }
+
+    internal PresetManagerWindowViewModel(AppShellViewModel shell, IPresetManagerAdapter adapter, bool embedded)
     {
         _shell = shell ?? throw new ArgumentNullException(nameof(shell));
         _adapter = adapter ?? throw new ArgumentNullException(nameof(adapter));
+        _embedded = embedded;
         CreationKinds = adapter is IPresetManagerCreationKindAdapter sourceAware
             ? sourceAware.CreationKinds
             : Array.Empty<PresetManagerCreationKind>();
         _selectedCreationKind = CreationKinds.FirstOrDefault();
         _shell.LibrarySnapshotChanged += OnLibrarySnapshotChanged;
         _shell.PropertyChanged += OnDuplicateHostChanged;
-        RefreshFromShell();
+        if (!embedded)
+        {
+            RefreshFromShell();
+            _shell.OpenStandalonePresetManagers++;
+        }
     }
 
     public string TitleText => _adapter.ManagerTitle;
     public string LibraryTitle => _adapter.LibraryTitle;
     public string SearchWatermark => _adapter.SearchWatermark;
+    public bool IsAmlaManager => _adapter is AmlaPresetManagerAdapter;
+    internal MainWindowViewModel? AmlaPickerContext => (_adapter as AmlaPresetManagerAdapter)?.PickerContext;
 
     public IReadOnlyList<PresetManagerCreationKind> CreationKinds { get; }
     public bool HasCreationKindChoice => CreationKinds.Count > 1;
@@ -45,7 +58,10 @@ public sealed class PresetManagerWindowViewModel : ViewModelBase, IDisposable
         set => SetField(ref _selectedCreationKind, value);
     }
 
-    public ObservableCollection<PresetManagerItemVm> Entries { get; } = new();
+    public ObservableCollection<PresetManagerItemVm> Entries
+    {
+        get { EnsureEntriesCurrent(); return _entries; }
+    }
 
     private string? _searchText;
     public string? SearchText
@@ -56,14 +72,15 @@ public sealed class PresetManagerWindowViewModel : ViewModelBase, IDisposable
             if (!SetField(ref _searchText, value))
                 return;
 
-            RefreshVisibleEntries();
+            if (_entriesNeedRefresh) EnsureEntriesCurrent();
+            else RefreshVisibleEntries();
         }
     }
 
     private PresetManagerItemVm? _selectedEntry;
     public PresetManagerItemVm? SelectedEntry
     {
-        get => _selectedEntry;
+        get { EnsureEntriesCurrent(); return _selectedEntry; }
         set
         {
             var previous = _selectedEntry;
@@ -139,7 +156,13 @@ public sealed class PresetManagerWindowViewModel : ViewModelBase, IDisposable
 
     public void RefreshFromShell()
     {
-        var selectedInternalId = SelectedEntry?.InternalId;
+        if (!_shell.IsStandaloneLibraryCurrent)
+        {
+            _entriesNeedRefresh = true;
+            return;
+        }
+        _entriesNeedRefresh = false;
+        var selectedInternalId = _selectedEntry?.InternalId;
 
         _shell.EnsureDirectPresetCatalogsReady();
 
@@ -150,8 +173,13 @@ public sealed class PresetManagerWindowViewModel : ViewModelBase, IDisposable
 
         RefreshVisibleEntries();
 
-        SelectedEntry = Entries.FirstOrDefault(x => x.InternalId == selectedInternalId)
-                        ?? Entries.FirstOrDefault();
+        SelectedEntry = _entries.FirstOrDefault(x => x.InternalId == selectedInternalId)
+                        ?? _entries.FirstOrDefault();
+    }
+
+    private void EnsureEntriesCurrent()
+    {
+        if (_entriesNeedRefresh && !_disposed) RefreshFromShell();
     }
 
     public string BuildNewTemplate()
@@ -203,8 +231,8 @@ public sealed class PresetManagerWindowViewModel : ViewModelBase, IDisposable
             return false;
         var snapshot = _shell.LibrarySnapshot;
         var epoch = _duplicateEpoch;
-        bool Current() => !_disposed && ReferenceEquals(SelectedEntry, selected)
-            && epoch == _duplicateEpoch && ReferenceEquals(snapshot, _shell.LibrarySnapshot);
+        bool Current() => !_disposed && epoch == _duplicateEpoch
+            && ReferenceEquals(snapshot, _shell.LibrarySnapshot) && ReferenceEquals(_selectedEntry, selected);
         if (selected.LibraryEntityId is null &&
             !string.IsNullOrWhiteSpace(selected.RawText))
             return true;
@@ -244,6 +272,32 @@ public sealed class PresetManagerWindowViewModel : ViewModelBase, IDisposable
         SaveEntry(selected, rawText);
     }
 
+    public Task<WmlEditorDocumentViewModel?> CreateSelectedSourceDocumentAsync() =>
+        CreateSourceDocumentForHostAsync(() => true);
+
+    internal async Task<WmlEditorDocumentViewModel?> CreateSourceDocumentForHostAsync(Func<bool> hostCurrent)
+    {
+        var selected = SelectedEntry;
+        var epoch = _duplicateEpoch;
+        bool Current() => !_disposed && hostCurrent() && epoch == _duplicateEpoch && ReferenceEquals(SelectedEntry, selected);
+        if (selected is null || !await EnsureSelectedRawTextAsync() || !Current()) return null;
+        var opened = selected.RawText;
+        void Apply(string text)
+        {
+            if (!Current() || selected.RawText != opened)
+                throw new InvalidOperationException("The selected definition changed. Reopen its source before applying.");
+            if (selected.ProjectDefinitionMutation is { } edit)
+            {
+                if (!edit(_shell, text)) throw new InvalidOperationException(_shell.Status);
+            }
+            else SaveEntry(selected, text);
+        }
+        return new(selected.CanEdit ? "Edit Package Entry" : "View Package Entry", opened, selected.CanEdit ? Apply : null,
+            isReadOnly: !selected.CanEdit, closePolicy: WmlEditorClosePolicy.ApplyOnClose, descriptionText: selected.CanEdit
+                ? "Edit the definition WML below. Changes are saved to its owning editable package when this window closes."
+                : "This package entry is read-only here. Clone it to WCC or explicitly open its package for editing.");
+    }
+
     public void SaveEntry(PresetManagerItemVm entry, string rawText)
     {
         if (entry is null) throw new ArgumentNullException(nameof(entry));
@@ -255,15 +309,15 @@ public sealed class PresetManagerWindowViewModel : ViewModelBase, IDisposable
 
     public void DeleteSelected()
     {
-        if (SelectedEntry is null)
+        if (SelectedEntry is not { CanDelete: true } selected)
             return;
 
-        _adapter.Delete(_shell, SelectedEntry);
+        _adapter.Delete(_shell, selected);
     }
 
     private void RefreshVisibleEntries()
     {
-        Entries.Clear();
+        _entries.Clear();
 
         var query = SearchText?.Trim();
 
@@ -279,12 +333,16 @@ public sealed class PresetManagerWindowViewModel : ViewModelBase, IDisposable
                 }
             }
 
-            Entries.Add(entry);
+            _entries.Add(entry);
         }
     }
 
     private void OnLibrarySnapshotChanged(object? sender, EventArgs e)
-    { _duplicateEpoch++; RefreshFromShell(); }
+    {
+        _duplicateEpoch++;
+        _entriesNeedRefresh = true;
+        if (!_embedded || _shell.IsDisplayedLibraryManager(this)) EnsureEntriesCurrent();
+    }
 
     private void OnDuplicateHostChanged(object? sender, PropertyChangedEventArgs e)
     {
@@ -292,6 +350,15 @@ public sealed class PresetManagerWindowViewModel : ViewModelBase, IDisposable
             or nameof(AppShellViewModel.SelectedLibraryTabIndex) or nameof(AppShellViewModel.WesnothInstallPath)
             or nameof(AppShellViewModel.ActiveWesnothInstallationProfile) or nameof(AppShellViewModel.AddonsPath) or nameof(AppShellViewModel.LibrarySnapshot))
             _duplicateEpoch++;
+        if (_embedded && (e.PropertyName is nameof(AppShellViewModel.SelectedWorkspaceIndex) or nameof(AppShellViewModel.SelectedLibraryTabIndex))
+            && _shell.IsDisplayedLibraryManager(this)) EnsureEntriesCurrent();
+        if (e.PropertyName == nameof(AppShellViewModel.IsStandaloneLibraryCurrent))
+        {
+            _duplicateEpoch++;
+            _entriesNeedRefresh = true;
+            if (_shell.IsStandaloneLibraryCurrent && (!_embedded || _shell.IsDisplayedLibraryManager(this)))
+                EnsureEntriesCurrent();
+        }
     }
 
     private void OnSelectedRawChanged(object? sender, PropertyChangedEventArgs e)
@@ -304,7 +371,9 @@ public sealed class PresetManagerWindowViewModel : ViewModelBase, IDisposable
 
     public void Dispose()
     {
+        if (_disposed) return;
         _disposed = true; _duplicateEpoch++;
+        if (!_embedded) _shell.OpenStandalonePresetManagers--;
         _shell.LibrarySnapshotChanged -= OnLibrarySnapshotChanged;
         _shell.PropertyChanged -= OnDuplicateHostChanged;
         if (_selectedEntry is not null) _selectedEntry.PropertyChanged -= OnSelectedRawChanged;

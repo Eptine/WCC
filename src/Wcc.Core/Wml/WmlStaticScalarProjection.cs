@@ -1,5 +1,7 @@
 using System.Collections.ObjectModel;
+using Wcc.Core.Instrumentation;
 using Wcc.Core.Scenarios;
+using Wcc.Core.Units;
 
 namespace Wcc.Core.Wml;
 
@@ -8,6 +10,9 @@ public sealed record WmlStaticScalarField(
     string Key, string? ValueText, bool IsKnown, IReadOnlyList<WmlStaticSourceRange> Origins)
 {
     public IReadOnlyList<WmlStaticScalarContribution> Contributions { get; init; } = [];
+    // The last evaluated assignment before a skipped standalone call remains
+    // evidence about emitted source order. ResolveField still reports it unknown.
+    internal string? ValueBeforeStandaloneFailure { get; init; }
     public WmlStaticScalarContribution? WinningContribution => IsKnown ? Contributions.LastOrDefault() : null;
 }
 
@@ -53,14 +58,17 @@ public sealed class WmlStaticScalarOwner
     internal int? ParsedOpeningOffset;
     internal int? ParsedClosingOffset;
     internal int ParsedClosingLength;
-    internal bool HasAmendments;
+    internal int AmendmentCount;
     internal readonly Dictionary<string, WmlStaticScalarField> Values = new(StringComparer.Ordinal);
-    // Construction-only histories. Empty owners allocate none, and completed
-    // projections retain only the immutable arrays published by Parser.Run.
+    // Single assignments already have frozen histories. Only repeated keys
+    // need a builder, which Parser.Run releases after publishing their arrays.
     internal Dictionary<string, List<WmlStaticScalarContribution>>? ContributionBuilders;
     internal readonly List<WmlStaticScalarOwner> Children = [];
     internal readonly HashSet<string> UncertainLastChildTags = new(StringComparer.Ordinal);
     internal bool StructureKnown = true;
+    // After a skipped standalone call, a later [+tag] needs a fresh literal
+    // opener before it can safely select a child of this particular owner.
+    internal HashSet<string>? ChildOpeningsAfterFailure;
 
     internal WmlStaticScalarOwner(string tagName, WmlStaticSourceRange? openingOrigin, WmlStaticScalarOwner? parent,
         int? openingOutputOffset = null, IReadOnlyList<WmlStaticExpansionFrame>? openingExpansionStack = null,
@@ -86,6 +94,10 @@ public sealed class WmlStaticScalarOwner
     /// structure have no occurrence identity. This is display/navigation evidence, not write authority.
     /// </summary>
     public int? OpeningOutputOffset => StructureKnown ? _openingOutputOffset : null;
+    // The physically mapped opener can survive an unresolved child. Only RAW source navigation
+    // reads this evidence independently of the structure and fields of the expanded owner.
+    internal int? MappedOpeningOffset => _openingOutputOffset;
+    internal IReadOnlyList<WmlStaticExpansionFrame> MappedOpeningFrames => _openingExpansionStack;
     /// <summary>The immutable definition/invocation chain for the exact opening occurrence.</summary>
     public IReadOnlyList<WmlStaticExpansionFrame> OpeningExpansionStack => OpeningOutputOffset.HasValue
         ? _openingExpansionStack : Array.Empty<WmlStaticExpansionFrame>();
@@ -94,11 +106,13 @@ public sealed class WmlStaticScalarOwner
     public int? ClosingOutputOffset => StructureKnown ? ClosingOffset : null;
     public IReadOnlyList<WmlStaticExpansionFrame> ClosingExpansionStack => ClosingOutputOffset.HasValue ? ClosingFrames : [];
     /// <summary>An amended owner cannot use its original closing boundary as an insertion route.</summary>
-    public bool IsAmended => HasAmendments;
+    public bool IsAmended => AmendmentCount != 0;
     /// <summary>Direct children in evaluated source order; amendments retain their original occurrence.</summary>
     public IReadOnlyList<WmlStaticScalarOwner> DirectChildren { get; }
     public IReadOnlyDictionary<string, WmlStaticScalarField> Fields { get; }
     public bool HasUnresolvedContributions { get; internal set; }
+    /// <summary>A failed standalone invocation left some direct fields or children unspecified.</summary>
+    public bool HasUnresolvedDirectContents => ChildOpeningsAfterFailure is not null;
     public string? GetKnownValue(string key) => StructureKnown &&
         Values.TryGetValue(key, out var field) && field.IsKnown ? field.ValueText : null;
 
@@ -112,7 +126,7 @@ public sealed class WmlStaticScalarOwner
 
         // Supported uncertain branches record every affected direct key. An
         // unbounded contribution instead revokes StructureKnown for its owners.
-        return new(key, StructureKnown ? WmlStaticScalarResolutionState.ProvenAbsent
+        return new(key, StructureKnown && !HasUnresolvedDirectContents ? WmlStaticScalarResolutionState.ProvenAbsent
             : WmlStaticScalarResolutionState.Unresolved, null, []);
     }
 }
@@ -138,14 +152,99 @@ public sealed partial class WmlStaticScalarProjection
 
     public IReadOnlyList<WmlStaticScalarOwner> Owners { get; }
     public IReadOnlyList<WmlStaticDiagnostic> Diagnostics { get; }
+
+    internal WmlStaticScalarProjection WithUnchangedWriterOutput(WmlStaticEvaluationResult candidate)
+    {
+        if (!HasCompleteOwnerInventory || SourceEvaluation is not { } original ||
+            !ReferenceEquals(original.Segments, candidate.Segments) || !ReferenceEquals(original.Text, candidate.Text) ||
+            !ReferenceEquals(original.Diagnostics, candidate.Diagnostics))
+            throw new InvalidOperationException("The candidate requires its own complete scalar projection.");
+        return new(Owners, Diagnostics, candidate) { _parsedUnitBlocks = _parsedUnitBlocks };
+    }
     /// <summary>The exact immutable evaluation parsed by this projection, for safe report-only reuse.</summary>
     internal WmlStaticEvaluationResult? SourceEvaluation { get; }
 
     public static WmlStaticScalarProjection Create(WmlStaticEvaluationResult evaluation,
         CancellationToken cancellationToken = default)
     {
+        using var measurement = WccResolverPerformance.Measure("projection.scalars");
         ArgumentNullException.ThrowIfNull(evaluation);
         return new Parser(evaluation, cancellationToken).Run();
+    }
+
+    // This query observes only root binary paths and direct children of root [units].
+    // The ordinary statement reader still balances every tag and checks attribute syntax.
+    internal static (bool HasDiagnostics, bool CompleteRegistry, IReadOnlyList<WmlUnitTypeDeclaration> Types,
+        IReadOnlyList<WmlStaticScalarOwner> Races, IReadOnlyList<WmlStaticScalarOwner> Mounts) ReadUnitReferenceScope(
+        WmlStaticEvaluationResult evaluation, bool unitTypes, bool races, CancellationToken token,
+        int? retainUnitFieldsAt = null)
+    {
+        bool IncludeFields(WmlStaticScalarOwner owner) => owner.TagName == "binary_path" ||
+            unitTypes && owner.TagName == "unit_type" || races && owner.TagName == "race" ||
+            retainUnitFieldsAt is not null && owner is { TagName: "attack", Parent.TagName: "unit_type" } &&
+            owner.Parent.OpeningOutputOffset == retainUnitFieldsAt;
+        var parser = new Parser(evaluation, token) { IncludeOwnerFields = IncludeFields, OmittedUnitScopeTags = new(),
+            RetainUnitFieldsAt = retainUnitFieldsAt };
+        var scope = parser.Run();
+        if (parser.NeedsFullUnitScope)
+            scope = new Parser(evaluation, token) { IncludeOwnerFields = IncludeFields }.Run();
+        if (scope.Diagnostics.Count != 0) return (true, false, [], [], []);
+        var registry = unitTypes ? WmlUnitReferenceProjection.Create(evaluation, scope, token) : null;
+        return (false, registry?.HasCompleteDeclaredInventory == true, registry?.Declarations ?? [],
+            scope.Owners.Where(owner => owner is { TagName: "race", Parent: { TagName: "units", Parent: null } }).ToArray(),
+            scope.Owners.Where(owner => owner is { TagName: "binary_path", Parent: null }).ToArray());
+    }
+
+    // Creation needs the effective boundaries of every direct registration child.
+    // A directory member may open a block closed by a later member.
+    internal static WmlStaticScalarProjection ReadScratchUnitRegistry(WmlStaticEvaluationResult evaluation, CancellationToken token)
+    {
+        static bool Registered(WmlStaticScalarOwner owner) => owner is { TagName: "units", Parent: null } ||
+            owner.Parent is { TagName: "units", Parent: null };
+        var parser = new Parser(evaluation, token) { IncludeOwnerFields = Registered, OmittedUnitScopeTags = new(), AllRegistrationChildren = true };
+        var projection = parser.Run();
+        return parser.NeedsFullUnitScope ? new Parser(evaluation, token) { IncludeOwnerFields = Registered }.Run() : projection;
+    }
+
+    // The update's full-Core registry review reads declarations globally and
+    // references in the edited unit. The same parser still visits all statements
+    // and applies amendments to their original owner; only scalar histories
+    // for unrelated owners are omitted. This view must stay within that review.
+    internal static WmlStaticScalarProjection ReadUnitUpdateRegistry(WmlStaticEvaluationResult evaluation,
+        WmlStaticSourceRange edited, CancellationToken cancellationToken)
+    {
+        return new Parser(evaluation, cancellationToken) { IncludeOwnerFields = Includes }.Run();
+
+        bool Includes(WmlStaticScalarOwner owner)
+        {
+            // Even an unregistered unit_type can collide with the selected ID.
+            if (owner.TagName == "unit_type" || owner is { TagName: "base_unit", Parent.TagName: "unit_type" } ||
+                owner.Parent is { TagName: "units", Parent: null } ||
+                owner.Parent is { TagName: "abilities" or "weapon_specials", Parent: { TagName: "units", Parent: null } })
+                return true;
+            for (var parent = owner.Parent; parent is not null; parent = parent.Parent)
+                if (parent.TagName == "unit_type" && parent.OpeningOrigin is { } origin &&
+                    WccUnitTypeUpdatePlanner.InRange(origin, edited))
+                    return true;
+            return false;
+        }
+    }
+
+    // Dependency planning only consumes literal IDs and source membership of these
+    // registrations. The ordinary parser still checks syntax and amendment order
+    // throughout the file. Its temporary field subset never becomes a full projection.
+    internal static IReadOnlyList<(string Kind, string? RawId, WmlStaticSource? Source)> ReadGlobalAbilityAndSpecialIds(
+        WmlStaticEvaluationResult evaluation, CancellationToken token, out IReadOnlyList<WmlStaticDiagnostic> diagnostics)
+    {
+        var parsed = new Parser(evaluation, token)
+        {
+            IncludeOwnerFields = owner => owner.Parent is { TagName: "abilities" or "weapon_specials", Parent: { TagName: "units", Parent: null } }
+        }.Run();
+        diagnostics = parsed.Diagnostics;
+        return parsed.Owners.Where(owner => owner.TagName is "abilities" or "weapon_specials" &&
+                owner.Parent is { TagName: "units", Parent: null })
+            .SelectMany(container => container.DirectChildren.Select(entry => (container.TagName,
+                entry.GetKnownValue("unique_id") ?? entry.GetKnownValue("id"), entry.OpeningOrigin?.Source))).ToArray();
     }
 
     private sealed class Parser(WmlStaticEvaluationResult evaluation, CancellationToken cancellationToken,
@@ -154,17 +253,95 @@ public sealed partial class WmlStaticScalarProjection
         public int ReusedContributions { get; private set; }
         public RootMaskReuseScope? RootReuse { get; init; }
         public bool RootGraphsReused { get; private set; }
+        public int WriterSuffixOwnerBudget { get; init; }
+        public bool WriterSuffixRejected { get; private set; }
+        public List<(int Start, int End)>? CatalogAssignmentRanges { get; init; }
+        public Func<WmlStaticScalarOwner, bool>? IncludeOwnerFields { get; init; }
+        public Stack<string>? OmittedUnitScopeTags { get; init; }
+        public bool AllRegistrationChildren { get; init; }
+        public int? RetainUnitFieldsAt { get; init; }
+        public bool NeedsFullUnitScope { get; private set; }
+        private WmlStaticScalarOwner? _fieldOwner;
+        private bool _includeFields;
+        public bool ExceededCatalogRangeBudget { get; private set; }
+        private bool _insideCatalogUnits;
+        private int _catalogUnitsStart;
+        public List<(int Start, int End)>? CatalogUnitBlocks { get; private set; }
+        private bool _exceededUnitBlockBudget;
         private readonly List<WmlStaticScalarOwner> _owners = [];
         private readonly List<WmlStaticDiagnostic> _diagnostics = [];
+        private HashSet<WmlStaticSourceRange>? _localFailureOrigins;
         private readonly WmlStaticScalarOwner _root = new("", null, null);
         private readonly Stack<WmlStaticScalarOwner> _stack = new();
+        // Small projections or short partial reparses keep binary search. A
+        // full scan of a large segment list must first earn its setup cost.
+        private int _lookupsBeforeOrderCheck = evaluation.Segments.Count < 32 ? 0 : Math.Max(64, evaluation.Segments.Count / 64);
+        private bool _segmentCursorEnabled;
+        private int _segmentIndex;
+        private int _lastMappedOffset;
+        private long _binaryLookups, _cursorLookups;
         private string Text => evaluation.Text;
 
         public WmlStaticScalarProjection Run()
         {
+            var result = Run(0, Text.Length);
+            if (RootReuse is null && CatalogAssignmentRanges is null && CatalogUnitBlocks is { Count: > 0 })
+                result._parsedUnitBlocks = CatalogUnitBlocks.ToArray();
+            return result;
+        }
+
+        public WmlStaticScalarProjection Run(int position, int endExclusive) =>
+            Run(position, endExclusive, null);
+
+        public WmlStaticScalarProjection RunUnitBlocks((int Start, int End)[] blocks) => Run(0, 0, blocks);
+
+        private WmlStaticScalarProjection Run(int start, int end, (int Start, int End)[]? blocks)
+        {
             _stack.Push(_root);
-            var position = 0;
-            while (position < Text.Length)
+            var balanced = true;
+            if (blocks is null) balanced = ReadStatements(start, end);
+            else
+            {
+                foreach (var block in blocks)
+                {
+                    if (ReadStatements(block.Start, block.End)) continue;
+                    balanced = false;
+                    break;
+                }
+            }
+            if (_binaryLookups != 0) WccResolverPerformance.Count("projection.mapping-lookups", _binaryLookups, "binary");
+            if (_cursorLookups != 0) WccResolverPerformance.Count("projection.mapping-lookups", _cursorLookups, "cursor");
+            if (WriterSuffixRejected || NeedsFullUnitScope) return new([], [], evaluation);
+            if (!balanced || evaluation.Diagnostics.Any(diagnostic => diagnostic.Origin is null))
+            {
+                // A truncated result or malformed boundary cannot establish complete owner extents.
+                foreach (var owner in _owners) Invalidate(owner, structural: true);
+                _diagnostics.Add(new("The evaluated output has an incomplete structural boundary."));
+            }
+            foreach (var owner in _owners)
+            {
+                if (owner.ContributionBuilders is not { } histories) continue;
+                foreach (var (key, history) in histories)
+                    owner.Values[key] = owner.Values[key] with
+                    { Contributions = Array.AsReadOnly(history.ToArray()) };
+                owner.ContributionBuilders = null;
+            }
+            var projection = new WmlStaticScalarProjection(Array.AsReadOnly(_owners.ToArray()),
+                Array.AsReadOnly(_diagnostics.ToArray()), evaluation);
+            if (RootReuse is { } rootReuseScope
+                && rootReuseScope.TryMerge(projection, _root.StructureKnown && _stack.Count == 1,
+                    cancellationToken, out var merged, out var rootContributions))
+            {
+                RootGraphsReused = true;
+                ReusedContributions += rootContributions;
+                return merged!;
+            }
+            return projection;
+        }
+
+        private bool ReadStatements(int position, int endExclusive)
+        {
+            while (position < endExclusive && !WriterSuffixRejected && !NeedsFullUnitScope)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var statement = ReadStatement(ref position);
@@ -177,6 +354,9 @@ public sealed partial class WmlStaticScalarProjection
                 }
                 if (IsCondition(Directive(statement.Code)))
                 {
+                    // A residual conditional can make later amendments to previous
+                    // siblings uncertain. The complete graph resolves that history.
+                    if (OmittedUnitScopeTags is not null) { NeedsFullUnitScope = true; return false; }
                     SkipConditional(ref position, statement);
                     continue;
                 }
@@ -197,33 +377,29 @@ public sealed partial class WmlStaticScalarProjection
                     Tag(statement);
                     continue;
                 }
-                if (statement.Code[0] == '{') { UncertainStructure(statement); continue; }
+                if (statement.Code[0] == '{')
+                {
+                    if (ReadLocalResidual(statement) is { } residual && residual.AsSpan().Trim('x').IsEmpty)
+                    {
+                        var owner = _stack.Peek();
+                        owner.HasUnresolvedContributions = true;
+                        (owner.ChildOpeningsAfterFailure ??= new(StringComparer.Ordinal)).Clear();
+                        // Earlier direct assignments still have authored histories, but a
+                        // repaired call could supply a later value for any of these keys.
+                        // A literal assignment after the call can establish the value again.
+                        foreach (var key in owner.Values.Where(pair => pair.Value.IsKnown).Select(pair => pair.Key).ToArray())
+                            UnknownField(owner, key, owner.Values[key].ValueText);
+                        if (owner == _root)
+                            _diagnostics.Add(new("A failed top-level invocation leaves the registration inventory incomplete.",
+                                Origins(statement.Offset, statement.Code.Length).FirstOrDefault())
+                                { Kind = WmlStaticDiagnosticKind.UnresolvedOwnership });
+                    }
+                    else UncertainStructure(statement);
+                    continue;
+                }
                 Attribute(statement);
             }
-            if (_stack.Count != 1 || evaluation.Diagnostics.Any(diagnostic => diagnostic.Origin is null))
-            {
-                // A truncated result or malformed boundary cannot establish complete owner extents.
-                foreach (var owner in _owners) Invalidate(owner, structural: true);
-                _diagnostics.Add(new("The evaluated output has an incomplete structural boundary."));
-            }
-            foreach (var owner in _owners)
-            {
-                foreach (var key in owner.Values.Keys.ToArray())
-                    owner.Values[key] = owner.Values[key] with
-                    { Contributions = Array.AsReadOnly(owner.Values[key].Contributions.ToArray()) };
-                owner.ContributionBuilders = null;
-            }
-            var projection = new WmlStaticScalarProjection(Array.AsReadOnly(_owners.ToArray()),
-                Array.AsReadOnly(_diagnostics.ToArray()), evaluation);
-            if (RootReuse is { } rootReuseScope
-                && rootReuseScope.TryMerge(projection, _root.StructureKnown && _stack.Count == 1,
-                    cancellationToken, out var merged, out var rootContributions))
-            {
-                RootGraphsReused = true;
-                ReusedContributions += rootContributions;
-                return merged!;
-            }
-            return projection;
+            return position == endExclusive && _stack.Count == 1 && OmittedUnitScopeTags is not { Count: > 0 };
         }
 
         private void Tag(Statement statement)
@@ -235,14 +411,45 @@ public sealed partial class WmlStaticScalarProjection
             var amendment = name.StartsWith('+');
             if (closing || amendment) name = name[1..].TrimStart();
             if (!Identifier(name)) { UncertainStructure(statement); return; }
+            if (OmittedUnitScopeTags is { } omitted)
+            {
+                if (closing && omitted.Count != 0)
+                {
+                    if (omitted.Pop() != name) UncertainStructure(statement);
+                    return;
+                }
+                var observed = omitted.Count == 0 && (_stack.Count == 1
+                    ? name is "binary_path" or "units"
+                    : _stack.Peek() is { TagName: "units", Parent: null } && (AllRegistrationChildren || name is ("unit_type" or "race")) ||
+                      RetainUnitFieldsAt is not null && name == "attack" && _stack.Peek().TagName == "unit_type" &&
+                      _stack.Peek().OpeningOutputOffset == RetainUnitFieldsAt);
+                if (!closing && !observed)
+                {
+                    if (_stack.Count + omitted.Count >= 256)
+                        throw new InvalidOperationException("The static scalar projection tag depth limit was reached.");
+                    omitted.Push(name);
+                    return;
+                }
+            }
             if (closing)
             {
                 if (_stack.Count > 1 && _stack.Peek().TagName == name)
                 {
                     var closed = _stack.Pop();
+                    if (_stack.Count == 1 && _insideCatalogUnits)
+                    {
+                        if (!_exceededUnitBlockBudget)
+                        {
+                            CatalogUnitBlocks ??= [];
+                            if (CatalogUnitBlocks.Count < MaximumUnitReplayBlocks)
+                                CatalogUnitBlocks.Add((_catalogUnitsStart, statement.Offset + code.Length));
+                            else { CatalogUnitBlocks = null; _exceededUnitBlockBudget = true; }
+                        }
+                        _insideCatalogUnits = false;
+                    }
                     closed.ParsedClosingOffset = statement.Offset;
                     closed.ParsedClosingLength = code.Length;
-                    if (!closed.HasAmendments && ExactOpeningSegment(statement.Offset, code.Length) is { } segment)
+                    if (!closed.IsAmended && ExactOpeningSegment(statement.Offset, code.Length) is { } segment)
                     {
                         closed.ClosingOffset = statement.Offset;
                         closed.ClosingSourceOrigin = new(segment.Origin.Source,
@@ -255,22 +462,45 @@ public sealed partial class WmlStaticScalarProjection
             }
             var parent = _stack.Peek();
             if (amendment && ReferenceEquals(parent, _root)) RootReuse?.RejectReplay();
-            if (amendment && parent.UncertainLastChildTags.Contains(name))
+            if (amendment && (parent.UncertainLastChildTags.Contains(name) || parent.ChildOpeningsAfterFailure?.Contains(name) == false))
                 UncertainStructure(statement);
-            if (!amendment) parent.UncertainLastChildTags.Remove(name);
+            if (!amendment)
+            {
+                parent.UncertainLastChildTags.Remove(name);
+                parent.ChildOpeningsAfterFailure?.Add(name);
+            }
             if (_stack.Count >= 256)
             {
                 UncertainStructure(statement);
                 throw new InvalidOperationException("The static scalar projection tag depth limit was reached.");
             }
             var owner = amendment ? parent.Children.LastOrDefault(child => child.TagName == name) : null;
-            if (owner is not null) owner.HasAmendments = true;
+            if (WriterSuffixOwnerBudget > 0 &&
+                (ReferenceEquals(parent, _root) && (name == "campaign" || amendment && owner is null) ||
+                 owner is null && _owners.Count == WriterSuffixOwnerBudget))
+            {
+                // An unbound top-level amendment could target an earlier tree
+                // or a conditional declaration in the prefix. A new chapter
+                // would also need fresh selected-menu discovery and scoping.
+                WriterSuffixRejected = true;
+                return;
+            }
+            if (owner is not null) owner.AmendmentCount++;
             if (owner is null)
             {
-                var origins = Origins(statement.Offset, code.Length);
-                var openingSegment = !amendment && parent.StructureKnown && origins.Count == 1
-                    ? ExactOpeningSegment(statement.Offset, code.Length) : null;
-                owner = new(name, origins.Count == 1 ? origins[0] : null, parent == _root ? null : parent,
+                var index = FirstSegment(statement.Offset);
+                var openingSegment = !amendment && parent.StructureKnown
+                    ? ExactOpeningSegment(statement.Offset, code.Length, index) : null;
+                WmlStaticSourceRange? openingOrigin;
+                if (openingSegment is not null)
+                    openingOrigin = new(openingSegment.Origin.Source,
+                        openingSegment.Origin.StartOffset + statement.Offset - openingSegment.OutputOffset, code.Length);
+                else
+                {
+                    var origins = Origins(statement.Offset, code.Length, index);
+                    openingOrigin = origins.Count == 1 ? origins[0] : null;
+                }
+                owner = new(name, openingOrigin, parent == _root ? null : parent,
                     openingSegment is null ? null : statement.Offset, openingSegment?.ExpansionStack, framesAreFrozen: true)
                 {
                     ParsedOpeningOffset = statement.Offset,
@@ -280,26 +510,49 @@ public sealed partial class WmlStaticScalarProjection
                 parent.Children.Add(owner);
                 _owners.Add(owner);
             }
+            if (ReferenceEquals(parent, _root))
+            {
+                _insideCatalogUnits = name == "units";
+                if (_insideCatalogUnits) _catalogUnitsStart = statement.Offset;
+            }
             _stack.Push(owner);
         }
 
         private void Attribute(Statement statement)
         {
-            if (HasUnexpandedInvocation(statement.Code)) { UncertainStructure(statement); return; }
+            if (HasUnexpandedInvocation(statement.Code))
+            {
+                var residual = ReadLocalResidual(statement);
+                var separator = statement.Code.IndexOf('=');
+                if (residual is not null && separator > 0 && Identifier(statement.Code.AsSpan(0, separator).Trim()) &&
+                    residual.AsSpan(0, separator + 1).SequenceEqual(statement.Code.AsSpan(0, separator + 1)) &&
+                    !HasUnexpandedInvocation(residual) && IsSimpleValue(residual[(separator + 1)..].Trim()))
+                {
+                    var current = _stack.Peek();
+                    current.HasUnresolvedContributions = true;
+                    UnknownField(current, statement.Code[..separator].Trim());
+                }
+                else UncertainStructure(statement);
+                return;
+            }
             var equals = statement.Code.IndexOf('=');
             if (equals < 1) { UncertainStructure(statement); return; }
-            var keys = statement.Code[..equals].Trim();
+            var keys = statement.Code.AsSpan(0, equals).Trim();
             var owner = _stack.Peek();
             if (!Identifier(keys))
             {
-                var split = keys.Split(',').Select(key => key.Trim()).ToArray();
-                if (split.Length > 1 && split.All(Identifier))
+                var split = keys.ToString().Split(',').Select(key => key.Trim()).ToArray();
+                if (split.Length > 1 && split.All(key => Identifier(key)))
                 {
+                    if (OmittedUnitScopeTags is { Count: > 0 }) return;
                     if (WmlMultipleAssignmentSyntax.TryRead(statement.Code, out var assignment, out _, cancellationToken))
                     {
+                        var omitFields = TryRecordOmittedAssignments(statement, assignment.Components.Count);
+                        if (omitFields && !RetainCatalogUnitId(owner)) return;
                         foreach (var component in assignment.Components)
-                            AddScalarContribution(owner, component.Key, statement, component.ValueOffset,
-                                statement.Code.Substring(component.ValueOffset, component.ValueLength), assignment.Keys);
+                            if (!omitFields || component.Key == "id")
+                                AddScalarContribution(owner, component.Key, statement, component.ValueOffset,
+                                    statement.Code.Substring(component.ValueOffset, component.ValueLength), assignment.Keys);
                         return;
                     }
                     foreach (var key in split) UnknownField(owner, key);
@@ -308,10 +561,44 @@ public sealed partial class WmlStaticScalarProjection
                 else UncertainStructure(statement);
                 return;
             }
+            // Registry membership uses the winning ID. A binary path still needs
+            // its complete fields to detect any unresolved contribution.
+            if (OmittedUnitScopeTags is { } omitted && (omitted.Count != 0 ||
+                owner.TagName is ("unit_type" or "race") && !keys.SequenceEqual("id") &&
+                (RetainUnitFieldsAt is null || owner.OpeningOutputOffset != RetainUnitFieldsAt))) return;
+            if (TryRecordOmittedAssignments(statement, 1) && !(keys.SequenceEqual("id") && RetainCatalogUnitId(owner))) return;
             var valueStart = equals + 1;
             while (valueStart < statement.Code.Length && char.IsWhiteSpace(statement.Code[valueStart])) valueStart++;
             var value = statement.Code[valueStart..].TrimEnd();
-            AddScalarContribution(owner, keys, statement, valueStart, value, []);
+            AddScalarContribution(owner, keys.ToString(), statement, valueStart, value, []);
+        }
+
+        // Keep each registry unit's effective ID on the temporary catalog owner
+        // until amendments have settled, including a later composite assignment.
+        private bool RetainCatalogUnitId(WmlStaticScalarOwner owner) => CatalogAssignmentRanges is not null &&
+            owner is { TagName: "unit_type", Parent: { TagName: "units", Parent: null } };
+
+        // The compact unit inventory records one assignment footprint per accepted component.
+        private bool TryRecordOmittedAssignments(Statement statement, int components)
+        {
+            if (IncludeOwnerFields is { } include)
+            {
+                var owner = _stack.Peek();
+                if (!ReferenceEquals(owner, _fieldOwner))
+                {
+                    _fieldOwner = owner;
+                    _includeFields = include(owner);
+                }
+                if (!_includeFields) return true;
+            }
+            if (!_insideCatalogUnits || CatalogAssignmentRanges is null) return false;
+            for (var index = 0; index < components; index++)
+            {
+                if (CatalogAssignmentRanges!.Count < MaximumOmittedOwnerRanges)
+                    CatalogAssignmentRanges.Add((statement.Offset, statement.Offset + statement.Code.Length));
+                else { ExceededCatalogRangeBudget = true; break; }
+            }
+            return true;
         }
 
         private void AddScalarContribution(WmlStaticScalarOwner owner, string key, Statement statement,
@@ -336,28 +623,51 @@ public sealed partial class WmlStaticScalarProjection
             }
             else
             {
-                valueOrigins = Origins(statement.Offset + valueStart, value.Length);
-                var assignmentSegment = ExactOpeningSegment(statement.Offset, statement.Code.Length);
-                var frames = Frames(statement.Offset, statement.Code.Length);
+                var valueOffset = statement.Offset + valueStart;
+                var assignmentIndex = FirstSegment(statement.Offset);
+                var valueIndex = FirstSegment(valueOffset);
+                var assignmentSegment = ExactOpeningSegment(statement.Offset, statement.Code.Length, assignmentIndex);
+                var assignmentOrigin = assignmentSegment is null ? null : new WmlStaticSourceRange(
+                    assignmentSegment.Origin.Source, assignmentSegment.Origin.StartOffset + statement.Offset
+                    - assignmentSegment.OutputOffset, statement.Code.Length);
+                // A verified single segment covers every nonempty literal component inside it.
+                // Keep the independent value lookup for fragmented or malformed public inputs.
+                var sameSegment = assignmentOrigin is not null && value.Length > 0
+                    && valueStart >= 0 && valueStart <= statement.Code.Length - value.Length
+                    && assignmentIndex == valueIndex;
+                valueOrigins = sameSegment
+                    ? Array.AsReadOnly(new[] { new WmlStaticSourceRange(assignmentOrigin!.Source,
+                        assignmentOrigin.StartOffset + valueStart, value.Length) })
+                    : Origins(valueOffset, value.Length, valueIndex);
+                var frames = assignmentSegment is { ExpansionStack.Count: <= 1 } ? assignmentSegment.ExpansionStack
+                    : Frames(statement.Offset, statement.Code.Length, assignmentIndex);
                 contribution = new WmlStaticScalarContribution(statement.Offset, statement.Code.Length,
-                    statement.Offset + valueStart, value.Length,
-                    assignmentSegment is null ? null : new(assignmentSegment.Origin.Source,
-                        assignmentSegment.Origin.StartOffset + statement.Offset - assignmentSegment.OutputOffset, statement.Code.Length),
-                    valueOrigins, frames)
+                    valueOffset, value.Length, assignmentOrigin, valueOrigins, frames)
                 {
-                    AssignmentOrigins = Origins(statement.Offset, statement.Code.Length),
-                    ValueMappingIsExact = ExactMappedInterval(statement.Offset + valueStart, value.Length),
+                    AssignmentOrigins = assignmentOrigin is null ? Origins(statement.Offset, statement.Code.Length, assignmentIndex)
+                        : Array.AsReadOnly(new[] { assignmentOrigin }),
+                    ValueMappingIsExact = sameSegment || ExactMappedInterval(valueOffset, value.Length, valueIndex),
                     ValueExpansionStack = owner.TagName is "side" or "leader" or "scenario" or "campaign"
-                        ? Frames(statement.Offset + valueStart, value.Length) : [],
+                        ? (sameSegment ? frames : Frames(valueOffset, value.Length, valueIndex)) : [],
                     CompositeAssignmentKeys = compositeKeys.Count == 0 ? [] : Array.AsReadOnly(compositeKeys.ToArray())
                 };
             }
-            var builders = owner.ContributionBuilders ??= new(StringComparer.Ordinal);
-            if (!builders.TryGetValue(key, out var history))
-                builders[key] = history = [];
-            history.Add(contribution);
+            IReadOnlyList<WmlStaticScalarContribution> history;
+            if (!owner.Values.TryGetValue(key, out var prior) || prior.Contributions.Count == 0)
+                history = Array.AsReadOnly(new[] { contribution });
+            else if (prior.Contributions.Count == 1)
+            {
+                var repeated = new List<WmlStaticScalarContribution> { prior.Contributions[0], contribution };
+                (owner.ContributionBuilders ??= new(StringComparer.Ordinal)).Add(key, repeated);
+                history = repeated.AsReadOnly();
+            }
+            else
+            {
+                owner.ContributionBuilders![key].Add(contribution);
+                history = prior.Contributions;
+            }
             owner.Values[key] = new(key, value, known && owner.StructureKnown,
-                valueOrigins) { Contributions = history.AsReadOnly() };
+                valueOrigins) { Contributions = history };
             if (!known) owner.HasUnresolvedContributions = true;
         }
 
@@ -440,18 +750,52 @@ public sealed partial class WmlStaticScalarProjection
             foreach (var key in keys) UnknownField(owner, key);
         }
 
-        private static void UnknownField(WmlStaticScalarOwner owner, string key)
+        private static void UnknownField(WmlStaticScalarOwner owner, string key, string? valueBeforeStandaloneFailure = null)
         {
             var prior = owner.Values.TryGetValue(key, out var field) ? field.Contributions : [];
-            owner.Values[key] = new(key, null, false, []) { Contributions = prior };
+            owner.Values[key] = new(key, null, false, []) { Contributions = prior, ValueBeforeStandaloneFailure = valueBeforeStandaloneFailure };
+        }
+
+        // Only bytes returned by a proved rejected expansion may be removed for this
+        // lexical shape check. The temporary letters never become a projected value.
+        private string? ReadLocalResidual(Statement statement)
+        {
+            if (evaluation.IsComplete) return null;
+            char[]? shape = null;
+            var end = statement.Offset + statement.Code.Length;
+            for (var index = FirstSegment(statement.Offset); index < evaluation.Segments.Count; index++)
+            {
+                var segment = evaluation.Segments[index];
+                if (segment.OutputOffset >= end) break;
+                if (segment.LocalInvocationResidual is not { } site) continue;
+                _localFailureOrigins ??= evaluation.Diagnostics.Where(issue => issue.IsLocalInvocationFailure && issue.Origin is not null)
+                    .Select(issue => issue.Origin!).ToHashSet();
+                var origin = segment.Origin;
+                var offsetInSite = origin.StartOffset - site.StartOffset;
+                var outputStart = segment.OutputOffset - offsetInSite;
+                if (!_localFailureOrigins.Contains(site) || origin.Source != site.Source || origin.Length != segment.Text.Length ||
+                    offsetInSite < 0 || offsetInSite > site.Length - origin.Length ||
+                    outputStart < statement.Offset || site.Length > end - outputStart ||
+                    !Text.AsSpan(outputStart, site.Length).SequenceEqual(site.Source.Text.AsSpan(site.StartOffset, site.Length)) ||
+                    !segment.Text.AsSpan().SequenceEqual(origin.Source.Text.AsSpan(origin.StartOffset, origin.Length))) continue;
+                shape ??= statement.Code.ToCharArray();
+                shape.AsSpan(segment.OutputOffset - statement.Offset, origin.Length).Fill('x');
+            }
+            return shape is null ? null : new string(shape);
         }
 
         private void UncertainStructure(Statement statement)
         {
+            if (WriterSuffixOwnerBudget > 0)
+            {
+                WriterSuffixRejected = true;
+                return;
+            }
             // Unknown expansion can close/open tags or amend previous siblings. Do not assume it is scoped.
             Invalidate(_root, structural: true);
             _diagnostics.Add(new("Unresolved text can change attribute ownership.",
-                Origins(statement.Offset, Math.Min(statement.Code.Length, Text.Length - statement.Offset)).FirstOrDefault()));
+                Origins(statement.Offset, Math.Min(statement.Code.Length, Text.Length - statement.Offset)).FirstOrDefault())
+                { Kind = WmlStaticDiagnosticKind.UnresolvedOwnership });
         }
 
         private static void Invalidate(WmlStaticScalarOwner owner, bool structural)
@@ -465,19 +809,13 @@ public sealed partial class WmlStaticScalarProjection
             foreach (var child in owner.Children) Invalidate(child, structural);
         }
 
-        private IReadOnlyList<WmlStaticSourceRange> Origins(int offset, int length)
+        private IReadOnlyList<WmlStaticSourceRange> Origins(int offset, int length) =>
+            Origins(offset, length, FirstSegment(offset));
+
+        private IReadOnlyList<WmlStaticSourceRange> Origins(int offset, int length, int firstSegment)
         {
             var ranges = new List<WmlStaticSourceRange>();
-            var low = 0;
-            var high = evaluation.Segments.Count;
-            while (low < high)
-            {
-                var middle = low + (high - low) / 2;
-                var segment = evaluation.Segments[middle];
-                if (segment.OutputOffset + segment.Text.Length <= offset) low = middle + 1;
-                else high = middle;
-            }
-            for (var index = low; index < evaluation.Segments.Count; index++)
+            for (var index = firstSegment; index < evaluation.Segments.Count; index++)
             {
                 var segment = evaluation.Segments[index];
                 if (segment.OutputOffset >= offset + length) break;
@@ -494,17 +832,11 @@ public sealed partial class WmlStaticScalarProjection
             return Array.AsReadOnly(ranges.ToArray());
         }
 
-        private WmlStaticOutputSegment? ExactOpeningSegment(int offset, int length)
+        private WmlStaticOutputSegment? ExactOpeningSegment(int offset, int length) =>
+            ExactOpeningSegment(offset, length, FirstSegment(offset));
+
+        private WmlStaticOutputSegment? ExactOpeningSegment(int offset, int length, int low)
         {
-            var low = 0;
-            var high = evaluation.Segments.Count;
-            while (low < high)
-            {
-                var middle = low + (high - low) / 2;
-                var segment = evaluation.Segments[middle];
-                if (segment.OutputOffset + segment.Text.Length <= offset) low = middle + 1;
-                else high = middle;
-            }
             if (low == evaluation.Segments.Count) return null;
             var candidate = evaluation.Segments[low];
             var end = offset + length;
@@ -522,12 +854,12 @@ public sealed partial class WmlStaticScalarProjection
             return candidate;
         }
 
-        private IReadOnlyList<WmlStaticExpansionFrame> Frames(int offset, int length)
+        private IReadOnlyList<WmlStaticExpansionFrame> Frames(int offset, int length, int firstSegment)
         {
             // Substitution may split an assignment into body and argument pieces. Retain every
             // captured active frame, including the argument's scalar helper, without borrowing by name.
             var frames = new List<WmlStaticExpansionFrame>();
-            for (var index = FirstSegment(offset); index < evaluation.Segments.Count; index++)
+            for (var index = firstSegment; index < evaluation.Segments.Count; index++)
             {
                 var segment = evaluation.Segments[index];
                 if (segment.OutputOffset >= offset + length) break;
@@ -540,23 +872,48 @@ public sealed partial class WmlStaticScalarProjection
 
         private int FirstSegment(int offset)
         {
+            var segments = evaluation.Segments;
+            if (_segmentCursorEnabled && offset >= _lastMappedOffset)
+            {
+                // The previous answer is a lower bound. Stay nearby for normal
+                // sequential statements and use the original search for jumps.
+                var index = _segmentIndex;
+                var stop = index + Math.Min(4, segments.Count - index);
+                while (index < stop)
+                {
+                    var segment = segments[index];
+                    if (segment.OutputOffset + segment.Text.Length > offset) break;
+                    index++;
+                }
+                if (index < stop || index == segments.Count)
+                {
+                    _lastMappedOffset = offset;
+                    _cursorLookups++;
+                    return _segmentIndex = index;
+                }
+            }
+            else if (_lookupsBeforeOrderCheck > 0 && --_lookupsBeforeOrderCheck == 0)
+                _segmentCursorEnabled = evaluation.HasOrderedSegmentEnds(cancellationToken);
+
+            _binaryLookups++;
             var low = 0;
-            var high = evaluation.Segments.Count;
+            var high = segments.Count;
             while (low < high)
             {
                 var middle = low + (high - low) / 2;
-                var segment = evaluation.Segments[middle];
+                var segment = segments[middle];
                 if (segment.OutputOffset + segment.Text.Length <= offset) low = middle + 1;
                 else high = middle;
             }
-            return low;
+            _lastMappedOffset = offset;
+            return _segmentIndex = low;
         }
 
-        private bool ExactMappedInterval(int offset, int length)
+        private bool ExactMappedInterval(int offset, int length, int firstSegment)
         {
             var cursor = offset;
             var end = offset + length;
-            for (var index = FirstSegment(offset); index < evaluation.Segments.Count && cursor < end; index++)
+            for (var index = firstSegment; index < evaluation.Segments.Count && cursor < end; index++)
             {
                 var segment = evaluation.Segments[index];
                 var start = Math.Max(offset, segment.OutputOffset);
@@ -662,6 +1019,7 @@ public sealed partial class WmlStaticScalarProjection
 
         private static bool HasUnexpandedInvocation(string code)
         {
+            if (!code.Contains('{')) return false;
             var raw = false;
             var quoted = false;
             for (var index = 0; index < code.Length; index++)
@@ -703,8 +1061,12 @@ public sealed partial class WmlStaticScalarProjection
 
         private static bool IsCondition(string directive) => directive is
             "ifdef" or "ifndef" or "ifhave" or "ifnhave" or "ifver" or "ifnver";
-        private static bool Identifier(string value) => value.Length > 0 &&
-            value.All(character => char.IsAsciiLetterOrDigit(character) || character == '_');
+        private static bool Identifier(ReadOnlySpan<char> value)
+        {
+            foreach (var character in value)
+                if (!char.IsAsciiLetterOrDigit(character) && character != '_') return false;
+            return !value.IsEmpty;
+        }
         private readonly record struct Statement(int Offset, string Code);
     }
 }

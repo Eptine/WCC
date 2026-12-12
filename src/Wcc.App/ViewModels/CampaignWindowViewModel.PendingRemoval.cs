@@ -80,8 +80,7 @@ public partial class CampaignWindowViewModel
         lock (_campaignFieldGate)
         {
             if (IsCampaignDependencySourceRefreshing) return "Wait for the dependency source refresh before removing pending changes.";
-            if (IsCampaignFieldSaveBusy || _campaignFieldSession.IsBusy || _campaignFieldSession.Recovery is not null ||
-                _collectedSaveRecoveryPending)
+            if (IsCampaignFieldSaveBusy || _collectedSaveRecoveryPending)
                 return "Finish campaign Save or source recovery before removing a pending change.";
             if (IsSynchronizingUi || _publishingCampaignProjection || _publishingCampaignStructure || _changingCampaignStructure ||
                 _publishingCampaignCredits || _changingCampaignCredits || _changingCampaignPresets ||

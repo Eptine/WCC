@@ -12,4 +12,7 @@ internal sealed record WccCollectedSourceEditor(
     Action<string> Begin,
     Func<string, bool> Publish,
     Action<WccProjectSourceEditCandidate> RememberSelection,
-    Action End);
+    Action End)
+{
+    public Func<bool> CanPublish { get; init; } = IsCurrent;
+}

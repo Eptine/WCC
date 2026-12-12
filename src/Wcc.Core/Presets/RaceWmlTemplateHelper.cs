@@ -43,9 +43,7 @@ public static class RaceWmlTemplateHelper
         if (block is null)
             return rawText;
 
-        var editable = WmlEditableBlockParser.Parse(block, KnownKeys);
-        editable.SetKnownValue("id", newRaceId.Trim());
-        return editable.ToRawText();
+        return ReusableWmlTemplateHelper.SetCopiedField(block, KnownKeys, "id", newRaceId.Trim());
     }
 
     private static string HumanizeId(string id)

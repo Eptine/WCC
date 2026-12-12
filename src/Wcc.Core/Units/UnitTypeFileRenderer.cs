@@ -21,8 +21,9 @@ public static class UnitTypeFileRenderer
         return RenderPatchedFileCore(documents, destinationTextDomain, structuredTouchedFields);
     }
 
-    private static string RenderPatchedFileCore(IReadOnlyList<UnitTypeDocument> documents, string? destinationTextDomain,
-        IReadOnlyDictionary<UnitTypeDocument, IReadOnlySet<string>>? structuredTouchedFields)
+    public static string RenderPatchedFileCore(IReadOnlyList<UnitTypeDocument> documents, string? destinationTextDomain,
+        IReadOnlyDictionary<UnitTypeDocument, IReadOnlySet<string>>? structuredTouchedFields,
+        Func<UnitTypeDocument, string, string>? restoreSource = null)
     {
         if (documents is null) throw new ArgumentNullException(nameof(documents));
         if (documents.Count == 0) return string.Empty;
@@ -42,8 +43,9 @@ public static class UnitTypeFileRenderer
                     throw new InvalidOperationException("The scoped unit documents need disjoint spans in one exact original file.");
                 rendered.Append(original.AsSpan(cursor, document.BlockSpan.StartIndex - cursor));
                 var fields = structuredTouchedFields?.GetValueOrDefault(document);
-                rendered.Append(RenderUpdatedUnitBlockCore(document, destinationTextDomain, fields,
-                    fields is { Count: > 0 } ? rendered.ToString() : null));
+                var block = RenderUpdatedUnitBlockCore(document, destinationTextDomain, fields,
+                    fields is { Count: > 0 } ? rendered.ToString() : null);
+                rendered.Append(restoreSource?.Invoke(document, block) ?? block);
                 cursor = document.BlockSpan.EndIndexExclusive;
             }
             rendered.Append(original.AsSpan(cursor));
@@ -55,8 +57,8 @@ public static class UnitTypeFileRenderer
             {
                 Start = d.BlockSpan.StartIndex,
                 End = d.BlockSpan.EndIndexExclusive,
-                Replacement = RenderUpdatedUnitBlockCore(d, destinationTextDomain,
-                    structuredTouchedFields?.GetValueOrDefault(d))
+                Replacement = Restore(d, RenderUpdatedUnitBlockCore(d, destinationTextDomain,
+                    structuredTouchedFields?.GetValueOrDefault(d)))
             })
             .OrderByDescending(r => r.Start)
             .ToList();
@@ -70,6 +72,8 @@ public static class UnitTypeFileRenderer
         }
 
         return result;
+
+        string Restore(UnitTypeDocument doc, string block) => restoreSource?.Invoke(doc, block) ?? block;
     }
 
     public static string RenderUpdatedUnitBlock(UnitTypeDocument document)
@@ -80,6 +84,8 @@ public static class UnitTypeFileRenderer
     {
         if (document is null) throw new ArgumentNullException(nameof(document));
 
+        if (document.AdvancementDraftBlock is { } advancements)
+            document = document.WithRenderBlock(advancements.Clone());
         var scoped = destinationTextDomain is not null && structuredTouchedFields is not null
             ? UnitTypeStructuredTextDomainComposer.SelectFields(document, structuredTouchedFields) : null;
         UnitTypePatcher.Apply(document.Unit, document.EditableBlock, scoped);
@@ -89,8 +95,21 @@ public static class UnitTypeFileRenderer
 
         document.EditableBlock.RefreshClosingTagLineIndex();
         var raw = document.EditableBlock.ToRawText();
-        return destinationTextDomain is not null && scoped is not null
-            ? UnitTypeStructuredTextDomainComposer.Compose(document, raw, destinationTextDomain, scoped, renderedPrefix) : raw;
+        if (document.Unit.EditedBaseUnitId is { } baseId)
+            raw = UnitBaseUnitSource.Apply(raw, baseId, document.Unit.Id);
+        if (document.Unit.EditedRecallCost is { } recall)
+            raw = UnitRecallCostSource.Apply(raw, document.Unit.FieldStates[UnitRecallCostSource.Key], recall);
+        foreach (var (key, value) in document.Unit.GeneralFlagOverrides)
+            raw = UnitGeneralFlags.Edit(raw, document.Unit.FieldStates[key], value);
+        foreach (var ((table, key), value) in document.Unit.MovementOverrides)
+        {
+            if (!UnitMovementTables.TrySet(raw, table, key, value, out var updated, out var problem))
+                throw new InvalidOperationException(problem);
+            raw = updated;
+        }
+        if (destinationTextDomain is not null && scoped is not null)
+            raw = UnitTypeStructuredTextDomainComposer.Compose(document, raw, destinationTextDomain, scoped, renderedPrefix);
+        return document.EditableBlock.MixedLineEndingSource is { } source ? WmlLineDiff.PreserveLineEndings(source, raw) : raw;
     }
 
     private static void ReplaceGenderVariantBlocks(UnitTypeDocument document)

@@ -11,7 +11,8 @@ public enum WccSourceSavePhase
     OwnerLookup, Composition, FieldValidation, RegionValidation, RegionMasking, MaskedProjection,
     OwnerComparison, HistoryComparison, OutputComparison, ClosureIdentity, FinalCapture,
     FinalValidation, DiskRecheck, BatchWrite, CommitFreshness, NativeCommit,
-    SelectedCampaignScoping
+    SelectedCampaignScoping, RestorePlanningProjection, UnitDependencyPlanning, UnitRegistryValidation,
+    LoadedScenarioMenuCheck, LoadedPlacementReview, LoadedSettingsBindingCheck, CombinedEventPlacementReview
 }
 
 public enum WccSourceSaveCount
@@ -32,7 +33,14 @@ public enum WccSourceSaveCount
     SelectedCampaignScopeAttempts, SelectedCampaignScopeFastPaths, SelectedCampaignScopeLegacyFallbacks,
     SelectedCampaignScopeNoops, SelectedCampaignMaskProjections,
     CompactOwnerComparisonAttempts, CompactOwnerComparisonSuccesses,
-    CompactOwnerComparisonFallbacks, CompactOwnerComparisonOwnerBudgetFallbacks
+    CompactOwnerComparisonFallbacks, CompactOwnerComparisonOwnerBudgetFallbacks,
+    SelectedCampaignOwnerViews, ExactUntrackedOutputMatches, UnchangedCandidateContexts,
+    SingleRootRegionProjections, ReboundWriterBaselines, StagedWriterBaselines, StagedWriterBaselineBytes,
+    DirectPlanningViews, ReplayedWriterRoots, IdenticalWriterProjections, PrefixWriterProjections,
+    RecordedIncludePrefixes, ReusedIncludePrefixes, ReusedIncludeMembers, ReusedPreprocessorInvocations,
+    RestoredPlanningViews, ReusedPlanningOwners, UnitBlockRegionProjections, IdenticalUnitSurroundings,
+    LocalSourceReviews, UnitReferenceScopeContexts, LoadedPlacementContexts, ScopedUnitRegistryChecks, EffectiveUnitRegistryChecks,
+    LoadedDifficultyFieldContexts, LoadedSettingsContexts, PresetInsertionEvaluations, UnitCreationRegistryEvaluations
 }
 
 public sealed record WccSourceSavePhaseMeasurement(WccSourceSavePhase Phase, long Invocations, TimeSpan Duration);
@@ -68,6 +76,7 @@ public sealed class WccSourceSaveDiagnostics
     public TimeSpan Elapsed { get; }
     public IReadOnlyList<WccSourceSavePhaseMeasurement> Phases { get; }
     public IReadOnlyList<WccSourceSaveCounter> Counters { get; }
+    public string? LoadedScenarioReviewFallback { get; internal init; }
     public long ProcessAllocatedBytesDelta { get; }
     public IReadOnlyList<int> ProcessGcCollections { get; }
     public long Count(WccSourceSaveCount counter) => Counters.FirstOrDefault(item => item.Counter == counter)?.Value ?? 0;
@@ -83,6 +92,9 @@ internal sealed class WccSourceSaveDiagnosticCollector(string operationName)
     private readonly long[] _ticks = new long[Enum.GetValues<WccSourceSavePhase>().Length];
     private readonly long[] _invocations = new long[Enum.GetValues<WccSourceSavePhase>().Length];
     private readonly long[] _counters = new long[Enum.GetValues<WccSourceSaveCount>().Length];
+    private string? _loadedScenarioReviewFallback;
+
+    public void RecordLoadedScenarioFallback(string reason) => _loadedScenarioReviewFallback ??= reason;
 
     public IDisposable Measure(WccSourceSavePhase phase) => new Measurement(this, phase);
     public void Add(WccSourceSaveCount counter, long value = 1) => Interlocked.Add(ref _counters[(int)counter], value);
@@ -113,7 +125,8 @@ internal sealed class WccSourceSaveDiagnosticCollector(string operationName)
         var counters = Enum.GetValues<WccSourceSaveCount>().Select(counter =>
             new WccSourceSaveCounter(counter, Volatile.Read(ref _counters[(int)counter]))).Where(item => item.Value != 0);
         return new(operationName, resultStatus, cancelled, failed, ToDuration(elapsedTicks), phases, counters,
-            allocated, gc.Select((value, index) => Math.Max(0, value - _gc[index])));
+            allocated, gc.Select((value, index) => Math.Max(0, value - _gc[index])))
+            { LoadedScenarioReviewFallback = _loadedScenarioReviewFallback };
     }
     private static TimeSpan ToDuration(long ticks) => TimeSpan.FromSeconds(ticks / (double)Stopwatch.Frequency);
     private sealed class Measurement(WccSourceSaveDiagnosticCollector owner, WccSourceSavePhase phase) : IDisposable

@@ -57,17 +57,33 @@ public static class ScenarioLeaderEditor
     public static IReadOnlyList<WmlLineBlockSpan> FindLiteralLeaderSpans(
         WmlEditableBlock sideBlock)
     {
-        if (sideBlock is null) throw new ArgumentNullException(nameof(sideBlock));
-        var tree = WmlProjectionTreeParser.Parse(sideBlock.ToRawText());
-        var side = tree.Roots.FirstOrDefault(x =>
-            string.Equals(x.TagName, "side", StringComparison.OrdinalIgnoreCase));
-        if (side is null)
-            return [];
+        return new ScenarioChildDeclarations(sideBlock, "side", "leader").Spans();
+    }
 
-        return side.Children
-            .Where(x => string.Equals(x.TagName, "leader", StringComparison.OrdinalIgnoreCase))
-            .Select(x => new WmlLineBlockSpan("leader", x.StartLine, x.EndLineExclusive))
-            .ToArray();
+    public static void ValidateInsertion(ScenarioSideDocument side, int index) => InsertionLine(side, index);
+    public static void ValidateRemoval(ScenarioSideDocument side, int index) => Removable(side, index);
+    public static void ValidateMove(ScenarioSideDocument side, int from, int to) => MoveLocations(side, from, to);
+
+    private static int InsertionLine(ScenarioSideDocument side, int index) =>
+        new ScenarioChildDeclarations(side.EditableBlock, "side", "leader").InsertionLine(index, "unit", "village", "ai", "variables");
+
+    private static WmlProjectionNode Removable(ScenarioSideDocument side, int index)
+    {
+        if (!side.NestedLeaderDocuments[index].CanRemove)
+            throw new InvalidOperationException("Conditional leader WML cannot be removed structurally.");
+        return new ScenarioChildDeclarations(side.EditableBlock, "side", "leader").Removable(index);
+    }
+
+    private static (WmlProjectionNode Moving, int Destination)? MoveLocations(ScenarioSideDocument side, int from, int to)
+    {
+        var nested = side.NestedLeaderDocuments;
+        if (from < 0 || from >= nested.Count) throw new ArgumentOutOfRangeException(nameof(from));
+        if (to < 0 || to >= nested.Count) throw new ArgumentOutOfRangeException(nameof(to));
+        if (from == to) return null;
+        if (nested.Any(row => row.IsConditional))
+            throw new InvalidOperationException("Leader order cannot be changed while conditional [leader] blocks are present.");
+        var declarations = new ScenarioChildDeclarations(side.EditableBlock, "side", "leader");
+        return (declarations.Removable(from), declarations.InsertionLine(from < to ? to + 1 : to));
     }
 
     public static ScenarioLeaderDocument InsertNewLeader(
@@ -86,14 +102,7 @@ public static class ScenarioLeaderEditor
             GuessLeaderIndent(sideDocument));
         ScenarioLeaderPatcher.Apply(leader, editable);
 
-        var insertLine = WmlChildInsertionPlanner.GetInsertLineIndex(
-            sideDocument.EditableBlock,
-            "leader",
-            insertIndex,
-            "unit",
-            "village",
-            "ai",
-            "variables");
+        var insertLine = InsertionLine(sideDocument, insertIndex);
         WmlEditableBlockLineEditor.ReplaceLines(
             sideDocument.EditableBlock,
             insertLine,
@@ -122,15 +131,11 @@ public static class ScenarioLeaderEditor
         var nested = sideDocument.NestedLeaderDocuments;
         if (nestedIndex < 0 || nestedIndex >= nested.Count)
             throw new ArgumentOutOfRangeException(nameof(nestedIndex));
-        if (!nested[nestedIndex].CanRemove)
-            throw new InvalidOperationException("Conditional leader WML cannot be removed structurally.");
-
-        var spans = FindLiteralLeaderSpans(sideDocument.EditableBlock);
-        var span = spans[nestedIndex];
+        var target = Removable(sideDocument, nestedIndex);
         WmlEditableBlockLineEditor.ReplaceLines(
             sideDocument.EditableBlock,
-            span.StartLineIndex,
-            span.EndLineIndexExclusive,
+            target.StartLine,
+            target.EndLineExclusive,
             []);
 
         sideDocument.LeaderDocuments.Remove(nested[nestedIndex]);
@@ -144,46 +149,26 @@ public static class ScenarioLeaderEditor
     {
         if (sideDocument is null) throw new ArgumentNullException(nameof(sideDocument));
         var nested = sideDocument.NestedLeaderDocuments;
-        if (fromNestedIndex < 0 || fromNestedIndex >= nested.Count)
-            throw new ArgumentOutOfRangeException(nameof(fromNestedIndex));
-        if (toNestedIndex < 0 || toNestedIndex >= nested.Count)
-            throw new ArgumentOutOfRangeException(nameof(toNestedIndex));
-        if (fromNestedIndex == toNestedIndex)
-            return;
-        if (nested.Any(x => x.IsConditional))
-        {
-            throw new InvalidOperationException(
-                "Leader order cannot be changed while conditional [leader] blocks are present.");
-        }
-
-        var spans = FindLiteralLeaderSpans(sideDocument.EditableBlock);
-        var movingSpan = spans[fromNestedIndex];
+        // Check both ends against the unchanged source before mutating either the
+        // physical lines or the two ordered model collections.
+        if (MoveLocations(sideDocument, fromNestedIndex, toNestedIndex) is not { } locations) return;
+        var (moving, destination) = locations;
         var movingLines = sideDocument.EditableBlock.Lines
-            .Skip(movingSpan.StartLineIndex)
-            .Take(movingSpan.EndLineIndexExclusive - movingSpan.StartLineIndex)
+            .Skip(moving.StartLine)
+            .Take(moving.EndLineExclusive - moving.StartLine)
             .ToList();
         var movingDocument = nested[fromNestedIndex];
         var movingLeader = sideDocument.Side.NestedLeaders[fromNestedIndex];
 
         WmlEditableBlockLineEditor.ReplaceLines(
             sideDocument.EditableBlock,
-            movingSpan.StartLineIndex,
-            movingSpan.EndLineIndexExclusive,
+            moving.StartLine,
+            moving.EndLineExclusive,
             []);
         sideDocument.LeaderDocuments.Remove(movingDocument);
         sideDocument.Side.NestedLeaders.RemoveAt(fromNestedIndex);
 
-        var spansAfterRemoval = FindLiteralLeaderSpans(sideDocument.EditableBlock);
-        var insertLine = toNestedIndex >= spansAfterRemoval.Count
-            ? WmlChildInsertionPlanner.GetInsertLineIndex(
-                sideDocument.EditableBlock,
-                "leader",
-                spansAfterRemoval.Count,
-                "unit",
-                "village",
-                "ai",
-                "variables")
-            : spansAfterRemoval[toNestedIndex].StartLineIndex;
+        var insertLine = destination >= moving.EndLineExclusive ? destination - movingLines.Count : destination;
         WmlEditableBlockLineEditor.ReplaceLines(
             sideDocument.EditableBlock,
             insertLine,

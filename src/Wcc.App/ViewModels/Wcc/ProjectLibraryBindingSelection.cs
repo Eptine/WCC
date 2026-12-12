@@ -17,6 +17,9 @@ public sealed record CatalogPickerSelection(
     WccPackageId? LibraryPackageId,
     CatalogPickerEmissionKind EmissionKind = CatalogPickerEmissionKind.Default)
 {
+    internal static StringComparer ValueComparer(CatalogPickerEmissionKind kind) =>
+        kind == CatalogPickerEmissionKind.MacroInvocation ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
+
     public WccSourceFileId? LibrarySourceFileId { get; init; }
     public WccPackageRevisionId? LibraryPackageRevisionId { get; init; }
     public string? LibraryContentHash { get; init; }

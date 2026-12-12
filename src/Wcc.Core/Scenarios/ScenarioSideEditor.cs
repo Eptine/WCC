@@ -10,16 +10,23 @@ public static class ScenarioSideEditor
     public static IReadOnlyList<WmlLineBlockSpan> FindLiteralSideSpans(
         WmlEditableBlock scenarioBlock)
     {
-        if (scenarioBlock is null) throw new ArgumentNullException(nameof(scenarioBlock));
-        var tree = WmlProjectionTreeParser.Parse(scenarioBlock.ToRawText());
-        var scenario = tree.Roots.FirstOrDefault(x =>
-            string.Equals(x.TagName, "scenario", StringComparison.OrdinalIgnoreCase));
-        if (scenario is null)
-            return [];
-        return scenario.Children
-            .Where(x => string.Equals(x.TagName, "side", StringComparison.OrdinalIgnoreCase))
-            .Select(x => new WmlLineBlockSpan("side", x.StartLine, x.EndLineExclusive))
-            .ToArray();
+        return new ScenarioChildDeclarations(scenarioBlock, "scenario", "side").Spans();
+    }
+
+    internal static IReadOnlyList<WmlProjectionNode> FindSideNodes(WmlEditableBlock block) =>
+        new ScenarioChildDeclarations(block, "scenario", "side").Nodes;
+
+    public static void ValidateInsertion(ScenarioDocument document, int index) => InsertionLine(document, index);
+    public static void ValidateRemoval(ScenarioDocument document, int index) => Removable(document, index);
+
+    private static int InsertionLine(ScenarioDocument document, int index) =>
+        new ScenarioChildDeclarations(document.EditableBlock, "scenario", "side").InsertionLine(index, "event");
+
+    private static WmlProjectionNode Removable(ScenarioDocument document, int index)
+    {
+        if (document.SideDocuments[index].IsConditional)
+            throw new InvalidOperationException("Conditional [side] source cannot be removed structurally.");
+        return new ScenarioChildDeclarations(document.EditableBlock, "scenario", "side").Removable(index);
     }
 
     public static ScenarioSideRawValidationResult ValidateRawSide(string rawWml)
@@ -82,6 +89,7 @@ public static class ScenarioSideEditor
         if (insertIndex < 0 || insertIndex > scenarioDocument.SideDocuments.Count)
             throw new ArgumentOutOfRangeException(nameof(insertIndex));
 
+        int insertLineIndex = InsertionLine(scenarioDocument, insertIndex);
         var nextSideNumber =
             scenarioDocument.Scenario.Sides.Count == 0
                 ? 1
@@ -119,8 +127,6 @@ public static class ScenarioSideEditor
         foreach (var leader in initialNestedLeaders)
             ScenarioLeaderEditor.InsertNewLeader(newDoc, newDoc.NestedLeaderDocuments.Count, leader);
 
-        int insertLineIndex = GetSideInsertLineIndex(scenarioDocument, insertIndex);
-
         InsertLines(scenarioDocument.EditableBlock, insertLineIndex, editable.Lines);
 
         scenarioDocument.SideDocuments.Insert(insertIndex, newDoc);
@@ -134,16 +140,12 @@ public static class ScenarioSideEditor
         if (scenarioDocument is null) throw new ArgumentNullException(nameof(scenarioDocument));
         if (index < 0 || index >= scenarioDocument.SideDocuments.Count)
             throw new ArgumentOutOfRangeException(nameof(index));
-        if (scenarioDocument.SideDocuments[index].IsConditional)
-            throw new InvalidOperationException("Conditional [side] source cannot be removed structurally.");
-
-        var currentSpans = FindLiteralSideSpans(scenarioDocument.EditableBlock);
-        var span = currentSpans[index];
+        var target = Removable(scenarioDocument, index);
 
         RemoveLines(
             scenarioDocument.EditableBlock,
-            span.StartLineIndex,
-            span.EndLineIndexExclusive - span.StartLineIndex);
+            target.StartLine,
+            target.EndLineExclusive - target.StartLine);
 
         scenarioDocument.SideDocuments.RemoveAt(index);
         scenarioDocument.Scenario.Sides.RemoveAt(index);
@@ -172,35 +174,6 @@ public static class ScenarioSideEditor
 
         var scenarioOpenLine = scenarioDocument.EditableBlock.Lines[scenarioDocument.EditableBlock.OpeningTagLineIndex];
         return TakeLeadingWhitespace(scenarioOpenLine) + "    ";
-    }
-
-    private static int GetSideInsertLineIndex(ScenarioDocument document, int insertIndex)
-    {
-        var spans = FindLiteralSideSpans(document.EditableBlock);
-        if (insertIndex < spans.Count)
-        {
-            var span = spans[insertIndex];
-            return WmlPreprocessorScanner.FindEnclosingDirectChildRegion(
-                       document.EditableBlock,
-                       span.StartLineIndex)?.StartLineIndex ?? span.StartLineIndex;
-        }
-        if (spans.Count > 0)
-        {
-            var span = spans[^1];
-            return WmlPreprocessorScanner.FindEnclosingDirectChildRegion(
-                       document.EditableBlock,
-                       span.StartLineIndex)?.EndLineIndexExclusive ?? span.EndLineIndexExclusive;
-        }
-        var events = ScenarioEventEditor.FindDirectEventSpans(document);
-        if (events.Count > 0)
-        {
-            var first = events[0];
-            return WmlPreprocessorScanner.FindEnclosingDirectChildRegion(
-                       document.EditableBlock,
-                       first.StartLineIndex)?.StartLineIndex ?? first.StartLineIndex;
-        }
-        document.EditableBlock.RefreshClosingTagLineIndex();
-        return document.EditableBlock.ClosingTagLineIndex;
     }
 
     private static void InsertLines(WmlEditableBlock block, int insertIndex, List<string> linesToInsert)

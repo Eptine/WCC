@@ -30,7 +30,7 @@ public sealed partial class WccTextAtomicReplacer
         if (handle.IsInvalid) return Marshal.GetLastWin32Error();
         var observed = CaptureRawFile(handle);
         if (observed.Identity != original.SourceIdentity || observed.NumberOfLinks != 1
-            || observed.Bytes.LongLength != original.RawByteLength || HashBytes(observed.Bytes) != original.RawByteSha256)
+            || observed.Length != original.RawByteLength || observed.Hash != original.RawByteSha256)
             throw new IOException("The deletion source no longer matches its reviewed identity and bytes.");
         stage.Lease.VerifyCurrentRoute();
         var disposition = new FileDispositionInformation { DeleteFile = 1 };

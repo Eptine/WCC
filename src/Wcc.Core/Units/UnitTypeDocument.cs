@@ -11,6 +11,21 @@ public sealed class UnitTypeDocument
     public required WmlBlockSpan BlockSpan { get; init; }
     public required WmlEditableBlock EditableBlock { get; init; }
     public required UnitType Unit { get; init; }
+    // AMLA edits change direct child source without replacing live attack, image or field drafts.
+    public WmlEditableBlock? AdvancementDraftBlock { get; set; }
+
+    internal UnitTypeDocument WithRenderBlock(WmlEditableBlock block)
+    {
+        var copy = new UnitTypeDocument
+        {
+            InternalId = InternalId, OriginalText = OriginalText, BlockSpan = BlockSpan,
+            EditableBlock = block, Unit = Unit
+        };
+        copy.AttackDocuments.AddRange(AttackDocuments);
+        copy.AnimationDocuments.AddRange(AnimationDocuments);
+        copy.GenderVariantDocuments.AddRange(GenderVariantDocuments);
+        return copy;
+    }
 
     public List<AttackDocument> AttackDocuments { get; } = new();
     public List<WccAssetReference> AssetReferences { get; } = new();

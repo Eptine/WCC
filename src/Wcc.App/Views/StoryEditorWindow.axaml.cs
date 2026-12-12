@@ -207,7 +207,7 @@ public partial class StoryEditorWindow : Window
             ToolTip.SetTip(upload, "Choose an audio file to copy into this campaign when saved"); row.Children.Add(upload);
             audio.Children.Add(row);
         }
-        audio.Children.Add(new TextBlock { Text = "Core audio stays linked. WCC or uploaded audio is copied when the scenario is saved. Timed playback is planned after v0.1.",
+        audio.Children.Add(new TextBlock { Text = "Core audio stays linked. Saving the scenario copies audio from WCC or an uploaded file.",
             Opacity = 0.7, TextWrapping = TextWrapping.Wrap });
     }
     private async void PickAudio(StoryPartVm part, StoryFieldVm field)

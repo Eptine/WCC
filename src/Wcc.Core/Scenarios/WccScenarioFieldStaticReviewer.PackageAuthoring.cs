@@ -18,7 +18,7 @@ internal static partial class WccScenarioFieldStaticReviewer
 
     private static async Task<WccProjectPreparedReview> ReviewManagedPackageAsync(
         IReadOnlyList<WccScenarioFieldEditSessionState> states, IReadOnlyList<WccProjectSourceEditRequest> requests,
-        CancellationToken cancellationToken, WccSourceSaveDiagnosticCollector? diagnostics)
+        CancellationToken cancellationToken, WccSourceSaveDiagnosticCollector? diagnostics, IProgress<string>? progress)
     {
         if (states.Count != 1 || requests.Count != 1 || !IsManagedPackageOnly(requests[0]))
             throw new InvalidOperationException("Save other pending edits before changing package dependencies or chapters.");
@@ -31,12 +31,14 @@ internal static partial class WccScenarioFieldStaticReviewer
         var snapshot = ManagedPackageSnapshot(state, edit);
         var capture = await CaptureManagedPackageAsync(state, snapshot, [], [], cancellationToken, diagnostics).ConfigureAwait(false);
         if (CheckCapture(state, capture) is { } captureProblem) throw new InvalidOperationException(captureProblem);
+        progress?.Report("Checking original source — campaign menu…");
         var catalog = WccCampaignEntryCatalog.Project(capture, state.Plan, cancellationToken);
         var selected = state.EntryReview is { } intent ? catalog.Entries.SingleOrDefault(entry => entry.Identity == intent.SelectedEntryIdentity)
             : catalog.Entries.SingleOrDefault(entry => entry.Plan?.CampaignDefine == oldPlan.CampaignDefine);
         if (!catalog.Menu.IsComplete || selected is not { IsContextComplete: true })
             throw new InvalidOperationException("The selected campaign menu and its declared contexts must be complete before package authoring.");
         var local = capture.Sources.Where(source => source.IsAuthored && Contains(state.ProjectRootPath, source.Path)).ToArray();
+        progress?.Report("Composing the proposed package changes…");
         var fresh = edit.Rebuild(local);
         RequireSameManagedPackageEdit(edit, fresh);
         if (fresh.Chapter is { } freshChapter && WccCampaignChapterAuthoringPlanner.VerifyUploadFreshness(freshChapter) is { } uploadProblem)
@@ -60,6 +62,7 @@ internal static partial class WccScenarioFieldStaticReviewer
             files.Select(file => file.Candidate.CandidateSource).ToArray(), fresh.SourceCreates, binaries,
             directories.Select(path => new WccCapturedDirectoryCandidate(path)).ToArray(),
             fresh.SourceDeletes.Select(source => source.Path).Concat(fresh.BinaryDeletes.Select(file => file.Path)).ToArray());
+        progress?.Report("Checking proposed changes — campaign menu…");
         var proposedCatalog = WccCampaignEntryCatalog.Project(proposed, state.Plan, cancellationToken);
         if (!proposedCatalog.Menu.IsComplete)
             throw new InvalidOperationException("The proposed dependency or chapter loading code leaves an unresolved or malformed campaign menu.");
@@ -81,23 +84,25 @@ internal static partial class WccScenarioFieldStaticReviewer
             var entry = candidates[0];
             foreach (var context in entry.Plan!.Contexts)
             {
+                progress?.Report($"Checking proposed changes — {entry.Name}, {context.DisplayName}…");
                 cancellationToken.ThrowIfCancellationRequested();
-                RequireComplete(EvaluateWithDiagnostics(proposed, context, entry.Plan, environment!, null, cancellationToken, diagnostics),
+                RequireComplete(EvaluateCapturedCandidate(proposed, context, entry.Plan, environment!, cancellationToken, diagnostics),
                     context, "Proposed package loading code");
             }
         }
         if (proposedCatalog.Entries.Count == 0)
             throw new InvalidOperationException("Keep at least one selectable campaign in the package.");
         var closure = ClosureIdentity(capture);
+        progress?.Report("Rechecking campaign sources on disk…");
         var final = await CaptureManagedPackageAsync(state, snapshot, [], [], cancellationToken, diagnostics).ConfigureAwait(false);
         var finalProblem = CheckCapture(state, final);
         if (finalProblem is not null || ClosureIdentity(final) != closure)
             throw new InvalidOperationException(finalProblem ?? "The package source closure changed during review.");
-        return new(new WccProjectSourceEditCandidate(files.Select(file => new WccProjectSourceFileCandidate(
+        return WithWriterInputs(new(new WccProjectSourceEditCandidate(files.Select(file => new WccProjectSourceFileCandidate(
                 file.Candidate.Source, file.Candidate.CandidateSource, file.Candidate.Patches)))
             { SourceCreates = fresh.SourceCreates, SourceDeletes = fresh.SourceDeletes, BinaryCreates = fresh.BinaryDestinations.Creates,
                 BinaryReuses = fresh.BinaryDestinations.Reuses, BinaryDeletes = fresh.BinaryDeletes, DirectoryCreates = directories, DirectoryRemovals = fresh.DirectoryRemovals }, files, closure, [ScopeIdentity(state)])
-        { PackageEdit = fresh, PackageSnapshot = snapshot };
+        { PackageEdit = fresh, PackageSnapshot = snapshot }, capture, cancellationToken, proposed);
     }
 
     private static async Task<string?> VerifyManagedPackageAsync(IReadOnlyList<WccScenarioFieldEditSessionState> states,

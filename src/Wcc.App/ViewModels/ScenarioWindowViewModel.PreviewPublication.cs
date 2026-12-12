@@ -98,33 +98,31 @@ public partial class ScenarioWindowViewModel
 
     // The shell refreshes the package index before the saved-source preview is
     // published. A standalone editor needs no host hook and refreshes directly.
-    public Func<Task>? SourceLibraryRefreshAsync { get; set; }
-
-    private async Task PublishSavedScenarioSourceAsync(ScenarioFileAsset asset, string text,
-        int scenarioIndex, int sideIndex, string status)
+    private Func<Task>? _sourceLibraryRefresh;
+    public Func<Task>? SourceLibraryRefreshAsync
     {
-        var refreshHost = SourceLibraryRefreshAsync;
-        SavedSourcePreviewDeferral? saved = null;
-        using (DeferPreviewRefresh())
+        get => _sourceLibraryRefresh;
+        set
         {
-            ReloadSavedScenarioSource(asset, text, scenarioIndex, sideIndex);
-            if (refreshHost is not null)
-                _savedSourcePreviewDeferral = saved = new SavedSourcePreviewDeferral(this);
-            Status = status;
+            _sourceLibraryRefresh = value;
+            // A replacement host hook owns its complete refresh policy.
+            CommittedSourceLibraryRefreshAsync = null;
         }
-        using (saved)
-        {
-            ScenarioSourceSaved?.Invoke(this, EventArgs.Empty);
-            if (refreshHost is null) return;
-            try
-            {
-                await refreshHost();
-            }
-            catch (Exception exception)
-            {
-                if (saved!.IsCurrent)
-                    Status = "The field change was saved, but the package index could not refresh: " + exception.Message;
-            }
-        }
+    }
+    public Func<WccCommittedSourceChangeSet, Task>? CommittedSourceLibraryRefreshAsync { get; set; }
+
+    internal Task RefreshSourceLibraryAfterCommitAsync(WccCommittedSourceChangeSet? changes) =>
+        changes is not null && CommittedSourceLibraryRefreshAsync is { } committed
+            ? committed(changes) : SourceLibraryRefreshAsync?.Invoke() ?? Task.CompletedTask;
+
+    internal Func<Func<WccCommittedSourceChangeSet?, Task>>? CaptureHostedFieldRefresh { get; set; }
+
+    private Func<WccCommittedSourceChangeSet?, Task>? CaptureSavedFieldRefresh()
+    {
+        if (CaptureHostedFieldRefresh is { } hosted) return hosted();
+        var committed = CommittedSourceLibraryRefreshAsync;
+        var broad = SourceLibraryRefreshAsync;
+        if (committed is null && broad is null) return null;
+        return changes => changes is not null && committed is not null ? committed(changes) : broad?.Invoke() ?? Task.CompletedTask;
     }
 }

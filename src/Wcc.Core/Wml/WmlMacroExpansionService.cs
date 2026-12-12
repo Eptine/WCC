@@ -228,12 +228,13 @@ public sealed partial class WmlMacroExpansionService : IWmlMacroExpansionService
         var definitions = localDefinitions?.ToArray();
         var result = new List<WmlMacroInvocationExpansion>();
         var depth = 0;
+        var closingDepth = new WmlClosingLineDepth();
         for (var lineIndex = 0; lineIndex < owner.Lines.Count; lineIndex++)
         {
             var rawLine = owner.Lines[lineIndex];
-            var trimmed = rawLine.Trim();
+            var trimmed = WmlInlineCommentSplitter.Split(rawLine).Value.Trim();
             if (IsClosingTag(trimmed))
-                depth = Math.Max(0, depth - 1);
+                depth = closingDepth.AfterClose(trimmed, owner.Lines, lineIndex, depth);
 
             if (depth == 1 &&
                 TryReadWholeInvocation(

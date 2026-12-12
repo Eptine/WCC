@@ -61,11 +61,7 @@ public static class ReusableWmlTemplateHelper
         if (block is null)
             return rawText;
 
-        var editable = WmlEditableBlockParser.Parse(
-            block,
-            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "id" });
-        editable.SetKnownValue("id", newId.Trim());
-        return editable.ToRawText();
+        return SetCopiedField(block, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "id" }, "id", newId.Trim());
     }
 
     public static string ReplaceItemName(string rawText, string newName)
@@ -75,11 +71,30 @@ public static class ReusableWmlTemplateHelper
         if (block is null)
             return rawText;
 
-        var editable = WmlEditableBlockParser.Parse(
-            block,
-            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "name" });
-        editable.SetKnownValue("name", $"_ \"{Humanize(newName)}\"");
-        return editable.ToRawText();
+        return SetCopiedField(block, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "name" }, "name", $"_ \"{Humanize(newName)}\"");
+    }
+
+    internal static string SetCopiedField(WmlBlock block, ISet<string> knownKeys, string key, string value)
+    {
+        var editable = WmlEditableBlockParser.Parse(block, knownKeys);
+        if (!editable.Known.ContainsKey(key) && WmlAllBlockScanner.MayContainCompactClosers(editable.Lines[editable.ClosingTagLineIndex]))
+        {
+            // A copied template can append a field between a child's closer and
+            // the template's own closer. Only the new copy receives these lines.
+            var structure = WmlAuthoredStructureScanner.Scan(block.RawText);
+            if (WmlProjectionTreeParser.ParseAuthored(block.RawText, structure).Roots is not [{ ClosingTagStartColumn: { } column } root] ||
+                !root.TagName.Equals(block.TagName, StringComparison.OrdinalIgnoreCase) ||
+                root.EndLineExclusive - 1 != editable.ClosingTagLineIndex || root.EndLineExclusive < 2) return block.RawText;
+            var previous = structure.Lines[root.EndLineExclusive - 2];
+            var newline = block.RawText[previous.ContentEndOffset..previous.EndOffsetExclusive];
+            var opening = editable.Lines[root.StartLine];
+            var indent = opening[..(opening.Length - opening.TrimStart().Length)];
+            var keyIndent = editable.Known.Values.FirstOrDefault()?.LeadingWhitespace ?? editable.DefaultNewKeyIndent;
+            var offset = structure.Lines[root.EndLineExclusive - 1].StartOffset + column;
+            return block.RawText.Insert(offset, newline + keyIndent + key + "=" + value + newline + indent);
+        }
+        editable.SetKnownValue(key, value);
+        return WmlLineDiff.PreserveLineEndings(block.RawText, editable.ToRawText());
     }
 
     private static string Humanize(string value)

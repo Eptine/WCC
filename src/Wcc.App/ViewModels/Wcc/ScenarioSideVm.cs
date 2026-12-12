@@ -55,7 +55,9 @@ public sealed class ScenarioSideVm : ViewModelBase
         get
         {
             var number = DisplayNumber;
-            var label = number is null ? "Side (number unresolved)" : $"Side {number}";
+            var label = number is not null ? $"Side {number}" :
+                AuthoredDocument?.Side.SideNumber is { } authored ? $"Authored side {authored} (effective number unresolved)" :
+                "Side (number unresolved)";
             return IsGenerated ? $"{label} · {(EffectiveOwner?.OpeningExpansionStack.Count > 0 ? "macro" : "included")}" :
                 Document.IsConditional ? $"{label} · conditional" : label;
         }

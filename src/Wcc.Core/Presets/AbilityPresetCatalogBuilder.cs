@@ -8,10 +8,20 @@ public static class AbilityPresetCatalogBuilder
     {
         if (catalog is null) throw new ArgumentNullException(nameof(catalog));
         if (registry is null) throw new ArgumentNullException(nameof(registry));
+        RebuildFromMacroRegistry(catalog, registry, WccMacroCatalogBuilder.Build(registry));
+    }
+
+    /// <summary>Consumes one fresh classification of the same registry during a publication.</summary>
+    public static void RebuildFromMacroRegistry(AbilityPresetCatalog catalog, WccMacroRegistry registry,
+        IReadOnlyList<WccMacroCatalogEntry> classifiedMacros)
+    {
+        if (catalog is null) throw new ArgumentNullException(nameof(catalog));
+        if (registry is null) throw new ArgumentNullException(nameof(registry));
+        if (classifiedMacros is null) throw new ArgumentNullException(nameof(classifiedMacros));
 
         catalog.Clear();
 
-        foreach (var macro in WccMacroCatalogBuilder.Build(registry)
+        foreach (var macro in classifiedMacros
                      .Where(x => x.PurposeKind == WccMacroPurposeKind.Ability && x.IsPickerEligible)
                      .OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase))
         {

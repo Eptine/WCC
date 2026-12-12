@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Text;
+using Wcc.Core.Instrumentation;
 using Wcc.Core.Wml;
 
 namespace Wcc.Core.Units;
@@ -12,27 +13,45 @@ public sealed record WccUnitTypeEffectiveField(string Key, string? ValueText, bo
 /// <summary>An effective child and its optional authored counterpart in the selected unit.</summary>
 public sealed class WccUnitTypeEffectiveNode
 {
+    private readonly WmlStaticScalarOwner? _boundOwner;
+    internal WccUnitBaseDisplayCache.Shape? BoundShape { get; }
+    private IReadOnlyDictionary<string, WccUnitTypeEffectiveField>? _fields;
+    private IReadOnlyList<WccUnitTypeEffectiveNode>? _children;
+
+    internal WccUnitTypeEffectiveNode(WmlStaticScalarOwner current, WccUnitBaseDisplayCache.Shape shape)
+    {
+        TagName = current.TagName;
+        IsStructureKnown = true;
+        _boundOwner = current;
+        BoundShape = shape;
+    }
+
     internal WccUnitTypeEffectiveNode(string tagName, WmlStaticScalarOwner? localOwner,
         IDictionary<string, WccUnitTypeEffectiveField> fields, IEnumerable<WccUnitTypeEffectiveNode> children,
         bool structureKnown)
     {
         TagName = tagName;
         LocalOwner = localOwner;
-        Fields = new ReadOnlyDictionary<string, WccUnitTypeEffectiveField>(
+        _fields = new ReadOnlyDictionary<string, WccUnitTypeEffectiveField>(
             new Dictionary<string, WccUnitTypeEffectiveField>(fields, StringComparer.Ordinal));
-        Children = Array.AsReadOnly(children.ToArray());
+        _children = Array.AsReadOnly(children.ToArray());
         IsStructureKnown = structureKnown;
     }
     public string TagName { get; }
     public WmlStaticScalarOwner? LocalOwner { get; }
-    public IReadOnlyDictionary<string, WccUnitTypeEffectiveField> Fields { get; }
-    public IReadOnlyList<WccUnitTypeEffectiveNode> Children { get; }
+    public IReadOnlyDictionary<string, WccUnitTypeEffectiveField> Fields => _fields ??
+        LazyInitializer.EnsureInitialized(ref _fields, () => new ReadOnlyDictionary<string, WccUnitTypeEffectiveField>(
+            _boundOwner!.Fields.ToDictionary(pair => pair.Key, pair => new WccUnitTypeEffectiveField(pair.Key,
+                pair.Value.ValueText, true, true, _boundOwner, pair.Value.Origins), StringComparer.Ordinal)));
+    public IReadOnlyList<WccUnitTypeEffectiveNode> Children => _children ??
+        LazyInitializer.EnsureInitialized(ref _children, () => Array.AsReadOnly(_boundOwner!.DirectChildren
+            .Select((child, i) => new WccUnitTypeEffectiveNode(child, BoundShape!.Children[i])).ToArray()));
     public bool IsStructureKnown { get; }
     public string? GetKnownValue(string key) => Fields.TryGetValue(key, out var field) && field.IsKnown ? field.ValueText : null;
 }
 
 /// <summary>Display-only inheritance over the exact captured registry; never changes a save model.</summary>
-public sealed class WccUnitTypeEffectiveDisplay
+public sealed partial class WccUnitTypeEffectiveDisplay
 {
     private WccUnitTypeEffectiveDisplay(WmlStaticScalarOwner selectedOwner, WccUnitTypeEffectiveNode root,
         UnitTypeDocument preview, IEnumerable<string> diagnostics)
@@ -51,6 +70,7 @@ public sealed class WccUnitTypeEffectiveDisplay
     public bool IsComplete { get; }
     /// <summary>The selected base-unit chain resolved exactly, independent of unrelated child-field diagnostics.</summary>
     public bool HasResolvedInheritance { get; private init; }
+    public WccUnitTypeEffectiveNode? BaseRoot { get; private init; }
     public string? EffectiveRace => WmlResourceValueTextDecoder.TryDecode(Root.GetKnownValue("race"), out var race, out _) ? race : null;
 
     public static WccUnitTypeEffectiveDisplay Create(WmlStaticEvaluationResult evaluation,
@@ -82,21 +102,26 @@ public sealed class WccUnitTypeEffectiveDisplay
 
     private static WccUnitTypeEffectiveDisplay CreateCore(WmlStaticEvaluationResult evaluation,
         WmlStaticScalarProjection projection, WmlStaticScalarOwner selectedOwner,
-        WmlUnitReferenceProjection? registry, CancellationToken cancellationToken, bool scalarOnly = false)
+        WmlUnitReferenceProjection? registry, CancellationToken cancellationToken, bool scalarOnly = false,
+        ScalarQuerySession? scalarQueries = null, WccUnitBaseDisplayCache? baseCache = null)
     {
+        using var measurement = WccResolverPerformance.Measure("display.inheritance", scalarOnly ? "scalar" : "full");
         ArgumentNullException.ThrowIfNull(evaluation);
         ArgumentNullException.ThrowIfNull(projection);
         ArgumentNullException.ThrowIfNull(selectedOwner);
-        if (!ReferenceEquals(projection.SourceEvaluation, evaluation) || !projection.Owners.Contains(selectedOwner) || selectedOwner.TagName != "unit_type")
+        if (!ReferenceEquals(projection.SourceEvaluation, evaluation) ||
+            !(scalarQueries?.ContainsOwner(selectedOwner) ?? projection.Owners.Contains(selectedOwner)) || selectedOwner.TagName != "unit_type")
             throw new ArgumentException("Select a unit type from this exact evaluation and scalar projection.", nameof(selectedOwner));
         cancellationToken.ThrowIfCancellationRequested();
         if (registry is not null && (!ReferenceEquals(registry.SourceEvaluation, evaluation) ||
             !ReferenceEquals(registry.SourceProjection, projection)))
             throw new ArgumentException("Use a unit registry from this exact scalar projection.", nameof(registry));
-        var builder = new Builder(evaluation, projection, selectedOwner, registry, cancellationToken, scalarOnly);
+        var builder = new Builder(evaluation, projection, selectedOwner, registry, cancellationToken, scalarOnly, scalarQueries, baseCache);
         var root = builder.Resolve(selectedOwner, []);
-        return new(selectedOwner, root, UnitTypeImporter.ImportSingleUnitFromRawText(Render(root)), builder.Diagnostics)
-            { HasResolvedInheritance = builder.HasResolvedInheritance };
+        var display = new WccUnitTypeEffectiveDisplay(selectedOwner, root, UnitTypeImporter.ImportSingleUnitFromRawText(Render(root)), builder.Diagnostics)
+            { HasResolvedInheritance = builder.HasResolvedInheritance, BaseRoot = builder.BaseRoot, _presetRegistry = scalarOnly ? null : PresetRegistry.For(projection) };
+        if (!scalarOnly) display.ObserveGeneratedAdvancements(evaluation, projection, registry);
+        return display;
     }
 
     /// <summary>Normalized effective WML for previews only; it has no authored source identity.</summary>
@@ -107,6 +132,7 @@ public sealed class WccUnitTypeEffectiveDisplay
         return text.ToString();
         void Append(WccUnitTypeEffectiveNode current, int depth)
         {
+            if (current.BoundShape is { } inherited) { inherited.Append(text, depth); return; }
             var indent = new string(' ', depth * 4);
             text.Append(indent).Append('[').Append(current.TagName).AppendLine("]");
             foreach (var field in current.Fields.Values.Where(field => field.IsKnown && field.ValueText is not null)
@@ -119,7 +145,7 @@ public sealed class WccUnitTypeEffectiveDisplay
 
     private sealed class Builder(WmlStaticEvaluationResult evaluation, WmlStaticScalarProjection projection,
         WmlStaticScalarOwner selected, WmlUnitReferenceProjection? registry, CancellationToken cancellationToken,
-        bool scalarOnly)
+        bool scalarOnly, ScalarQuerySession? scalarQueries = null, WccUnitBaseDisplayCache? baseCache = null)
     {
         private WmlUnitReferenceProjection? _registry = registry;
         private WmlUnitReferenceProjection Registry =>
@@ -127,34 +153,77 @@ public sealed class WccUnitTypeEffectiveDisplay
         private int _nodes;
         public List<string> Diagnostics { get; } = [];
         public bool HasResolvedInheritance { get; private set; } = true;
+        public WccUnitTypeEffectiveNode? BaseRoot { get; private set; }
 
-        public WccUnitTypeEffectiveNode Resolve(WmlStaticScalarOwner owner, HashSet<WmlStaticScalarOwner> path)
+        public WccUnitTypeEffectiveNode Resolve(WmlStaticScalarOwner owner, HashSet<WmlStaticScalarOwner> path) =>
+            Resolve(owner, path, out _);
+
+        private WccUnitTypeEffectiveNode Resolve(WmlStaticScalarOwner owner, HashSet<WmlStaticScalarOwner> path,
+            out int inheritanceDepth)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (path.Count >= 64) throw new InvalidOperationException("The base-unit inheritance depth limit was reached.");
+            inheritanceDepth = 1;
+            if (scalarOnly && scalarQueries is not null && scalarQueries.TryGet(owner, out var retained))
+            {
+                WccResolverPerformance.Count("display.scalar-cache-hits");
+                if (path.Count + retained.Depth > 64)
+                    throw new InvalidOperationException("The base-unit inheritance depth limit was reached.");
+                inheritanceDepth = retained.Depth;
+                Diagnostics.AddRange(retained.Diagnostics);
+                return new(retained.Root.TagName, IsSelected(owner) ? owner : null,
+                    retained.Root.Fields.ToDictionary(pair => pair.Key,
+                        pair => pair.Value with { IsInherited = !IsSelected(pair.Value.DefiningOwner) }, StringComparer.Ordinal),
+                    [], retained.Root.IsStructureKnown);
+            }
+            var diagnosticStart = Diagnostics.Count;
+            var terminalBase = !scalarOnly && baseCache is not null && path.Count > 0 &&
+                !owner.DirectChildren.Any(child => child.TagName == "base_unit");
+            if (terminalBase && baseCache!.Bind(owner, cancellationToken) is { } bound)
+            {
+                _nodes += bound.BoundShape!.NodeCount - 1;
+                CheckLimit(0);
+                WccResolverPerformance.Count("display.base-subtree.reused");
+                return bound;
+            }
             var local = FromOwner(owner, 0);
             if (!path.Add(owner))
             { HasResolvedInheritance = false; Diagnostics.Add("Base-unit inheritance contains a cycle; inherited values are unavailable."); return local; }
             try
             {
                 var bases = owner.DirectChildren.Where(child => child.TagName == "base_unit").ToArray();
-                if (bases.Length == 0) return local;
+                if (bases.Length == 0)
+                {
+                    if (terminalBase && Diagnostics.Count == diagnosticStart)
+                    {
+                        baseCache!.Remember(owner, cancellationToken);
+                        WccResolverPerformance.Count("display.base-subtree.built");
+                    }
+                    if (scalarOnly && HasResolvedInheritance)
+                        scalarQueries?.Remember(owner, local, Diagnostics.Skip(diagnosticStart), inheritanceDepth);
+                    return local;
+                }
                 // Engine optional_child reads the first active base-unit tag.
                 if (bases.Length > 1) Diagnostics.Add("Several [base_unit] tags are present; the engine uses the first active tag.");
                 if (!Registry.HasCompleteDeclaredInventory || !WmlUnitReferenceProjection.TryLiteral(bases[0].GetKnownValue("id"), out var id) || id.Length == 0)
                 { HasResolvedInheritance = false; Diagnostics.Add("The active base-unit identity or unit registry is unresolved; inherited values are unavailable."); return local; }
-                var matches = Registry.Declarations.Where(entry => entry.Id == id).ToArray();
+                var matches = scalarQueries?.FindDeclarations(id) ?? Registry.Declarations.Where(entry => entry.Id == id).ToArray();
                 if (matches.Length != 1)
                 { HasResolvedInheritance = false; Diagnostics.Add(matches.Length == 0 ? $"Base unit '{id}' is not active in this context." : $"Base unit '{id}' has several active definitions."); return local; }
                 if (path.Contains(matches[0].Owner))
                 { HasResolvedInheritance = false; Diagnostics.Add("Base-unit inheritance contains a cycle; inherited values are unavailable."); return local; }
                 var before = Diagnostics.Count;
-                var basis = Resolve(matches[0].Owner, path);
+                var basis = Resolve(matches[0].Owner, path, out var baseDepth);
+                if (!scalarOnly && IsSelected(owner) && HasResolvedInheritance) BaseRoot = basis;
+                inheritanceDepth = baseDepth + 1;
                 // A failed chain cannot donate a fabricated partial inheritance result.
                 if (Diagnostics.Skip(before).Any(message => message.Contains("inheritance contains a cycle", StringComparison.Ordinal) ||
                     message.Contains("not active", StringComparison.Ordinal) || message.Contains("several active definitions", StringComparison.Ordinal) ||
                     message.Contains("registry is unresolved", StringComparison.Ordinal))) return local;
-                return Merge(basis, local, 0);
+                var merged = Merge(basis, local, 0);
+                if (scalarOnly && HasResolvedInheritance)
+                    scalarQueries?.Remember(owner, merged, Diagnostics.Skip(diagnosticStart), inheritanceDepth);
+                return merged;
             }
             finally { path.Remove(owner); }
         }

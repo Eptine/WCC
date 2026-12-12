@@ -8,7 +8,7 @@ namespace Wcc.Core.Projects;
 /// Persists the small, portable WCC sidecar independently of WML files. Writes are atomic
 /// so a cancelled or failed update leaves the previous project metadata intact.
 /// </summary>
-public sealed class JsonWccProjectMetadataStore
+public sealed partial class JsonWccProjectMetadataStore
 {
     public const string MetadataDirectoryName = ".wcc";
     public const string MetadataFileName = "project.json";
@@ -17,18 +17,24 @@ public sealed class JsonWccProjectMetadataStore
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         WriteIndented = true,
+        AllowDuplicateProperties = false,
+        RespectNullableAnnotations = true,
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
         Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase) }
     };
 
     private readonly SemaphoreSlim _writeLock = new(1, 1);
+    private readonly Action<string, string, bool> _publish;
 
-    public JsonWccProjectMetadataStore(string projectRoot)
+    public JsonWccProjectMetadataStore(string projectRoot) : this(projectRoot, File.Move) { }
+
+    public JsonWccProjectMetadataStore(string projectRoot, Action<string, string, bool> publish)
     {
         if (string.IsNullOrWhiteSpace(projectRoot))
             throw new ArgumentException("Project root must be set.", nameof(projectRoot));
 
         ProjectRoot = Path.GetFullPath(projectRoot);
+        _publish = publish ?? throw new ArgumentNullException(nameof(publish));
     }
 
     public string ProjectRoot { get; }
@@ -39,21 +45,8 @@ public sealed class JsonWccProjectMetadataStore
         if (!File.Exists(MetadataPath))
             return new WccProjectMetadata();
 
-        await using var stream = new FileStream(
-            MetadataPath,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.Read,
-            bufferSize: 81920,
-            useAsync: true);
-        var metadata = await JsonSerializer
-            .DeserializeAsync<WccProjectMetadata>(stream, JsonOptions, cancellationToken)
-            .ConfigureAwait(false);
-        if (metadata is null)
-            throw new InvalidDataException($"Project metadata is empty: {MetadataPath}");
-
-        EnsureSupportedVersion(metadata.FormatVersion);
-        return metadata;
+        var bytes = await File.ReadAllBytesAsync(MetadataPath, cancellationToken).ConfigureAwait(false);
+        return ReadMetadata(bytes, out _);
     }
 
     public async Task<WccProjectMetadata> LoadOrCreateAsync(
@@ -62,11 +55,17 @@ public sealed class JsonWccProjectMetadataStore
         await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            EnsureDirectMetadataLocation();
             if (File.Exists(MetadataPath))
-                return await LoadAsync(cancellationToken).ConfigureAwait(false);
+                return await LoadOrUpgradeAsync(cancellationToken).ConfigureAwait(false);
 
             var metadata = new WccProjectMetadata();
-            await SaveCoreAsync(metadata, cancellationToken).ConfigureAwait(false);
+            try { await SaveCoreAsync(metadata, cancellationToken, overwrite: false).ConfigureAwait(false); }
+            catch (IOException error) when ((error.HResult & 0xffff) is 17 or 80 or 183 && File.Exists(MetadataPath))
+            {
+                // A concurrent first open may already have published the project identity.
+                return await LoadOrUpgradeAsync(cancellationToken).ConfigureAwait(false);
+            }
             return metadata;
         }
         finally
@@ -169,9 +168,7 @@ public sealed class JsonWccProjectMetadataStore
             EnsureCorePinFileIsWritable();
             var originalBytes = await File.ReadAllBytesAsync(MetadataPath, cancellationToken);
             var root = ParseMetadataObject(originalBytes);
-            var metadata = root.Deserialize<WccProjectMetadata>(JsonOptions)
-                ?? throw new InvalidDataException($"Project metadata is empty: {MetadataPath}");
-            EnsureSupportedVersion(metadata.FormatVersion);
+            var metadata = ReadMetadata(originalBytes, out _);
             if (metadata.ProjectId != expectedProjectId || !Equals(metadata.Compatibility?.CoreRevision, expectedPin))
                 throw new InvalidOperationException("The project identity or Core pin changed. Reopen the project before changing its Core pin.");
             CheckCorePinCommitFence(canCommit, cancellationToken);
@@ -221,7 +218,7 @@ public sealed class JsonWccProjectMetadataStore
                     throw new IOException("The project metadata changed before the Core pin could be saved. Reopen the project and try again.");
                 CheckCorePinCommitFence(canCommit, cancellationToken);
                 EnsureCorePinFileIsWritable();
-                File.Move(temporaryPath, MetadataPath, overwrite: true);
+                _publish(temporaryPath, MetadataPath, true);
                 return updated;
             }
             finally
@@ -307,6 +304,19 @@ public sealed class JsonWccProjectMetadataStore
         EnsureSupportedVersion(metadata.FormatVersion);
         var directory = Path.GetDirectoryName(MetadataPath)
             ?? throw new InvalidOperationException($"Could not determine directory for {MetadataPath}.");
+        if (overwrite && File.Exists(MetadataPath))
+        {
+            var original = await File.ReadAllBytesAsync(MetadataPath, cancellationToken).ConfigureAwait(false);
+            var previous = ReadMetadata(original, out _);
+            if (previous.FormatVersion > metadata.FormatVersion)
+                throw new InvalidOperationException("Project metadata has already been upgraded. Reopen the campaign.");
+            if (previous.ProjectId == metadata.ProjectId)
+            {
+                var bytes = PreserveProjectExtensions(original, previous, metadata);
+                await PublishMetadataBytesAsync(MetadataPath, bytes, true, cancellationToken, original).ConfigureAwait(false);
+                return;
+            }
+        }
         Directory.CreateDirectory(directory);
         var temporaryPath = Path.Combine(
             directory,
@@ -329,7 +339,7 @@ public sealed class JsonWccProjectMetadataStore
             }
 
             cancellationToken.ThrowIfCancellationRequested();
-            File.Move(temporaryPath, MetadataPath, overwrite);
+            _publish(temporaryPath, MetadataPath, overwrite);
         }
         finally
         {

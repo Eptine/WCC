@@ -29,6 +29,17 @@ public sealed record WccScenarioFieldRoute
     public bool CanRemove { get; init; }
     internal WccScenarioCompositeAssignment? CompositeAssignment { get; init; }
     internal int CompositeComponentIndex { get; init; } = -1;
+    internal WccLoadedScenarioScalarBinding? LoadedScalar { get; init; }
+    public bool HasLoadedScalarBinding => LoadedScalar is not null;
+    public bool RequiresDeclaredScenarioViews => LoadedScalar?.RequiresDeclaredScenarioViews == true;
+    public bool CanUseLoadedScalarOperation(WmlFieldOperation operation, WccScenarioFieldValueInputKind inputKind) =>
+        HasLoadedScalarBinding && inputKind == WccScenarioFieldValueInputKind.Literal && operation switch
+        {
+            WmlFieldOperation.Set => CanSet && Kind != WccScenarioFieldRouteKind.LocalAssignment,
+            WmlFieldOperation.Insert => RequiresDeclaredScenarioViews && CanInsert && Kind == WccScenarioFieldRouteKind.LocalAssignment,
+            WmlFieldOperation.Remove => RequiresDeclaredScenarioViews && CanRemove && Kind == WccScenarioFieldRouteKind.DirectToken,
+            _ => false
+        };
     public string Diagnostic { get; init; } = "No verified scenario-local edit route; use authored RAW source.";
 }
 

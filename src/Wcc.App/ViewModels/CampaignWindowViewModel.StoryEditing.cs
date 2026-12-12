@@ -27,7 +27,7 @@ public partial class CampaignWindowViewModel
                 { IsComplete: true, Source: { } source } projection || _campaignMenuOwner is null ||
                 _campaignFieldConfiguration is not { Snapshot: { } snapshot, RootRevision: { } root } configuration ||
                 _campaignHasRawSourceChanges ||
-                IsCampaignFieldSaveBusy || _campaignFieldSession.IsBusy || _collectedSaveRecoveryPending || _campaignFieldSession.Recovery is not null)
+                IsCampaignFieldSaveBusy || _collectedSaveRecoveryPending)
             { problem = "Story preview needs the current captured campaign menu and project source."; return null; }
             if (GetCampaignDraftBindingProblem() is { } stale)
             { problem = stale; return null; }
@@ -45,7 +45,7 @@ public partial class CampaignWindowViewModel
                     return IsCurrentCampaignBinding(binding) && ReferenceEquals(projection, _campaignProjection) &&
                         ReferenceEquals(configuration, _campaignFieldConfiguration) && IsReadOnly == readOnly &&
                         !_campaignHasRawSourceChanges && !_collectedSaveRecoveryPending &&
-                        _campaignFieldSession.Recovery is null && GetCampaignDraftBindingProblem() is null &&
+                        GetCampaignDraftBindingProblem() is null &&
                         ReferenceEquals(selectedEntry, _selectedCampaignEntry) &&
                         IsCurrentCampaignMenuSource(source) && (projection.EvaluationEntrySource ?? source).Text == GetCurrentMainSourceRawWml();
             }

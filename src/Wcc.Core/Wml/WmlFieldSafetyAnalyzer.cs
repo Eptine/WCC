@@ -76,10 +76,12 @@ public static class WmlFieldSafetyAnalyzer
         var needsUnsafeSource = fields.Values.Any(x => x.Kind == WmlTopLevelFieldKind.None);
         WmlRawEditRegion? unsafeRegion = null;
         string? unsafeRaw = null;
+        var hasRootCode = false;
         if (needsUnsafeSource)
         {
-            var unsafeLines = WmlTopLevelUnsafeCodeScanner
-                .CollectUnsafeTopLevelLines(block)
+            var rootCode = WmlTopLevelUnsafeCodeScanner.CollectUnsafeTopLevelLines(block);
+            hasRootCode = rootCode.Count != 0;
+            var unsafeLines = rootCode
                 .Where(line => !WmlKnownChildTagMacroCatalog.IsKnownChildTagOnlyInvocation(line))
                 .ToList();
             if (unsafeLines.Count > 0)
@@ -93,7 +95,7 @@ public static class WmlFieldSafetyAnalyzer
 
         return fields.ToDictionary(
             x => x.Key,
-            x => BuildState(block, x.Value, unsafeRegion, unsafeRaw),
+            x => BuildState(block, x.Value, unsafeRegion, unsafeRaw, hasRootCode),
             StringComparer.OrdinalIgnoreCase);
     }
 
@@ -101,7 +103,8 @@ public static class WmlFieldSafetyAnalyzer
         WmlEditableBlock block,
         WmlTopLevelFieldAnalysis field,
         WmlRawEditRegion? unsafeRegion,
-        string? unsafeRaw)
+        string? unsafeRaw,
+        bool hasRootCode)
     {
         var key = field.Key;
 
@@ -132,22 +135,23 @@ public static class WmlFieldSafetyAnalyzer
                 Key = key,
                 Kind = WmlFieldSafetyKind.ConditionalOrMultipleReadOnly,
                 PlainValue = null,
-                Reason = $"{key} is conditional or occurs multiple times; preserved read-only in v0.1.",
+                Reason = $"{key} is conditional or occurs multiple times. Inspect its source in the WML editor.",
                 RawCodePreview = raw,
                 RawEditRegion = region
             };
         }
 
         // No direct top-level key found. If the block also contains top-level macro /
-        // preprocessor code, be conservative and do not synthesize the field in v0.1.
+        // preprocessor code, preserve the code that could supply this field.
         if (unsafeRegion is not null)
         {
             return new WmlFieldSafetyState
             {
                 Key = key,
                 Kind = WmlFieldSafetyKind.UnsafeTopLevelCodeReadOnly,
+                IsAbsentBesideCode = true,
                 PlainValue = null,
-                Reason = $"{key} is absent, but this block contains top-level preprocessor or macro code; WCC will preserve it and not synthesize this field in v0.1.",
+                Reason = $"Top-level preprocessor or macro code may supply {key}. Inspect its source in the WML editor.",
                 RawCodePreview = unsafeRaw,
                 RawEditRegion = unsafeRegion
             };
@@ -157,6 +161,7 @@ public static class WmlFieldSafetyAnalyzer
         {
             Key = key,
             Kind = WmlFieldSafetyKind.MissingEditable,
+            IsAbsentBesideCode = hasRootCode,
             PlainValue = null,
             Reason = null,
             RawCodePreview = null,

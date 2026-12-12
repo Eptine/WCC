@@ -106,12 +106,19 @@ public sealed class WccScenarioUnitInstanceEdit
     public WccScenarioUnitInstanceEntry? Entry { get; }
     public WccScenarioUnitInstanceSpec? Spec { get; }
     public WmlStaticSource Source => Snapshot.Source;
+    public bool ChangesSource()
+    {
+        if (Kind != WccScenarioUnitInstanceEditKind.Replace) return true;
+        var patch = WccScenarioUnitInstancePlanner.PlanPatch(this);
+        return !Source.Text.AsSpan(patch.Start, patch.Length).SequenceEqual(patch.ReplacementText);
+    }
     public bool AuthorizesPersistence => false;
 }
 
 internal sealed record WccUnitInstanceField(string Key, string RawValue, int AssignmentStart, int AssignmentLength, int ValueStart, int ValueLength);
 internal sealed record WccUnitInstanceLiteral(WmlStaticScalarOwner Owner, IReadOnlyDictionary<string, WccUnitInstanceField> Fields, int ClosingLineStart, string Indent)
 {
+    public WmlEditorToken? PresetInvocation { get; init; }
     public WccUnitInstanceLoyalty Loyalty { get; init; } = new(false, null, null, "", false, null);
 }
 
@@ -130,8 +137,37 @@ public static partial class WccScenarioUnitInstancePlanner
         WmlCampaignEvaluationPlan? plan, WmlStaticScalarProjection? capturedProjection,
         IReadOnlyList<WccCampaignLocalPresetEntry>? presets)
     {
-        var presetInventory = presets is null ? Array.Empty<WccCampaignLocalPresetEntry>() : presets.ToArray();
+        var presetInventory = Array.AsReadOnly(presets?.ToArray() ?? []);
         var anchor = WccScenarioLeaderAdditionPlanner.Read(source, side, plan, capturedProjection);
+        return ReadUnits(source, side, plan, capturedProjection, presetInventory, anchor);
+    }
+
+    /// <summary>Reads the initial units of the scenario's direct sides in declaration order.
+    /// Their shared topology belongs to this call only. Each side keeps its own authored
+    /// insertion proof, unit and preset bindings, and any RAW-only display rows.</summary>
+    public static IReadOnlyList<WccScenarioUnitInstanceSnapshot> ReadScenarioSides(WmlStaticSource source,
+        WmlStaticScalarOwner scenario, WmlCampaignEvaluationPlan? plan, WmlStaticScalarProjection? capturedProjection,
+        IReadOnlyList<WccCampaignLocalPresetEntry>? presets = null)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(scenario);
+        if (scenario.TagName != "scenario") return [];
+        var snapshots = new List<WccScenarioUnitInstanceSnapshot>();
+        var presetInventory = Array.AsReadOnly(presets?.ToArray() ?? []);
+        WccScenarioSideTopologySnapshot? topology = null;
+        foreach (var side in scenario.DirectChildren)
+        {
+            if (side.TagName != "side" || !ReferenceEquals(side.Parent, scenario)) continue;
+            var anchor = WccScenarioLeaderAdditionPlanner.ReadWithSharedTopology(source, side, plan, capturedProjection, ref topology);
+            snapshots.Add(ReadUnits(source, side, plan, capturedProjection, presetInventory, anchor));
+        }
+        return snapshots.AsReadOnly();
+    }
+
+    private static WccScenarioUnitInstanceSnapshot ReadUnits(WmlStaticSource source, WmlStaticScalarOwner side,
+        WmlCampaignEvaluationPlan? plan, WmlStaticScalarProjection? capturedProjection,
+        IReadOnlyList<WccCampaignLocalPresetEntry> presetInventory, WccScenarioLeaderAdditionSnapshot anchor)
+    {
         var entries = new List<WccScenarioUnitInstanceEntry>();
         // The strict side anchor supplies edit authority. A separate lexical range
         // can still inventory unsupported literal units for RAW navigation/display.
@@ -171,7 +207,7 @@ public static partial class WccScenarioUnitInstancePlanner
                     entries.Add(new(range, range, owner, values, null, false, "Generated, shared or amended unit source retains RAW editing.", null));
                 }
         }
-        return new(anchor, entries, plan) { Presets = Array.AsReadOnly(presetInventory) };
+        return new(anchor, entries, plan) { Presets = presetInventory };
     }
 
     public static WccScenarioUnitInstanceEdit CreateAdd(WccScenarioUnitInstanceSnapshot snapshot, WccScenarioUnitInstanceSpec spec) => Create(WccScenarioUnitInstanceEditKind.Add, snapshot, null, spec);

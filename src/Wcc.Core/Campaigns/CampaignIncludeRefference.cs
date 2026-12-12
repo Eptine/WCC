@@ -2,6 +2,8 @@ namespace Wcc.Core.Campaigns;
 
 public sealed class CampaignIncludeReference
 {
+    internal Wcc.Core.Wml.WmlAuthoredMacroSpan SourceSpan { get; init; }
+
     public required CampaignIncludeKind Kind { get; init; }
 
     /// <summary>

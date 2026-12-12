@@ -31,16 +31,18 @@ public sealed partial class WccTextAtomicReplacer
         deletions ??= [];
         if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return new(WccTextAtomicBatchReplaceStatus.Refused,
             "Guarded source replacement and creation are implemented for Windows and Linux.");
+        bool singleMediaImport = replacements is { Count: 0 } && creations is { Count: 0 } && deletions.Count == 0
+            && binaryCreations is [{ ExpectedSource.IsStreamed: true }];
         if (replacements is null || creations is null || binaryCreations is null
             || replacements.Count + creations.Count + binaryCreations.Count + deletions.Count is 0 or > 256
-            || deletions.Any(candidate => candidate is null || !IsUsableBinaryRevision(candidate.Expected) || candidate.Expected.SourceHardLinkCount != 1)
+            || deletions.Any(candidate => candidate is null || !IsUsableBinaryRevision(candidate.Expected) || candidate.Expected.IsStreamed || candidate.Expected.SourceHardLinkCount != 1)
             || replacements.Any(candidate => candidate is null || !IsUsableExpectedRevision(candidate.Expected))
             || creations.Count + binaryCreations.Count > 64
             || creations.Any(candidate => candidate is null || !IsUsableAbsence(candidate.ExpectedAbsence))
             || binaryCreations.Any(candidate => candidate is null || !IsUsableAbsence(candidate.ExpectedAbsence)
                 || !IsUsableBinaryRevision(candidate.ExpectedSource)
-                || candidate.CandidateByteLength > WccTextDiskRevisionCapture.MaximumResourceBytes)
-            || (binaryCreations.Sum(candidate => candidate.CandidateByteLength) + deletions.Sum(candidate => candidate.Expected.RawByteLength)) > MaximumResourceBatchBytes)
+                || candidate.ExpectedSource.IsStreamed && !singleMediaImport)
+            || !singleMediaImport && (binaryCreations.Sum(candidate => candidate.CandidateByteLength) + deletions.Sum(candidate => candidate.Expected.RawByteLength)) > MaximumResourceBatchBytes)
             return new(WccTextAtomicBatchReplaceStatus.Refused,
                 "Every source operation requires a bounded exact disk revision or captured file absence.");
         var mutations = creations.Select(creation => new BatchMutation(creation))
@@ -90,13 +92,13 @@ public sealed partial class WccTextAtomicReplacer
             {
                 if (!retainArtifacts && !stage.Written)
                 {
-                    if (stage.Identity is null || stage.Bytes is null)
+                    if (stage.Identity is null || stage.Bytes is null && stage.Mutation.StreamedSource is null)
                     {
                         if (File.Exists(stage.StagePath)) cleanupWarnings.Add((stage.Mutation.SourcePath, stage.StagePath,
                             "The staging pathname exists without verified ownership and was retained."));
                     }
-                    else if (TryDeleteOwnedFile(stage.StagePath, stage.Identity, stage.Bytes.LongLength,
-                                 HashBytes(stage.Bytes), 1) is { } problem)
+                    else if (TryDeleteOwnedFile(stage.StagePath, stage.Identity, stage.ExpectedLength,
+                                 stage.ExpectedHash, 1) is { } problem)
                         cleanupWarnings.Add((stage.Mutation.SourcePath, stage.StagePath, problem));
                 }
                 stage.Lease?.Dispose();
@@ -141,16 +143,25 @@ public sealed partial class WccTextAtomicReplacer
                 stage.Lease = mutation.IsCreation
                     ? WccTextDiskRevisionCapture.AcquireAbsenceRouteLease(mutation.ExpectedAbsence!)
                     : mutation.Deletion is { } deletion ? WccTextDiskRevisionCapture.AcquireBinaryRouteLease(deletion.Expected) : WccTextDiskRevisionCapture.AcquireRouteLease(mutation.Replacement!.Expected);
-                stage.Bytes = mutation.Deletion?.Expected.CopyBytes() ?? mutation.BinaryCreation?.CopyBytes() ?? Encode(mutation.CandidateText!,
-                    mutation.Replacement?.Expected.EncodingKind ?? WccTextDiskEncodingKind.Utf8WithoutBom);
-                if (!mutation.IsBinary && mutation.IsCreation && stage.Bytes.LongLength > 4L * 1024 * 1024)
-                    return Refused("A new text file exceeds the 4 MiB checked creation limit.");
-                if (mutation.IsBinary && HashBytes(stage.Bytes) != (mutation.Deletion?.Expected.RawByteSha256 ?? mutation.BinaryCreation!.CandidateByteSha256))
-                    return Refused("The resource bytes differ from their exact reviewed original.");
-                if ((binaryCreations.Count != 0 || deletions.Count != 0) && stages.Sum(item => item.Bytes?.LongLength ?? 0) > MaximumResourceBatchBytes)
-                    return Refused("The combined resource transaction exceeds its 64 MiB staging limit.");
-                if (OperatingSystem.IsLinux()) WriteExclusiveLinux(stage.Lease, stage.StagePath, stage.Bytes, out stage.Identity);
-                else WriteExclusive(stage.StagePath, stage.Bytes, out stage.Identity);
+                if (mutation.StreamedSource is { } source)
+                {
+                    void Copy(Stream stream) => WccTextDiskRevisionCapture.CopyMediaToStage(source, stream, cancellationToken);
+                    if (OperatingSystem.IsLinux()) WriteExclusiveLinux(stage.Lease, stage.StagePath, Copy, out stage.Identity);
+                    else WriteExclusive(stage.StagePath, Copy, out stage.Identity);
+                }
+                else
+                {
+                    stage.Bytes = mutation.Deletion?.Expected.CopyBytes() ?? mutation.BinaryCreation?.CopyBytes() ?? Encode(mutation.CandidateText!,
+                        mutation.Replacement?.Expected.EncodingKind ?? WccTextDiskEncodingKind.Utf8WithoutBom);
+                    if (!mutation.IsBinary && mutation.IsCreation && stage.Bytes.LongLength > 4L * 1024 * 1024)
+                        return Refused("A new text file exceeds the 4 MiB checked creation limit.");
+                    if (mutation.IsBinary && HashBytes(stage.Bytes) != (mutation.Deletion?.Expected.RawByteSha256 ?? mutation.BinaryCreation!.CandidateByteSha256))
+                        return Refused("The resource bytes differ from their exact reviewed original.");
+                    if ((binaryCreations.Count != 0 || deletions.Count != 0) && stages.Sum(item => item.Bytes?.LongLength ?? 0) > MaximumResourceBatchBytes)
+                        return Refused("The combined resource transaction exceeds its 64 MiB staging limit.");
+                    if (OperatingSystem.IsLinux()) WriteExclusiveLinux(stage.Lease, stage.StagePath, stage.Bytes, out stage.Identity);
+                    else WriteExclusive(stage.StagePath, stage.Bytes, out stage.Identity);
+                }
                 if (!CaptureMixedStage(stage))
                     return Refused("A flushed staging file could not be bound to the exact reviewed candidate.");
             }
@@ -234,7 +245,7 @@ public sealed partial class WccTextAtomicReplacer
                     nativeAttempted = true;
                     var error = stage.Mutation.IsDeletion ? DeleteNativeChecked(stage) : stage.Mutation.IsCreation
                         ? (createOverride is null ? OperatingSystem.IsLinux()
-                                ? CreateLinux(stage.StagePath, stage.Mutation.SourcePath, stage.Identity!, stage.Lease!, stage.PublicationLease ?? stage.Lease!, stage.Bytes!)
+                                ? CreateLinux(stage.StagePath, stage.Mutation.SourcePath, stage.Identity!, stage.Lease!, stage.PublicationLease ?? stage.Lease!, stage.ExpectedLength, stage.ExpectedHash)
                                 : CreateNative(stage.StagePath, stage.Mutation.SourcePath)
                             : createOverride(index, stage.Mutation.SourcePath, stage.StagePath))
                         : (replaceOverride is null ? OperatingSystem.IsLinux()
@@ -322,7 +333,7 @@ public sealed partial class WccTextAtomicReplacer
         && Path.IsPathFullyQualified(revision.ProjectRootPath) && Path.IsPathFullyQualified(revision.SourceParentPath)
         && Path.IsPathFullyQualified(revision.SourcePath)
         && string.Equals(Path.GetDirectoryName(revision.SourcePath), revision.SourceParentPath, DiskPathComparison)
-        && revision.RawByteLength is >= 0 and <= WccTextDiskRevisionCapture.MaximumResourceBytes
+        && revision.RawByteLength >= 0 && (revision.IsStreamed || revision.RawByteLength <= WccTextDiskRevisionCapture.MaximumResourceBytes)
         && IsSha256(revision.RawByteSha256) && IsSha256(revision.RouteIdentitySha256)
         && !revision.ProjectRootIdentity.IsEmpty && !revision.SourceParentIdentity.IsEmpty
         && !revision.SourceIdentity.IsEmpty && revision.SourceHardLinkCount > 0;
@@ -341,7 +352,7 @@ public sealed partial class WccTextAtomicReplacer
         if (mutation.BinaryCreation is { } binary)
         {
             var source = binary.ExpectedSource;
-            var captured = WccTextDiskRevisionCapture.CaptureBinary(source.ProjectRootPath, source.SourcePath);
+            var captured = mutation.CaptureResource(source.ProjectRootPath, source.SourcePath);
             if (!captured.IsCaptured || captured.Revision is null || !source.IsSameRevisionAs(captured.Revision))
                 return Failure(WccTextAtomicReplaceStatus.StaleRevision, mutation.SourcePath,
                     captured.ErrorMessage ?? "The original resource route, identity, link count or bytes changed.");
@@ -367,7 +378,7 @@ public sealed partial class WccTextAtomicReplacer
         var mutation = stage.Mutation;
         if (mutation.IsBinary)
         {
-            var captured = WccTextDiskRevisionCapture.CaptureBinary(mutation.ProjectRootPath, stage.StagePath);
+            var captured = mutation.CaptureResource(mutation.ProjectRootPath, stage.StagePath);
             if (!IsExactBinaryStage(captured, mutation) || captured.Revision!.SourceIdentity != stage.Identity) return false;
             stage.BinaryRevision = captured.Revision;
             return true;
@@ -382,7 +393,7 @@ public sealed partial class WccTextAtomicReplacer
     {
         if (stage.Mutation.IsBinary)
         {
-            var current = WccTextDiskRevisionCapture.CaptureBinary(stage.Mutation.ProjectRootPath, stage.StagePath);
+            var current = stage.Mutation.CaptureResource(stage.Mutation.ProjectRootPath, stage.StagePath);
             return current.IsCaptured && current.Revision is not null && stage.BinaryRevision!.IsSameRevisionAs(current.Revision);
         }
         var text = WccTextDiskRevisionCapture.Capture(stage.Mutation.ProjectRootPath, stage.StagePath, stage.Mutation.CandidateText);
@@ -404,7 +415,7 @@ public sealed partial class WccTextAtomicReplacer
         {
             if (mutation.IsBinary)
             {
-                var saved = WccTextDiskRevisionCapture.CaptureBinary(mutation.ProjectRootPath, mutation.SourcePath);
+                var saved = mutation.CaptureResource(mutation.ProjectRootPath, mutation.SourcePath);
                 return saved.IsCaptured && saved.Revision is { } binary
                     && binary.SourceIdentity == stage.BinaryRevision!.SourceIdentity && binary.SourceHardLinkCount == 1
                     && binary.RawByteSha256 == mutation.BinaryCreation!.CandidateByteSha256
@@ -422,7 +433,7 @@ public sealed partial class WccTextAtomicReplacer
         }
         if (mutation.IsBinary)
         {
-            var captured = WccTextDiskRevisionCapture.CaptureBinary(mutation.ProjectRootPath, mutation.SourcePath);
+            var captured = mutation.CaptureResource(mutation.ProjectRootPath, mutation.SourcePath);
             return IsExactBinaryStage(captured, mutation) && captured.Revision!.SourceIdentity == stage.BinaryRevision!.SourceIdentity;
         }
         var text = WccTextDiskRevisionCapture.Capture(mutation.ProjectRootPath, mutation.SourcePath, mutation.CandidateText);
@@ -453,6 +464,10 @@ public sealed partial class WccTextAtomicReplacer
         internal WccBinaryAtomicBatchDeletionCandidate? Deletion { get; }
         internal bool IsDeletion => Deletion is not null;
         internal WccBinaryAtomicBatchCreationCandidate? BinaryCreation { get; }
+        internal WccBinaryDiskRevision? StreamedSource => BinaryCreation?.ExpectedSource is { IsStreamed: true } media ? media : null;
+        internal WccBinaryDiskRevisionCaptureResult CaptureResource(string root, string path) => StreamedSource is null
+            ? WccTextDiskRevisionCapture.CaptureBinary(root, path)
+            : WccTextDiskRevisionCapture.CaptureMediaBinary(root, path);
         internal bool IsBinary => BinaryCreation is not null || Deletion is not null;
         internal bool IsCreation => ExpectedAbsence is not null;
         internal WccTextDiskFileAbsence? ExpectedAbsence => Creation?.ExpectedAbsence ?? BinaryCreation?.ExpectedAbsence;
@@ -477,6 +492,8 @@ public sealed partial class WccTextAtomicReplacer
         internal WccWindowsFileIdentity? Identity;
         internal WccTextDiskRevision? Revision;
         internal WccBinaryDiskRevision? BinaryRevision;
+        internal long ExpectedLength => Mutation.StreamedSource?.RawByteLength ?? Bytes!.LongLength;
+        internal string ExpectedHash => Mutation.StreamedSource?.RawByteSha256 ?? HashBytes(Bytes!);
         internal byte[]? Bytes;
         internal bool Written;
     }

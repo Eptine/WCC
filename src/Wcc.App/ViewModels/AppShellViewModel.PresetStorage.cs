@@ -11,7 +11,7 @@ public partial class AppShellViewModel
         CampaignEditor.CampaignLocalPresets.Any(current => ReferenceEquals(current, entry)) &&
         !SourcePathEquals(entry.SourcePath, CampaignEditor.CurrentProject?.SourcePath ?? entry.SourcePath) &&
         CampaignEditor.CurrentProject?.Kind == WccProjectKind.Campaign && ProjectSession.CanWrite &&
-        !CampaignEditor.IsReadOnly && !HasPendingEditorChanges && !IsShellBusy && _wmlDefinitionRecovery is null &&
+        !CampaignEditor.IsReadOnly && !HasPendingEditorChanges && !IsShellBusy && ProjectSourceRecovery is null &&
         LibrarySnapshot is not null && FindCurrentWorkingProjectRevisionId(LibrarySnapshot) is not null &&
         ResolveEditorAccess(entry.SourcePath) == global::Wcc.App.ViewModels.Wcc.WccEditorAccessMode.Writable;
 

@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.Text;
+using Wcc.Core.Campaigns;
 using Wcc.Core.Wml;
 
 namespace Wcc.Core.Scenarios;
@@ -118,17 +119,25 @@ public static class WccScenarioLeaderAdditionPlanner
     public static WccScenarioLeaderAdditionSnapshot Read(WmlStaticSource source, WmlStaticScalarOwner side,
         WmlCampaignEvaluationPlan? plan, WmlStaticScalarProjection? capturedProjection = null)
     {
+        WccScenarioSideTopologySnapshot? topology = null;
+        return ReadWithSharedTopology(source, side, plan, capturedProjection, ref topology);
+    }
+
+    // The all-sides reader owns this slot for one exact scenario, source,
+    // evaluation and plan. A standalone read always starts with an empty slot.
+    internal static WccScenarioLeaderAdditionSnapshot ReadWithSharedTopology(WmlStaticSource source, WmlStaticScalarOwner side,
+        WmlCampaignEvaluationPlan? plan, WmlStaticScalarProjection? capturedProjection, ref WccScenarioSideTopologySnapshot? topology)
+    {
         ArgumentNullException.ThrowIfNull(source); ArgumentNullException.ThrowIfNull(side);
         if (side.TagName != "side" || side.IsAmended || side.HasUnresolvedContributions || side.Parent is not { TagName: "scenario" } scenario)
             return Refused("Adding leaders needs an exact unamended initial side; generated, conditional or amended sides use RAW.");
-        var topology = WccScenarioSideTopologyPlanner.Read(source, scenario, plan, capturedProjection);
+        topology ??= WccScenarioSideTopologyPlanner.Read(source, scenario, plan, capturedProjection);
         var matches = topology.Entries.Where(entry => entry.SameOwner(side)).Take(2).ToArray();
         var target = matches.Length == 1 && matches[0].CanRemove ? matches[0].TargetRange : null;
-        // Inserting inside a complete local side does not remove or reorder its
-        // amended ancestor. Keep destructive topology proof separate from this
-        // bounded insertion, also used by initial unit placement.
-        if (target is null && scenario.IsAmended)
-            target = ReadAmendedScenarioSideRange(source, scenario, side, plan, capturedProjection);
+        // For insertion, the selected side's own paired tags can establish the
+        // destination even when an amendment or failed call affects the parent.
+        if (target is null && (scenario.IsAmended || scenario.HasUnresolvedDirectContents))
+            target = ReadLiteralSideRange(source, scenario, side, plan, capturedProjection);
         if (target is null || side.ClosingOrigin is not { } closing)
             return Refused(matches.FirstOrDefault()?.Diagnostic ?? topology.AddDiagnostic);
         var lineStart = closing.StartOffset;
@@ -140,13 +149,16 @@ public static class WccScenarioLeaderAdditionPlanner
         WccScenarioLeaderAdditionSnapshot Refused(string problem) => new(source, side, plan, null, false, problem, 0, "");
     }
 
-    private static WmlStaticSourceRange? ReadAmendedScenarioSideRange(WmlStaticSource source,
+    private static WmlStaticSourceRange? ReadLiteralSideRange(WmlStaticSource source,
         WmlStaticScalarOwner scenario, WmlStaticScalarOwner side, WmlCampaignEvaluationPlan? plan,
         WmlStaticScalarProjection? projection)
     {
-        if (source.Text.Length > 4 * 1024 * 1024 || plan is not { IsContextDiscoveryComplete: true } || plan.Contexts.Count == 0 ||
-            scenario.HasUnresolvedContributions || projection?.SourceEvaluation is not { IsComplete: true } evaluation ||
-            evaluation.Diagnostics.Any(item => item.IsBlocking) || projection.Diagnostics.Any(item => item.IsBlocking) ||
+        if (source.Text.Length > 4 * 1024 * 1024 || plan is null || plan.Contexts.Count == 0 ||
+            scenario.IsAmended && !plan.IsContextDiscoveryComplete ||
+            projection?.SourceEvaluation is not { } evaluation ||
+            !(projection.HasOnlyLocalInvocationFailures && scenario.HasUnresolvedDirectContents ||
+                evaluation.IsComplete && !scenario.HasUnresolvedContributions && !evaluation.Diagnostics.Any(item => item.IsBlocking)) ||
+            projection.Diagnostics.Any(item => item.IsBlocking) ||
             projection.Owners.Count(owner => ReferenceEquals(owner, scenario)) != 1 ||
             scenario.DirectChildren.Count(owner => ReferenceEquals(owner, side)) != 1 ||
             scenario.OpeningOrigin is not { } scenarioOpening || side.OpeningOrigin is not { } opening ||
@@ -161,7 +173,7 @@ public static class WccScenarioLeaderAdditionPlanner
         if (scenarios.Length != 1) return null;
         var span = scenarios[0];
         var range = new WmlStaticSourceRange(source, span.StartIndex, span.EndIndexExclusive - span.StartIndex);
-        if (!WmlSingleBlockValidator.Validate(range.Text, "scenario").IsValid ||
+        if (!WmlSingleBlockValidator.ValidateStructuredBlock(range.Text, "scenario").IsValid ||
             !ReferenceEquals(WccCapturedScenarioPreview.FindLiteralOwner(range, projection), scenario)) return null;
         var matches = ScenarioContentSourceInventory.Build(range.Text).Where(entry =>
             entry.Kind == ScenarioContentSourceKind.ChildTag && entry.Name == "side" &&
@@ -225,7 +237,7 @@ public static class WccScenarioLeaderAdditionPlanner
     internal static WccScenarioFieldSourcePatch PlanPatch(WccScenarioLeaderAdditionEdit edit)
     {
         CreateEdit(edit.Snapshot, edit.Leaders);
-        var newline = edit.Source.Text.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : edit.Source.Text.Contains('\n') ? "\n" : "\r";
+        var newline = WccCampaignStructurePlanner.LineEndingAt(edit.Source.Text, edit.Snapshot.InsertionOffset);
         var text = new StringBuilder();
         foreach (var leader in edit.Leaders)
         {

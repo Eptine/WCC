@@ -35,8 +35,10 @@ public sealed class WmlDefinitionReferenceProjection
         var unitRoots = scalar.Owners.Where(owner => owner.TagName == "units" && owner.Parent is null).ToHashSet();
         var types = scalar.Owners.Where(owner => owner.TagName == "unit_type" &&
             owner.Parent is { } parent && unitRoots.Contains(parent)).ToHashSet();
-        var global = _projectionMatches && evaluation.IsComplete && scalar.Diagnostics.Count == 0;
-        var unitComplete = global && unitRoots.Count != 0 && unitRoots.All(HasCapturedPair);
+        var global = _projectionMatches && (evaluation.IsComplete || evaluation.HasOnlyLocalInvocationFailures) &&
+            scalar.Diagnostics.Count == 0;
+        var unitComplete = global && scalar.HasCompleteOwnerInventory && unitRoots.Count != 0 &&
+            unitRoots.All(root => HasCapturedPair(root) && !root.HasUnresolvedDirectContents);
         var complete = new Dictionary<WmlDefinitionReferenceKind, bool>
         {
             [WmlDefinitionReferenceKind.Race] = unitComplete,
@@ -100,7 +102,8 @@ public sealed class WmlDefinitionReferenceProjection
     public bool MatchesCampaignEnvironment(WmlStaticScalarOwner campaign, WmlEvaluationContext menu,
         WmlEvaluationContext gameplay)
     {
-        if (campaign.TagName != "campaign" || campaign.Parent is not null || menu.CampaignDefine is not null ||
+        // A missing direct contribution may supply a campaign type or another difficulty entry.
+        if (campaign.TagName != "campaign" || campaign.Parent is not null || campaign.HasUnresolvedDirectContents || menu.CampaignDefine is not null ||
             gameplay.CampaignDefine is null || menu.TargetCompatibility != gameplay.TargetCompatibility) return false;
         if (campaign.Fields.TryGetValue("type", out var type) &&
             (!TryObserveField(campaign, type, out var kind) || kind != "sp")) return false;

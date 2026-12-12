@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3
+
+### Highlights
+
+- **Animation Editor.** Build animations on a timeline with sprite, halo, missile and sound tracks. Import image sequences, drag and resize frames, and align a pose with the previous one. Expand a track to edit just the frames or properties that change with facing, terrain, strike result or another condition. The live preview shows which variation is playing and includes shared frames at their resulting times.
+- **After Max Level Advancement (AMLA) editor.** Inspect individual choices from inline WML, macros and base units, including bundles that supply several advancements. Create inline advancements and reusable AMLA presets with icons, prerequisites, exclusions and ordered effects. Pick a target and action to change a stat, modify a weapon, or add an ability or special. Quick controls handle healing, curing and required XP. The editor distinguishes strict AMLAs from choices that can appear alongside a normal advancement.
+- **Unit Editor Upgrade.** Search campaign and Library units by name, ID or add-on. Set a base unit and override inherited values for the unit or a particular difficulty. Manage traits, edit terrain defense and damage resistance as gameplay percentages, and set movement, vision and jamming costs. Advanced weapon settings include accuracy, parry, usage costs and attack and defense weights.
+
+
+### Other changes
+
+- Preview the preprocessor branches used in a Library unit, or select a campaign difficulty or flag to author an override. When cloning a unit into the WCC Library, choose which campaign-dependent values to keep.
+- Save related campaign, scenario and unit changes together across difficulties. This includes credits and difficulty cards, sides and leaders, placed units, dialogue, playlists, schedules and RAW edits. For example, you can add a leader and select them as a speaker before saving. Save identifies external source changes and keeps unapplied edits available for review.
+- The **Problems** tab checks saved campaign files and links findings to the affected editor or WML range. Open writable source from Problems or WML Tester, repair a missing macro or incorrect call, and recheck the campaign. Independent edits can proceed when a recoverable macro error affects another part of a scenario.
+- Large campaigns reuse verified difficulty data across saves and defer work on hidden previews. Browsing the Library preserves the open campaign's pending changes and selection. Story, map and unit previews find more inherited or companion add-on artwork and sounds. Project media imports preserve existing files with the same name.
+
+### Upgrading from 0.2
+
+- Extract 0.3 to a fresh folder and copy the complete old `Library/` and `settings.json` beside the executable. WCC preserves owned entries and resources and rebuilds available analysis.
+- Opening an existing campaign upgrades its `.wcc/project.json` and saves a backup of the original metadata. To keep a working 0.2 copy, duplicate the entire campaign folder, including its hidden `.wcc/`, before opening it in 0.3.
+
 ## 0.2
 
 ### Added

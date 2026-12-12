@@ -1,6 +1,10 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using Wcc.App.ViewModels.Wcc;
+using Wcc.Core.Projects;
 using Wcc.Core.Scenarios;
 using Wcc.Core.Wml;
 
@@ -52,7 +56,7 @@ public partial class ScenarioWindowViewModel
             if (problem is not null) return null;
             // Merging independent flags/events preserves the music/schedule
             // planner's exact full-evaluation evidence for that same source only.
-            if (settings is not null && music is not null && NeedsCapturedMusicScheduleSettings &&
+            if (settings is not null && music is not null && !ReferenceEquals(settings, music.InitialSettings) && NeedsCapturedMusicScheduleSettings &&
                 _musicScheduleCapturedProjection is { } capturedSettings)
                 settings = settings.WithCapturedProjection(capturedSettings);
             if (_currentScenarioAsset is not { } asset || SelectedScenario is not { } selected || IsReadOnly && !CanUseSelectedScenarioDrafts ||
@@ -114,9 +118,9 @@ public partial class ScenarioWindowViewModel
                         (drafts.Length == 0 || GetWccInlineBindingProblem() is null) &&
                         (units is null || (unitsCompleted ? !HasWccInitialUnitDrafts : IsCurrentInitialUnitContribution(units)));
             }
-            bool IsCurrent() => IsSourceCurrent() &&
-                (music is null || IsCurrentWccMusicScheduleContribution(music)) &&
-                (flags is null || IsCurrentWccSideFlagContribution(flags)) &&
+            bool IsCurrent(bool beforeCommit) => IsSourceCurrent() &&
+                (music is null || (beforeCommit ? IsCurrentWccMusicScheduleContribution(music) : OwnsWccMusicScheduleContribution(music))) &&
+                (flags is null || (beforeCommit ? IsCurrentWccSideFlagContribution(flags) : OwnsWccSideFlagContribution(flags))) &&
                 (events is null || IsCurrentWccEventContribution(events)) &&
                 (topology is null || IsCurrentWccSideTopologyContribution(topology)) &&
                 (leaders is null || IsCurrentWccLeaderAdditionContribution(leaders)) &&
@@ -138,10 +142,10 @@ public partial class ScenarioWindowViewModel
             {
                 lock (_wccInitialFieldRefreshGate)
                 {
-                    if (!IsCurrent()) return false;
+                    if (!IsCurrent(beforeCommit: false)) return false;
                     if (music is not null && !CompleteWccMusicScheduleContribution(music)) return false;
                     if (!IsSourceCurrent() || (music is not null && HasWccMusicScheduleDrafts) ||
-                        (flags is not null && !IsCurrentWccSideFlagContribution(flags)) ||
+                        (flags is not null && !OwnsWccSideFlagContribution(flags)) ||
                         (events is not null && !IsCurrentWccEventContribution(events)) ||
                         (topology is not null && !IsCurrentWccSideTopologyContribution(topology)) ||
                         (leaders is not null && !IsCurrentWccLeaderAdditionContribution(leaders)) ||
@@ -207,7 +211,7 @@ public partial class ScenarioWindowViewModel
                         reviewLines.Add("Story: introduction slides and appearance");
                     if (units is not null)
                         reviewLines.AddRange(units.Edits.Select(edit => "Initial unit: " + edit.Kind));
-                    _wccInlineReviewSummary = "All collected changes checked in every declared campaign context." +
+                    _wccInlineReviewSummary = "Saved scenario changes" +
                         Environment.NewLine + string.Join(Environment.NewLine, reviewLines);
                     ReloadSavedScenarioSource(asset, text, scenarioIndex, sideIndex);
                     RaiseWccInlineDraftsChanged();
@@ -220,7 +224,8 @@ public partial class ScenarioWindowViewModel
                 lock (_wccInitialFieldRefreshGate)
                 {
                     var file = candidate.Files.Single(file => PathsEqual(file.Source.Path, source.Path));
-                    if (!ReferenceEquals(asset, _currentScenarioAsset) || asset.RawTextSnapshot != file.CandidateSource.Text) return;
+                    if (!ReferenceEquals(asset, _currentScenarioAsset) || asset.RawTextSnapshot != file.CandidateSource.Text ||
+                        !ReferenceEquals(asset.Documents.ElementAtOrDefault(scenarioIndex), SelectedScenario?.Document)) return;
                     if (selectedOwner is not null)
                     {
                         _pendingWccSideSelection = owner => SameCollectedOwner(selectedOwner, owner, candidate);
@@ -236,6 +241,15 @@ public partial class ScenarioWindowViewModel
                         _pendingWccInitialLeaderHash = file.CandidateSource.ContentHash;
                         _pendingWccInitialLeaderAsset = asset;
                         _pendingWccInitialLeaderIsInline = selectedLeader.IsLegacyInline;
+                    }
+                    // The host can finish publishing the saved document before its library refresh returns.
+                    // In that order there is no later row publication to consume these mapped selections.
+                    if (HasCurrentStaticScalarProjection && _staticScenarioOwner?.OpeningOrigin is { } opening &&
+                        PathsEqual(opening.Source.Path, file.CandidateSource.Path) &&
+                        opening.Source.ContentHash == file.CandidateSource.ContentHash)
+                    {
+                        RestoreWccFieldSelection();
+                        if (_pendingWccInitialLeaderSelection is not null) RefreshWccInitialLeaders();
                     }
                 }
             }
@@ -256,8 +270,93 @@ public partial class ScenarioWindowViewModel
                     WccFieldEditSession.Invalidate();
                 }
             }
-            return new(state, new(source, fields, settings, difficultyFields: difficultyFields, sideTopology: topology?.Edit, leaderAdditions: leaders?.Edits) { StoryEdit = story?.Edit, UnitInstances = units?.Edits ?? [] }, IsCurrent, RevokeCompetingAuthority,
-                Begin, Publish, RememberSelection, End);
+            var request = new WccProjectSourceEditRequest(source, fields, settings, difficultyFields: difficultyFields,
+                sideTopology: topology?.Edit, leaderAdditions: leaders?.Edits)
+            {
+                StoryEdit = story?.Edit,
+                UnitInstances = units?.Edits ?? []
+            };
+            if (request.CanUseLoadedScenarioSource)
+            {
+                var views = CaptureLoadedScenarioContexts(source);
+                if (views.Count == state.Plan?.Contexts.Count || request.CanUseDeclaredScenarioViews)
+                    request = request.WithLoadedScenarioContexts(views);
+            }
+            return new WccCollectedSourceEditor(state, request, () => IsCurrent(beforeCommit: true), RevokeCompetingAuthority,
+                Begin, Publish, RememberSelection, End) { CanPublish = () => IsCurrent(beforeCommit: false) };
+        }
+    }
+
+    private IReadOnlyList<WccLoadedScenarioContext> CaptureLoadedScenarioContexts(WmlStaticSource source)
+        => LoadedScenarioContextScope(source) is { } scope ? CaptureLoadedScenarioContexts(scope) : [];
+
+    internal IReadOnlyList<WccLoadedScenarioContext> CompletedGameplayViewsForCampaignSave()
+    {
+        lock (_wccInitialFieldRefreshGate)
+        {
+            if (_sourceEvaluationPlan is not { } plan || (_currentSourcePath ?? LoadedPath) is not { } path ||
+                _pristineLoadedSourceText is not { } text || SelectedScenario is null) return [];
+            var views = CaptureLoadedScenarioContexts(new WmlStaticSource(path, text));
+            return views.Count == plan.Contexts.Count ? views : [];
+        }
+    }
+
+    private StaticEvaluationScopeKey? LoadedScenarioContextScope(WmlStaticSource source)
+    {
+        if (_scenarioInspectionBinding is not null || _sourceEvaluationPlan is not { } plan)
+            return null;
+        var binding = CaptureScenarioEvaluationBinding(source, plan, _macroLibrarySnapshot, _macroVisibleRevisionIds,
+            _staticRootRevisionSelection, _wesnothSourceAddonsPath, _wesnothSourceProfileIdentity);
+        return new StaticEvaluationScopeKey(source.Path, source.ContentHash,
+            plan, _macroLibrarySnapshot, _macroVisibleRevisionIds, _staticRootRevisionSelection,
+            _wesnothSourceAddonsPath, _wesnothSourceProfileIdentity) { CapturedBinding = binding };
+    }
+
+    private IReadOnlyList<WccLoadedScenarioContext> CaptureLoadedScenarioContexts(StaticEvaluationScopeKey scope)
+    {
+        var contexts = new List<WccLoadedScenarioContext>();
+        foreach (var (_, value) in _staticEvaluationCache.CompletedValues(scope))
+        {
+            if (value is { IsComplete: true, IsConfiguredSingleplayer: true, InspectionOnly: false,
+                    ScalarSourceCapture: { IsCaptureComplete: true } capture, Projection: { } projection })
+                contexts.Add(new(capture, projection));
+        }
+        return contexts;
+    }
+
+    // Only join the read for this captured request. A new selection owns its own generation and wait.
+    internal Task<WccProjectSourceEditRequest?>? JoinMissingScenarioSaveViews(WccCollectedSourceEditor editor, CancellationToken token,
+        bool withCampaignText = false)
+    {
+        lock (_wccInitialFieldRefreshGate)
+        {
+            var request = editor.Request;
+            if (!(withCampaignText ? request.CanUseLoadedScenarioSource : request.CanUseDeclaredScenarioViews) ||
+                editor.State is not { ReviewScope: WccScenarioFieldReviewScope.Scenario,
+                    Owner.TagName: "scenario", Plan: { } plan } || !ReferenceEquals(plan, _sourceEvaluationPlan) ||
+                request.LoadedScenarioContexts.Count >= plan.Contexts.Count || LoadedScenarioContextScope(request.Source) is not { } scope)
+                return null;
+            var completed = CaptureLoadedScenarioContexts(scope);
+            if (completed.Count == plan.Contexts.Count)
+                return Task.FromResult<WccProjectSourceEditRequest?>(request.WithLoadedScenarioContexts(completed));
+            var generation = _staticInitialValuesGeneration;
+            token.ThrowIfCancellationRequested();
+            StartDeferredScenarioContexts();
+            if (!Equals(scope, _scenarioContextWarmScope)) return null;
+            var warm = _scenarioContextWarmTask;
+            return FinishAsync();
+
+            async Task<WccProjectSourceEditRequest?> FinishAsync()
+            {
+                try { await warm.WaitAsync(token); }
+                catch (Exception) when (!token.IsCancellationRequested && (warm.IsFaulted || warm.IsCanceled))
+                { /* Only successfully completed views can contribute to the writer's ordinary evidence checks. */ }
+                token.ThrowIfCancellationRequested();
+                lock (_wccInitialFieldRefreshGate)
+                    return generation == _staticInitialValuesGeneration && ReferenceEquals(warm, _scenarioContextWarmTask) &&
+                        Equals(scope, LoadedScenarioContextScope(request.Source))
+                            ? request.WithLoadedScenarioContexts(CaptureLoadedScenarioContexts(scope)) : null;
+            }
         }
     }
 
@@ -291,12 +390,16 @@ public partial class ScenarioWindowViewModel
 
     private sealed class CollectedSourcePreviewDeferral(ScenarioWindowViewModel owner, string savedText) : IDisposable
     {
-        private readonly object? _asset = owner._currentScenarioAsset;
+        private readonly ScenarioFileAsset? _asset = owner._currentScenarioAsset;
+        private readonly int _documentIndex = owner._currentScenarioAsset?.Documents.FindIndex(document =>
+            ReferenceEquals(document, owner.SelectedScenario?.Document)) ?? -1;
         private readonly string? _path = owner._currentSourcePath ?? owner.LoadedPath;
         private readonly string? _baseline = owner._pristineLoadedSourceText;
         private readonly string _context = owner._evaluationContext.SemanticKey;
         public bool RefreshPending { get; set; }
         public bool IsCurrent => ReferenceEquals(_asset, owner._currentScenarioAsset) &&
+            (_documentIndex < 0 || _asset!.Documents.ElementAtOrDefault(_documentIndex) is { } document &&
+                ReferenceEquals(document, owner.SelectedScenario?.Document)) &&
             PathsEqual(_path, owner._currentSourcePath ?? owner.LoadedPath) &&
             _context == owner._evaluationContext.SemanticKey &&
             (owner._pristineLoadedSourceText == _baseline || owner._pristineLoadedSourceText == savedText) &&

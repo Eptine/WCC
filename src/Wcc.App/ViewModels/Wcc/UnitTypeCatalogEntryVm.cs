@@ -7,6 +7,7 @@ using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using Wcc.App.Preview;
+using Wcc.Core.Instrumentation;
 using Wcc.Core.Library;
 using Wcc.Core.Scenarios;
 using Wcc.Core.Wml;
@@ -28,7 +29,8 @@ public sealed class UnitTypeCatalogEntryVm : ViewModelBase
         string? sourcePath,
         Func<string?>? previewPathResolver = null,
         string? effectiveRace = null,
-        object? sidebarDisplayReceipt = null)
+        object? sidebarDisplayReceipt = null,
+        string? packageSearchFields = null)
     {
         LibraryItem = item ?? throw new ArgumentNullException(nameof(item));
         _previewPathResolver = previewPathResolver;
@@ -50,6 +52,8 @@ public sealed class UnitTypeCatalogEntryVm : ViewModelBase
             ? fileName
             : Path.GetFileName(item.SourceRelativePath);
         OriginLabel = item.PackageDisplayName;
+        SearchText = string.Join(" ", UnitTypeId, DisplayName,
+            WmlDisplayStringNormalizer.Normalize(item.Summary.GetValueOrDefault("name_wml")), OriginLabel, packageSearchFields);
         SelectionKey = "library:" + item.EntityId.Value;
     }
 
@@ -88,6 +92,7 @@ public sealed class UnitTypeCatalogEntryVm : ViewModelBase
     public string? SourcePath { get; }
     public string SourceFileName { get; }
     public string OriginLabel { get; }
+    internal string SearchText { get; }
 
     public string DisplayNameWithOrigin => $"{DisplayName}  [{OriginLabel}]";
     public string SidebarLabel => string.IsNullOrWhiteSpace(DisplayUnitTypeId) ? DisplayName : DisplayUnitTypeId;
@@ -201,12 +206,18 @@ public sealed class UnitTypeCatalogEntryVm : ViewModelBase
 
     private async Task LoadPreviewAsync(Func<string?> resolver, int generation)
     {
-        await PreviewLoadGate.WaitAsync();
+        using var previewMeasurement = WccResolverPerformance.Measure("library.thumbnail.total");
+        using (WccResolverPerformance.Measure("library.thumbnail.gate-wait"))
+            await PreviewLoadGate.WaitAsync();
         Bitmap? bitmap = null;
         string? path = null;
         try
         {
-            bitmap = await Task.Run(() => BitmapFileLoader.TryLoad(path = resolver()));
+            bitmap = await Task.Run(() =>
+            {
+                using (WccResolverPerformance.Measure("library.thumbnail.path")) path = resolver();
+                using (WccResolverPerformance.Measure("library.thumbnail.decode")) return BitmapFileLoader.TryLoad(path);
+            });
         }
         catch
         {

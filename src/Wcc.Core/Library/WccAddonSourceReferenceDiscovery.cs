@@ -1,9 +1,61 @@
+using System.Runtime.CompilerServices;
 using Wcc.Core.Wml;
 using Wcc.Core.Wml.Checking;
+using Wcc.Core.Instrumentation;
 
 namespace Wcc.Core.Library;
 
 public enum WccAddonSourceReferenceRole { Include, ExistenceCondition, BinaryPath, ResourcePath }
+
+/// <summary>Literal add-on names from the current capture. Only the names depend solely on
+/// CFG content; callers needing source locations must use the current source ranges.</summary>
+public sealed class WccAddonSourceIdIndex
+{
+    private readonly Dictionary<string, IReadOnlyList<string>> _idsByContent = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _hashByPath = new(OperatingSystem.IsWindows()
+        ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+    private readonly bool _uniqueSources = true;
+    public IReadOnlyList<string> AddonIds { get; }
+
+    public WccAddonSourceIdIndex(IEnumerable<WmlStaticSource> sources, WccAddonSourceIdIndex? previous = null,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var ids = new SortedSet<string>(StringComparer.Ordinal);
+        var analyzed = 0;
+        foreach (var source in sources)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!source.IsAuthored || !source.Path.EndsWith(".cfg", StringComparison.OrdinalIgnoreCase)) continue;
+            if (!_hashByPath.TryAdd(source.Path, source.ContentHash) && _hashByPath[source.Path] != source.ContentHash)
+                _uniqueSources = false;
+            if (_idsByContent.ContainsKey(source.ContentHash)) continue;
+            if (previous is null || !previous._idsByContent.TryGetValue(source.ContentHash, out var names))
+            {
+                names = WccAddonSourceReferenceDiscovery.Discover([source], cancellationToken).AddonIds;
+                analyzed++;
+            }
+            _idsByContent.Add(source.ContentHash, names);
+            ids.UnionWith(names);
+        }
+        AddonIds = Array.AsReadOnly(ids.ToArray());
+        WccResolverPerformance.Count("library.addon-discovery.analyzed", analyzed);
+        WccResolverPerformance.Count("library.addon-discovery.reused", _idsByContent.Count - analyzed);
+    }
+
+    public bool HasSameReferencesAfterReplacement(string beforeHash, WmlStaticSource replacement,
+        CancellationToken cancellationToken = default) =>
+        _uniqueSources && _hashByPath.TryGetValue(replacement.Path, out var prior) && prior == beforeHash &&
+        _idsByContent[prior].SequenceEqual(_idsByContent.TryGetValue(replacement.ContentHash, out var names) ? names :
+            WccAddonSourceReferenceDiscovery.Discover([replacement], cancellationToken).AddonIds);
+
+    /// <summary>Every authored CFG still names the same add-ons at the same path.
+    /// Comparing only the union could conceal a removed edge behind an obsolete dependency.</summary>
+    public bool MatchesSourceReferences(WccAddonSourceIdIndex current) =>
+        _uniqueSources && current._uniqueSources && _hashByPath.Count == current._hashByPath.Count &&
+        _hashByPath.All(pair => current._hashByPath.TryGetValue(pair.Key, out var hash) &&
+            (pair.Value == hash || _idsByContent[pair.Value].SequenceEqual(current._idsByContent[hash])));
+}
 
 /// <summary>A literal authored source reference, never evidence that its add-on was activated.</summary>
 public sealed record WccAddonSourceReference(string AddonId, WccAddonSourceReferenceRole Role,
@@ -30,6 +82,28 @@ public sealed class WccAddonSourceReferenceDiscoveryResult
 /// </summary>
 public static class WccAddonSourceReferenceDiscovery
 {
+    // Display-resource discovery and the read footprint consume the same CFG ranges.
+    // Keep only completed discoveries for the lifetime of that exact source revision.
+    private static readonly ConditionalWeakTable<WmlStaticSource, SourceReferences> BySource = new();
+
+    private sealed class SourceReferences
+    {
+        private WccAddonSourceReference[]? _references;
+
+        public WccAddonSourceReference[] Get(WmlStaticSource source, CancellationToken token)
+        {
+            lock (this)
+            {
+                token.ThrowIfCancellationRequested();
+                if (_references is not null) return _references;
+                var found = new List<WccAddonSourceReference>();
+                Discover(source, found, token);
+                token.ThrowIfCancellationRequested();
+                return _references = found.ToArray();
+            }
+        }
+    }
+
     public static WccAddonSourceReferenceDiscoveryResult Discover(IEnumerable<WmlStaticSource> sources,
         CancellationToken cancellationToken = default)
     {
@@ -44,7 +118,7 @@ public static class WccAddonSourceReferenceDiscovery
             // Capture also supplies Lua, maps and optional text payloads. They are not
             // authored WML merely because they share the immutable source container.
             if (source.IsAuthored && source.Path.EndsWith(".cfg", StringComparison.OrdinalIgnoreCase) && seen.Add(source))
-                Discover(source, references, cancellationToken);
+                references.AddRange(BySource.GetOrCreateValue(source).Get(source, cancellationToken));
         }
         return new(references);
     }
@@ -53,43 +127,35 @@ public static class WccAddonSourceReferenceDiscovery
         CancellationToken cancellationToken)
     {
         var text = source.Text;
-        var analysis = WmlEditorAnalysis.Build(text, cancellationToken);
-        var tags = analysis.TagOccurrences.ToDictionary(tag => tag.StartOffset);
-        var uncertainTags = analysis.TagOccurrences.Where(tag => !tag.IsComplete || tag.IsComputedName)
-            .Select(tag => tag.StartOffset).ToArray();
-        var uncertainTagIndex = 0;
-        var owners = new List<WmlStaticScalarOwner>();
-        var scopes = new Stack<WmlStaticScalarOwner[]>();
+        if (!MayContainAddonPath(text)) return;
+        var analysis = WmlEditorAnalysis.ReadAddonReferenceTokens(text, cancellationToken);
+        var tagIndex = 0;
+        var owners = new List<string>();
+        var scopes = new Stack<string[]>();
         for (var index = 0; index < analysis.Tokens.Count; index++)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var token = analysis.Tokens[index];
-            while (uncertainTagIndex < uncertainTags.Length && uncertainTags[uncertainTagIndex] <= token.StartOffset)
+            // Incomplete headers have an occurrence even if they have no tag token.
+            while (tagIndex < analysis.TagOccurrences.Count && analysis.TagOccurrences[tagIndex].StartOffset <= token.StartOffset)
             {
-                owners.Clear();
-                uncertainTagIndex++;
-            }
-            var raw = text.Substring(token.StartOffset, token.Length);
-            if (token.Kind == WmlEditorTokenKind.Tag && tags.TryGetValue(token.StartOffset, out var tag))
-            {
+                var tag = analysis.TagOccurrences[tagIndex++];
                 if (tag.IsComputedName || !tag.IsComplete) owners.Clear();
-                else if (!tag.IsClosing)
-                    // The shared resource catalog reads only this lexical ancestry. These
-                    // placeholders contain no values and are never published as a projection.
-                    owners.Add(new(tag.Name, null, owners.LastOrDefault()));
-                else if (owners.Count != 0 && owners[^1].TagName == tag.Name) owners.RemoveAt(owners.Count - 1);
+                else if (!tag.IsClosing) owners.Add(tag.Name);
+                else if (owners.Count != 0 && owners[^1] == tag.Name) owners.RemoveAt(owners.Count - 1);
                 else owners.Clear();
             }
-            else if (token.Kind == WmlEditorTokenKind.Directive)
+            var raw = text.AsSpan(token.StartOffset, token.Length);
+            if (token.Kind == WmlEditorTokenKind.Directive)
             {
                 var end = 1;
                 while (end < raw.Length && char.IsAsciiLetter(raw[end])) end++;
-                var name = raw[1..end];
+                var name = raw[1..end].ToString();
                 if (end == raw.Length || char.IsWhiteSpace(raw[end]))
                 {
                     if (name is "ifhave" or "ifnhave")
                     {
-                        var operand = WmlInlineCommentSplitter.Split(raw[end..]).Value;
+                        var operand = WmlInlineCommentSplitter.Split(raw[end..].ToString()).Value;
                         Add(operand, WccAddonSourceReferenceRole.ExistenceCondition, token.StartOffset, token.Length);
                     }
                     if (name == "define" || WmlAuthoredStructureScanner.IsConditionalStart(name)) scopes.Push(owners.ToArray());
@@ -97,16 +163,13 @@ public static class WccAddonSourceReferenceDiscovery
                     else if ((name is "endif" or "enddef") && scopes.TryPop(out var previous)) Restore(previous);
                 }
             }
-            else if (token.Kind == WmlEditorTokenKind.MacroInvocation &&
-                     !analysis.QuotedRegions.Any(region => region.StartOffset <= token.StartOffset &&
-                         token.StartOffset < region.EndOffsetExclusive) &&
-                     WmlMacroInvocationSyntaxScanner.TryParseSingle(raw, out var invocation) && invocation!.Arguments.Count == 0)
+            else if (token.Kind == WmlEditorTokenKind.MacroInvocation && raw.Contains("add-ons/", StringComparison.Ordinal) &&
+                     WmlMacroInvocationSyntaxScanner.TryParseSingle(raw.ToString(), out var invocation) && invocation!.Arguments.Count == 0)
                 Add(invocation.Name, WccAddonSourceReferenceRole.Include, token.StartOffset, token.Length);
             else if (token.Kind == WmlEditorTokenKind.AttributeName && owners.Count != 0 && !raw.Contains(','))
             {
-                var owner = owners[^1];
-                var binary = owner.TagName == "binary_path" && raw == "path";
-                var kind = WmlResourceFieldCatalog.Find(owner, raw);
+                var binary = owners[^1] == "binary_path" && raw.SequenceEqual("path");
+                var kind = WmlResourceFieldCatalog.Find(owners, raw.ToString());
                 if (!binary && (kind is null or WmlResourceFieldKind.Lua)) continue;
                 var valueStart = token.StartOffset + token.Length;
                 while (valueStart < text.Length && text[valueStart] is ' ' or '\t') valueStart++;
@@ -123,7 +186,9 @@ public static class WccAddonSourceReferenceDiscovery
                 if (malformed) continue;
                 while (valueStart < valueEnd && char.IsWhiteSpace(text[valueStart])) valueStart++;
                 while (valueEnd > valueStart && char.IsWhiteSpace(text[valueEnd - 1])) valueEnd--;
-                var decoded = WmlResourceValueTextDecoder.Decode(text[valueStart..valueEnd], cancellationToken);
+                var value = text.AsSpan(valueStart, valueEnd - valueStart);
+                if (!MayContainAddonPath(value)) continue;
+                var decoded = WmlResourceValueTextDecoder.Decode(value.ToString(), cancellationToken);
                 if (!decoded.IsDecoded) continue;
                 if (binary) Add(decoded.ValueText, WccAddonSourceReferenceRole.BinaryPath, valueStart, valueEnd - valueStart);
                 else
@@ -144,19 +209,26 @@ public static class WccAddonSourceReferenceDiscovery
             }
         }
 
-        void Restore(WmlStaticScalarOwner[] previous) { owners.Clear(); owners.AddRange(previous); }
+        void Restore(string[] previous) { owners.Clear(); owners.AddRange(previous); }
         void Add(string path, WccAddonSourceReferenceRole role, int offset, int length)
         {
             if (!TryGetAddonId(path, cancellationToken, out var id)) return;
-            if (!references.Any(reference => ReferenceEquals(reference.Origin.Source, source) &&
-                    reference.Origin.StartOffset == offset && reference.Role == role && reference.AddonId == id))
+            if (!references.Any(reference => reference.Origin.StartOffset == offset && reference.Role == role && reference.AddonId == id))
                 references.Add(new(id, role, new(source, offset, length)));
         }
     }
 
+    // Concatenation and list expansion can assemble "add-ons/" from separate
+    // operands. A literal path still needs a slash and the mount's hyphen in
+    // its authored input, even if the surrounding fragments are quoted.
+    private static bool MayContainAddonPath(ReadOnlySpan<char> text) => text.Contains('-') && text.Contains('/');
+
     private static bool TryGetAddonId(string path, CancellationToken cancellationToken, out string id)
     {
         id = "";
+        // At this point the value is a single decoded and expanded filename (or
+        // an include/condition operand). Only an actual add-on mount can yield an ID.
+        if (!path.Contains("add-ons/", StringComparison.Ordinal)) return false;
         var trimmed = path.TrimEnd('/');
         if (!WmlResourceReferenceSyntax.ParseFilename(trimmed, cancellationToken).IsComplete) return false;
         var mount = trimmed;

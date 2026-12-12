@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using Wcc.Core.Instrumentation;
 using Wcc.Core.Library;
 using Wcc.Core.Wml;
 
@@ -50,11 +51,13 @@ public static class ScenarioInitialScheduleEditor
         if (scenario is null || tree.Roots.Count != 1)
             refusal ??= "One exact authored [scenario] block is required.";
         var closing = scenario is null ? source.Length : structure.Lines[scenario.EndLineExclusive - 1].StartOffset;
+        if (scenario is { HasStandaloneClosingLine: false, ClosingTagStartColumn: { } column })
+            closing += column;
         var newline = source.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : source.Contains('\r') ? "\r" : "\n";
         var indent = scenario is null ? "    " : IndentAt(source, structure.Lines[scenario.StartLine].StartOffset) + "    ";
         if (scenario is not null)
         {
-            if (WmlSingleBlockValidator.Validate(source, "scenario") is { IsValid: false } invalid)
+            if (WmlSingleBlockValidator.ValidateStructuredBlock(source, "scenario") is { IsValid: false } invalid)
                 refusal ??= invalid.Problem;
             var childRanges = scenario.Children.Select(node => (Start: structure.Lines[node.StartLine].StartOffset,
                 End: structure.Lines[node.EndLineExclusive - 1].ContentEndOffset)).ToArray();
@@ -226,7 +229,7 @@ public static class ScenarioInitialScheduleEditor
                 return Fail("A schedule macro supplies current_time. Convert it to Custom before choosing a random start.");
         }
 
-        var patches = new List<(int Start, int Length, string Text)>();
+        var patches = new List<WccScenarioFieldSourcePatch>();
         if (edit.Kind != ScenarioInitialScheduleEditKind.Preserve)
         {
             var inserted = false;
@@ -240,13 +243,13 @@ public static class ScenarioInitialScheduleEditor
                     text += string.Concat(fragment.StartScalars.Select(scalar => state.NewLine + state.Indent + scalar.Key + "=" + scalar.Value));
                 if (edit.Kind == ScenarioInitialScheduleEditKind.Custom && !fragment.IsLiteral && text.Length > 0)
                     text = SeparateLiteralReplacement(text, fragment, state);
-                patches.Add((fragment.Start, fragment.Length, text));
+                patches.Add(new(fragment.Start, fragment.Length, text));
             }
-            if (!inserted) patches.Add((state.ClosingOffset, 0, FormatFragment(replacement, state, true) + state.NewLine));
+            if (!inserted) InsertAtClosingTag(FormatFragment(replacement, state, true));
         }
         if (start.Kind != ScenarioInitialScheduleStartKind.Preserve)
         {
-            foreach (var fragment in state.StartFragments) patches.Add((fragment.Start, fragment.Length, ""));
+            foreach (var fragment in state.StartFragments) patches.Add(new(fragment.Start, fragment.Length, ""));
             var value = start.Kind switch
             {
                 ScenarioInitialScheduleStartKind.Slot => "current_time=" + start.SlotIndex!.Value.ToString(CultureInfo.InvariantCulture),
@@ -256,40 +259,21 @@ public static class ScenarioInitialScheduleEditor
                 ScenarioInitialScheduleStartKind.RandomSlots => "random_start_time=" + string.Join(",", eligible!.Select(index => index == 0 ? newCount : index)),
                 _ => ""
             };
-            patches.Add((state.ClosingOffset, 0, state.Indent + value + state.NewLine));
+            InsertAtClosingTag(state.Indent + value);
         }
-        // Remove the physical line only when the removed fragment owns all its
-        // non-whitespace text. Keep comments, adjacent calls and pre-existing
-        // blank lines; replacing a long cycle must not manufacture empty rows.
-        for (var index = 0; index < patches.Count; index++)
-        {
-            var patch = patches[index];
-            if (patch.Length == 0 || patch.Text.Length != 0 || !state.Fragments.Any(fragment =>
-                    fragment.Start == patch.Start && fragment.Length == patch.Length)) continue;
-            var lineStart = patch.Start;
-            while (lineStart > 0 && state.Source[lineStart - 1] is not ('\n' or '\r')) lineStart--;
-            var end = patch.Start + patch.Length;
-            var lineEnd = end;
-            while (lineEnd < state.Source.Length && state.Source[lineEnd] is not ('\n' or '\r')) lineEnd++;
-            if (!string.IsNullOrWhiteSpace(state.Source[lineStart..patch.Start]) ||
-                !string.IsNullOrWhiteSpace(state.Source[end..lineEnd])) continue;
-            if (lineEnd < state.Source.Length && state.Source[lineEnd++] == '\r' &&
-                lineEnd < state.Source.Length && state.Source[lineEnd] == '\n') lineEnd++;
-            if (patches.Where((_, other) => other != index).Any(other =>
-                    other.Start < lineEnd && other.Start + other.Length > lineStart)) continue;
-            patches[index] = (lineStart, lineEnd - lineStart, "");
-        }
+        ScenarioContentSourceInventory.IncludeStandaloneRemovalLines(state.Source, patches,
+            patch => state.Fragments.Any(fragment => fragment.Start == patch.Start && fragment.Length == patch.Length));
         var builder = new StringBuilder();
         var position = 0;
         foreach (var patch in patches.OrderBy(patch => patch.Start).ThenBy(patch => patch.Length))
         {
             if (patch.Start < position) return Fail("Schedule and starting-time source replacements overlap; use scenario RAW.");
-            builder.Append(state.Source, position, patch.Start - position).Append(patch.Text);
+            builder.Append(state.Source, position, patch.Start - position).Append(patch.ReplacementText);
             position = patch.Start + patch.Length;
         }
         builder.Append(state.Source, position, state.Source.Length - position);
         var candidate = builder.ToString();
-        if (WmlSingleBlockValidator.Validate(candidate, "scenario") is { IsValid: false } malformed)
+        if (WmlSingleBlockValidator.ValidateStructuredBlock(candidate, "scenario") is { IsValid: false } malformed)
             return Fail(malformed.Problem ?? "The composed scenario structure is malformed.");
         ScenarioInitialScheduleProjection proposed;
         if (state.CapturedContext is null)
@@ -305,9 +289,16 @@ public static class ScenarioInitialScheduleEditor
         return new(true, candidate)
         {
             Preview = proposed,
-            SourcePatches = Array.AsReadOnly(patches.OrderBy(patch => patch.Start).ThenBy(patch => patch.Length)
-                .Select(patch => new WccScenarioFieldSourcePatch(patch.Start, patch.Length, patch.Text)).ToArray())
+            SourcePatches = Array.AsReadOnly(patches.OrderBy(patch => patch.Start).ThenBy(patch => patch.Length).ToArray())
         };
+
+        void InsertAtClosingTag(string text)
+        {
+            // When a child closes on the same line, insert after its closing token.
+            var splitLine = state.ClosingOffset > 0 && state.Source[state.ClosingOffset - 1] is not ('\r' or '\n') &&
+                !patches.Any(patch => patch.Start == state.ClosingOffset && patch.Length == 0);
+            patches.Add(new(state.ClosingOffset, 0, (splitLine ? state.NewLine : "") + text + state.NewLine));
+        }
     }
 
     private static ScenarioInitialScheduleComposeResult Fail(string message) => new(false, Diagnostic: message);
@@ -363,7 +354,8 @@ public static class ScenarioInitialScheduleEditor
                 new ScenarioInitialScheduleScalar(pair.Key, context.Evaluation.Text.Substring(contribution.ValueOutputOffset,
                     contribution.ValueOutputLength), contribution.AssignmentOutputOffset, contribution.AssignmentOutputLength)))
             .OrderBy(scalar => scalar.Start).ToArray();
-        var excludes = times.Length == 0 && scalars.Length == 0;
+        if (times.Length == 0 && scalars.Length == 0)
+            return new(false, false, true, [], [], [], null, false, null);
         var allowed = times.Select(ScenarioInitialSettingsCapturedContext.OwnerSpan).Where(span => span is not null)
             .Select(span => span!.Value).Concat(scalars.Select(scalar => (scalar.Start, scalar.Start + scalar.Length))).ToArray();
         var pure = !fragment.HasStatefulEffects && times.All(fragment.Owns) && fragment.OnlyEmits(allowed);
@@ -371,7 +363,7 @@ public static class ScenarioInitialScheduleEditor
             ? ScenarioInitialSettingsCapturedContext.FindActiveDefinition(definitions, entry.Name, active) : null;
         var rendered = times.Select(time => RenderOwner(time, "", definitions, sourceTextDomain, context.Evaluation)).ToArray();
         return new(pure && times.Length > 0 && scalars.All(scalar => scalar.Key == "current_time" && TryInteger(scalar.Value, out _)),
-            pure && times.Length == 0 && scalars.Length > 0, excludes, rendered.Select(item => item.Text).ToArray(),
+            pure && times.Length == 0 && scalars.Length > 0, false, rendered.Select(item => item.Text).ToArray(),
             scalars, times, definition, false, rendered.Select(item => item.Problem).FirstOrDefault(item => item is not null));
     }
 
@@ -415,8 +407,14 @@ public static class ScenarioInitialScheduleEditor
                 contribution.AssignmentOutputOffset, contribution.AssignmentOutputLength)))
             .OrderBy(scalar => scalar.Start).ToArray();
         var allowed = root.Fields.Keys.All(key => key == "current_time") && root.DirectChildren.All(owner => owner.TagName == "time");
+        // Each mapped output segment carries its enclosing expansion stack. Reading the body
+        // makes a substring, so collect exact definition ranges before reading their text.
         var bodies = evaluated.Evaluation.Segments.SelectMany(segment => segment.ExpansionStack)
-            .Select(frame => frame.Definition.Text).Distinct(StringComparer.Ordinal).ToArray();
+            .Select(frame => frame.Definition).Distinct().Select(range =>
+            {
+                WccResolverPerformance.Count("scenario.schedule.footprint.definition-body-read");
+                return range.Text;
+            }).ToArray();
         var stable = !HasStateMutation(raw) && !ContainsCapturedControl(raw, definitions, mutationOnly: true, 0)
             && bodies.All(body => !DefinitionHasControl(body, mutationOnly: true));
         if (HasTextDomain(raw) && LastTextDomain(raw) != sourceTextDomain) stable = false;

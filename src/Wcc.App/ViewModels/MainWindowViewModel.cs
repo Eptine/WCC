@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -11,6 +12,7 @@ using Wcc.App.ViewModels.Wcc;
 using Wcc.Core.Units;
 using Wcc.Core.Projects;
 using Wcc.Core.Wml;
+using Wcc.Core.Wml.Checking;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using Wcc.App.Preview;
@@ -25,6 +27,76 @@ namespace Wcc.App.ViewModels;
 
 public partial class MainWindowViewModel : ViewModelBase
 {
+    private AnimationCanvasSettingsViewModel _animationCanvasSettings = new(new());
+    public AnimationCanvasSettingsViewModel AnimationCanvasSettings
+    {
+        get => _animationCanvasSettings;
+        internal set
+        {
+            if (ReferenceEquals(value, _animationCanvasSettings)) return;
+            _animationCanvasSettings.PropertyChanged -= AnimationPreferenceChanged;
+            _animationCanvasSettings = value;
+            if (value.HasSettingsHost)
+            {
+                value.PropertyChanged += AnimationPreferenceChanged;
+                ApplyAnimationTerrain(value.Terrain);
+            }
+            OnPropertyChanged(nameof(AnimationCanvasSettings));
+        }
+    }
+
+    private void AnimationPreferenceChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(AnimationCanvasSettingsViewModel.Terrain))
+            ApplyAnimationTerrain(AnimationCanvasSettings.Terrain);
+    }
+
+    private IReadOnlyList<string>? _sourceTerrainOptions;
+    public IReadOnlyList<string> AnimationPreviewTerrainOptions => _sourceTerrainOptions ?? AnimationCanvasSettings.TerrainOptions;
+    private string _animationPreviewTerrain = "Transparent";
+    public string AnimationPreviewTerrain
+    {
+        get => _animationPreviewTerrain;
+        set
+        {
+            if (!AnimationPreviewTerrainOptions.Contains(value)) return;
+            if (AnimationCanvasSettings.HasSettingsHost && AnimationCanvasSettings.TerrainOptions.Contains(value))
+                AnimationCanvasSettings.Terrain = value;
+            ApplyAnimationTerrain(value);
+        }
+    }
+    private void ApplyAnimationTerrain(string value)
+    {
+        if (!SetField(ref _animationPreviewTerrain, value, nameof(AnimationPreviewTerrain))) return;
+        OnPropertyChanged(nameof(AnimationPreviewTerrainCode));
+        UpdateAnimationTerrainImage();
+        if (_animationPreviewTimeline is not null) RefreshSelectedAnimationPreview(preservePlayback: true);
+    }
+    internal string? PreviewTerrainCode(string name) => AnimationCanvasSettings.TerrainOptions.Contains(name)
+        ? AnimationCanvasSettingsViewModel.FindTerrain(name).Code : name;
+    public string? AnimationPreviewTerrainCode => PreviewTerrainCode(AnimationPreviewTerrain);
+    private double _actorTerrainSubmerge;
+    private double _terrainSubmerge;
+    public string? AnimationPreviewTerrainImage { get; private set; }
+    public string? AnimationPreviewTerrainNotice => AnimationPreviewTerrainCode is not null && AnimationPreviewTerrainImage is null
+        ? "The selected ground texture is unavailable in the configured Wesnoth installation." : null;
+
+    private void UpdateAnimationTerrainImage()
+    {
+        var tile = AnimationCanvasSettingsViewModel.FindTerrain(AnimationPreviewTerrain).Tile;
+        var path = tile is not null && !string.IsNullOrWhiteSpace(_wesnothInstallPath)
+            ? Path.Combine(WccCoreInstallPaths.GetCoreDataRoot(_wesnothInstallPath), "images", "terrain", tile)
+            : null;
+        if (tile is null && AnimationPreviewTerrainCode is { } code && _previewTerrainCatalog is { } catalog)
+        {
+            var layers = catalog.Resolve(code).Layers;
+            if (layers.Count == 1) path = layers[0].ImagePath;
+        }
+        AnimationPreviewTerrainImage = File.Exists(path) ? path : null;
+        OnPropertyChanged(nameof(AnimationPreviewTerrainImage));
+        OnPropertyChanged(nameof(AnimationPreviewTerrainNotice));
+    }
+
     private readonly record struct AnimationFrameCacheKey(int TrackIndex, int FrameIndex);
     private static readonly (string Key, string Name)[] UnitResolvedValueFields =
     [
@@ -43,6 +115,7 @@ public partial class MainWindowViewModel : ViewModelBase
         ("alignment", "Alignment"),
         ("advances_to", "Advances to"),
         ("cost", "Cost"),
+        (UnitRecallCostSource.Key, "Recall cost"),
         ("usage", "Usage"),
         ("description", "Description")
     ];
@@ -68,7 +141,7 @@ public partial class MainWindowViewModel : ViewModelBase
         ("number", "Strikes")
     ];
 
-    private readonly WccImageExpressionRenderer _imageExpressionRenderer =
+    private WccImageExpressionRenderer _imageExpressionRenderer =
         new(
             WccAppPaths.GetImageRenderCacheRoot(),
             renderContextRoot: WccAppPaths.GetWesnothImageRenderContextRoot());
@@ -90,7 +163,7 @@ public partial class MainWindowViewModel : ViewModelBase
     private readonly Dictionary<AnimationFrameCacheKey, Bitmap> _animationFrameBitmaps = new();
     private readonly Dictionary<AnimationFrameCacheKey, string> _animationFrameStatuses = new();
     private readonly Dictionary<AnimationFrameCacheKey, string> _animationFrameIndicators = new();
-    private readonly Dictionary<AnimationFrameCacheKey, int> _animationFrameRenderingGenerations = new();
+
     private readonly List<AnimationFrameCacheKey> _activeAnimationFrameKeys = new();
 
     public MainWindowViewModel()
@@ -116,11 +189,11 @@ public partial class MainWindowViewModel : ViewModelBase
     public IReadOnlyList<string> AttackTypeSuggestions { get; } =
         ["blade", "pierce", "impact", "fire", "cold", "arcane"];
 
-    public IReadOnlyList<string> AnimationPreviewDirectionOptions { get; } =
-        ["n", "ne", "se", "s", "sw", "nw"];
+    public IReadOnlyList<string> AnimationPreviewDirectionOptions { get; private set; } =
+        UnitAnimationDisplayLabelBuilder.AllDirections;
 
-    public IReadOnlyList<string> AnimationPreviewOutcomeOptions { get; } =
-        ["hit", "miss"];
+    private static readonly IReadOnlyList<string> AllPreviewOutcomes = Array.AsReadOnly<string>(["hit", "miss", "kill"]);
+    public IReadOnlyList<string> AnimationPreviewOutcomeOptions { get; private set; } = AllPreviewOutcomes;
 
     public IReadOnlyList<int> AnimationPreviewSpeedOptions { get; } =
         [25, 50, 75, 100, 125, 150, 200];
@@ -149,12 +222,15 @@ public partial class MainWindowViewModel : ViewModelBase
         private set => SetField(ref _editVersion, value);
     }
 
-    private void SignalDocumentChanged()
+    internal int UnitDisplaySourceVersion { get; private set; }
+    private void SignalDocumentChanged(bool affectsUnitDisplay = true)
     {
         if (IsReadOnly)
             return;
 
+        if (affectsUnitDisplay) UnitDisplaySourceVersion++;
         EditVersion++;
+        if (affectsUnitDisplay) OnPropertyChanged(nameof(UnitDisplaySourceVersion));
     }
 
     private string? _loadedAssetInternalId;
@@ -173,6 +249,8 @@ public partial class MainWindowViewModel : ViewModelBase
         string? SourcePath, string? SourceText, WccSourceOrigin Origin, string? InstallPath,
         string? CompatibilityTarget, int EditVersion);
     private List<CatalogPickerOptionVm> _advanceToCatalogOptions = new();
+    internal Func<WccLibrarySnapshot, WccEntityRecord, UnitTypeCatalogEntryVm?>? LibraryUnitPickerPresentation { get; set; }
+    internal Func<WccLibrarySnapshot, Func<WccEntityId, CancellationToken, Task<UnitPickerPreview?>>?>? CaptureAdvancementPreview { get; set; }
     private List<CatalogPickerOptionVm> _raceCatalogOptions = new();
     private List<CatalogPickerOptionVm> _movementTypeCatalogOptions = new();
     private List<CatalogPickerOptionVm> _abilityPresetCatalogOptions = new();
@@ -309,13 +387,43 @@ public partial class MainWindowViewModel : ViewModelBase
     public bool SupportsWesnoth120UnitAttackFields =>
         WccCompatibilityPolicy.CanCreateFor(_compatibilityTarget);
 
-    public string Wesnoth120AttackDistanceInfo =>
-        "Minimum and maximum distance default to 1. Wesnoth 1.20 parses other distances, " +
-        "but its normal combat UI and AI do not yet support them fully.";
     public ObservableCollection<UnitAnimationVm> Animations { get; } = new();
     public ObservableCollection<UnitVisualVariantVm> VisualVariants { get; } = new();
     public ObservableCollection<ResolvedWmlValueVm> ResolvedUnitValues { get; } = new();
     public bool HasResolvedUnitValues => ResolvedUnitValues.Count > 0;
+    public IEnumerable<ResolvedWmlValueVm> UnitMacroIssues =>
+        ResolvedUnitValues.Where(row => row.Result.State != WmlResolvedValueState.Resolved &&
+            !(row.Scope == "Unit" && HasNumericMacroPreview(row.FieldKey) && _numericPreview!.Values[row.FieldKey] is not null));
+    public bool HasUnitMacroIssues => UnitMacroIssues.Any();
+    public string AttackDescriptionMacroSource => ResolvedUnitValues.FirstOrDefault(row =>
+        row.FieldKey == "description" && row.RawValue == _attackDescriptionWml)?.SourceDefinitions
+        ?? "Displayed, translatable attack name (WML description).";
+
+    private string? DisplayMacroScalar(string? value)
+    {
+        if (value is null || !value.Contains('{')) return value;
+        var resolved = ResolvedUnitValues.FirstOrDefault(row => row.RawValue == value);
+        return resolved?.Result.State == WmlResolvedValueState.Resolved ? resolved.EffectiveValue : value;
+    }
+
+    private string? DisplayRootMacroText(string? direct, string key)
+    {
+        var value = RootDisplayValue(direct, key);
+        var document = SelectedUnit?.Document;
+        if (value is null && !RootTouched(key) && document is not null)
+            value = BoundedMacroValue(document.EditableBlock, document.Unit.FieldStates.GetValueOrDefault(key), key);
+        return DisplayMacroScalar(value);
+    }
+
+    private static string? BoundedMacroValue(WmlEditableBlock? block, WmlFieldSafetyState? field, string key)
+    {
+        // Literal editors retain expressions in RAW. Only display the value of an
+        // exact, single-line assignment, never an adjacent directive or child.
+        if (field?.RawEditRegion is not { } region || block is null ||
+            !block.Known.TryGetValue(key, out var entry) || entry.LineIndex != region.StartLineIndex ||
+            entry.LineIndex + 1 != region.EndLineIndexExclusive || !entry.Value.Contains('{')) return null;
+        return entry.Value;
+    }
 
     private UnitVisualVariantVm? _selectedVisualVariant;
     public UnitVisualVariantVm? SelectedVisualVariant
@@ -410,19 +518,35 @@ public partial class MainWindowViewModel : ViewModelBase
     public UnitAnimationVm? SelectedAnimation
     {
         get => _selectedAnimation;
-        set
+        set => SelectPreviewAnimation(value);
+    }
+
+    private void SelectPreviewAnimation(UnitAnimationVm? value, IReadOnlyDictionary<string, string>? conditions = null, UnitAnimationPreviewContext? savedScene = null)
+    {
+        if (SetField(ref _selectedAnimation, value, nameof(SelectedAnimation)))
         {
-            if (SetField(ref _selectedAnimation, value))
+            if (value is null) _animationPreviewTake = 0;
+            var directions = value is null ? UnitAnimationDisplayLabelBuilder.AllDirections :
+                UnitAnimationDisplayLabelBuilder.GetPreviewDirections(value.PreviewDocument);
+            if (!AnimationPreviewDirectionOptions.SequenceEqual(directions))
             {
-                OnPropertyChanged(nameof(CanEditSelectedAnimationRaw));
-                OnPropertyChanged(nameof(CanRemoveSelectedAnimation));
-                RefreshSelectedAnimationPreview();
+                AnimationPreviewDirectionOptions = directions;
+                if (!directions.Contains(_animationPreviewDirection))
+                    _animationPreviewDirection = directions[0];
+                OnPropertyChanged(nameof(AnimationPreviewDirectionOptions));
+                OnPropertyChanged(nameof(AnimationPreviewDirection));
             }
+            OnPropertyChanged(nameof(CanEditSelectedAnimationRaw));
+            OnPropertyChanged(nameof(CanRemoveSelectedAnimation));
+            OnPropertyChanged(nameof(CanOpenAnimationEditor));
         }
+        else if (conditions is null) return;
+        PublishSelectedAnimationPreview(false, conditions, savedScene);
     }
 
     public ObservableCollection<string> AnimationPreviewFidelityMessages { get; } = new();
-    public ObservableCollection<AnimationPreviewLayerVm> AnimationPreviewLayers { get; } = new();
+    private readonly AnimationPreviewLayerCollection _visibleAnimationLayers = new();
+    public ObservableCollection<AnimationPreviewLayerVm> AnimationPreviewLayers => _visibleAnimationLayers;
     public ObservableCollection<AnimationPreviewConditionVm> AnimationPreviewConditions { get; } = new();
 
     private Bitmap? _animationPreviewBitmap;
@@ -460,7 +584,11 @@ public partial class MainWindowViewModel : ViewModelBase
         private set
         {
             if (SetField(ref _isAnimationPreviewPlaying, value))
+            {
+                _animationSoundIncludesStart = true;
+                if (!value && !_preserveAnimationSoundTail) _animationAudioPlayer?.Stop();
                 OnPropertyChanged(nameof(AnimationPreviewPlayPauseLabel));
+            }
         }
     }
 
@@ -468,8 +596,37 @@ public partial class MainWindowViewModel : ViewModelBase
     public bool AnimationPreviewLoop
     {
         get => _animationPreviewLoop;
-        set => SetField(ref _animationPreviewLoop, value);
+        set
+        {
+            if (!SetField(ref _animationPreviewLoop, value)) return;
+            UpdateAudioTailRange();
+            if (!_isEngineAnimationPreview && _animationPreviewTimeline is { } timeline)
+                QueueLocalAnimationFrames(timeline, _animationPreviewGeneration, _activeAnimationFrameKeys.ToArray());
+        }
     }
+
+    private int _animationPreviewTake;
+    public int AnimationPreviewTake => _animationPreviewTake;
+    public bool HasAnimationPreviewTakes => _animationPreviewTimeline?.MatchingTakeCount > 1;
+    public bool HasNoMatchingAnimationPreview => _animationPreviewTimeline?.NoMatchingAnimation == true;
+    public string AnimationPreviewTakeLabel
+    {
+        get
+        {
+            var count = Math.Max(1, _animationPreviewTimeline?.MatchingTakeCount ?? 1);
+            return $"Take {_animationPreviewTake % count + 1} / {count}";
+        }
+    }
+
+    public void NextAnimationPreviewTake()
+    {
+        if (_animationPreviewTimeline is not { MatchingTakeCount: > 1 } timeline) return;
+        _animationPreviewTake = (_animationPreviewTake + 1) % timeline.MatchingTakeCount;
+        RefreshSelectedAnimationPreview(preservePlayback: true);
+    }
+
+    internal UnitAnimationPreviewContext SourceAnimationPreviewContext(UnitAnimationPreviewContext context)
+        => (_animationPreviewTimeline?.SourceContext(context) ?? context) with { ResolveSoundValue = ResolveAnimationSoundValue };
 
     private bool _animationPreviewNeutralStart = true;
     public bool AnimationPreviewNeutralStart
@@ -506,31 +663,40 @@ public partial class MainWindowViewModel : ViewModelBase
         get => _animationPreviewDirection;
         set
         {
-            if (SetField(ref _animationPreviewDirection, value))
+            if (AnimationPreviewDirectionOptions.Contains(value) && SetField(ref _animationPreviewDirection, value))
                 RefreshSelectedAnimationPreview(preservePlayback: true);
         }
     }
 
     private string _animationPreviewOutcome = "hit";
+    private static UnitAnimationPreviewHitOutcome ParsePreviewOutcome(string outcome) => outcome.ToLowerInvariant() switch
+    {
+        "kill" => UnitAnimationPreviewHitOutcome.Kill,
+        "miss" => UnitAnimationPreviewHitOutcome.Miss,
+        _ => UnitAnimationPreviewHitOutcome.Hit
+    };
+    internal UnitAnimationPreviewHitOutcome SelectedStrikeOutcome => ParsePreviewOutcome(AnimationPreviewOutcome);
     public string AnimationPreviewOutcome
     {
         get => _animationPreviewOutcome;
         set
         {
-            if (SetField(ref _animationPreviewOutcome, value))
+            if (AnimationPreviewOutcomeOptions.Contains(value) && SetField(ref _animationPreviewOutcome, value))
                 RefreshSelectedAnimationPreview(preservePlayback: true);
         }
     }
 
-    public bool HasAnimationPreview => _animationPreviewTimeline?.Frames.Count > 0;
+    public bool HasAnimationPreview => _animationPreviewTimeline?.Frames.Count > 0 || _animationPreviewTimeline?.SoundEvents.Count > 0;
     public bool HasAnimationPreviewConditions => AnimationPreviewConditions.Count > 0;
     public bool CanControlAnimationPreview => HasAnimationPreview;
     public double AnimationPreviewMinimumMs => _animationPreviewTimeline?.StartTimeMs ?? 0;
-    public double AnimationPreviewMaximumMs => _animationPreviewTimeline?.EndTimeMs ?? 1;
+    public double AnimationPreviewMaximumMs => _animationPreviewTimeline is not { } timeline ? 1 :
+        AnimationPreviewLoop || !AnimationSoundEnabled || !AnimationPreviewWaitForAudio ? timeline.EndTimeMs :
+        Math.Max(timeline.EndTimeMs, Math.Max(_predictedAudioEndMs, _runningAudioEndMs));
     public string AnimationPreviewPlayPauseLabel => IsAnimationPreviewPlaying ? "Pause" : "Play";
     public string AnimationPreviewPositionLabel => _animationPreviewTimeline is null
         ? "No animation timeline"
-        : $"{Math.Round(AnimationPreviewPositionMs):0} ms   ({_animationPreviewTimeline.StartTimeMs} … {_animationPreviewTimeline.EndTimeMs} ms)";
+        : $"{Math.Round(AnimationPreviewPositionMs):0} ms   ({_animationPreviewTimeline.StartTimeMs} … {AnimationPreviewMaximumMs:0} ms)";
     public string AnimationPreviewFrameInfo => CurrentAnimationPreviewFrame is null
         ? "No primary frame selected."
         : $"Preview frame {_animationPreviewFrameIndex + 1}/{_animationPreviewTimeline!.Frames.Count} · source [{_animationPreviewTimeline.PrimaryTrackTagName}] {CurrentAnimationPreviewFrame.SourceFrameOrdinal + 1}, image step {CurrentAnimationPreviewFrame.SequenceOrdinal + 1} · {CurrentAnimationPreviewFrame.DurationMs} ms" +
@@ -799,17 +965,15 @@ public partial class MainWindowViewModel : ViewModelBase
             .Select(x => x!.Trim())
             .ToArray();
         var bindings = GetCurrentProjectFieldBindings(fieldPath).ToList();
-        var currentValueSet = values.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var comparer = CatalogPickerSelection.ValueComparer(emissionKind);
+        var currentValueSet = values.ToHashSet(comparer);
         if (bindings.Any(x => !currentValueSet.Contains(x.EmittedValue)))
             bindings.Clear();
 
         var selections = new List<CatalogPickerSelection>();
         foreach (var value in values)
         {
-            var bindingIndex = bindings.FindIndex(x => string.Equals(
-                x.EmittedValue,
-                value,
-                StringComparison.OrdinalIgnoreCase));
+            var bindingIndex = bindings.FindIndex(x => comparer.Equals(x.EmittedValue, value));
             var binding = bindingIndex >= 0 ? bindings[bindingIndex] : null;
             if (bindingIndex >= 0)
                 bindings.RemoveAt(bindingIndex);
@@ -899,15 +1063,19 @@ public partial class MainWindowViewModel : ViewModelBase
         }
     }
 
-    public bool UnitHasBaseUnit => SelectedUnit?.Document.Unit.BaseUnits.Count > 0;
+    public bool UnitHasBaseUnit => SelectedUnit?.Document.Unit is { } unit &&
+        (unit.EditedBaseUnitId is { } id ? !string.IsNullOrWhiteSpace(id) :
+            unit.BaseUnits.Count > 0 || !string.IsNullOrWhiteSpace(RegisteredBaseId));
 
     public string? UnitInheritanceInfo
     {
         get
         {
+            if (SelectedUnit?.Document.Unit.EditedBaseUnitId is { } edited)
+                return string.IsNullOrWhiteSpace(edited) ? null : $"Derived from '{edited.Trim()}'. " + UnitEffectiveDisplayInfo;
             var baseUnits = SelectedUnit?.Document.Unit.BaseUnits;
             if (baseUnits is null || baseUnits.Count == 0)
-                return null;
+                return RegisteredBaseId is { } registered ? $"Derived from '{registered}'. " + UnitEffectiveDisplayInfo : null;
 
             var ids = baseUnits
                 .Select(x => x.Id)
@@ -963,8 +1131,12 @@ public partial class MainWindowViewModel : ViewModelBase
             PushCurrentVisualVariantFieldsIntoModel();
             PushCurrentUnitFieldsIntoModel();
 
+            PrepareUnitConditions(value);
             if (SetField(ref _selectedUnit, value))
+            {
                 OnSelectedUnitChanged();
+                NotifyUnitConditions();
+            }
             }
             finally
             {
@@ -1021,12 +1193,15 @@ public partial class MainWindowViewModel : ViewModelBase
         set
         {
             if (SetField(ref _selectedAbilityApplication, value))
+            {
                 OnPropertyChanged(nameof(CanRemoveSelectedAbilityApplication));
+                OnPropertyChanged(nameof(CanInspectAbilityOverview));
+            }
         }
     }
 
     public bool CanRemoveSelectedAbilityApplication =>
-        CanEditDocument && SelectedAbilityApplication is not null;
+        CanEditDocument && CanRemoveOverviewRow(SelectedAbilityApplication, false);
 
     public ObservableCollection<string> InlineAbilityDefinitions { get; } = new();
 
@@ -1070,12 +1245,15 @@ public partial class MainWindowViewModel : ViewModelBase
         set
         {
             if (SetField(ref _selectedAttackSpecialApplication, value))
+            {
                 OnPropertyChanged(nameof(CanRemoveSelectedAttackSpecialApplication));
+                OnPropertyChanged(nameof(CanInspectSpecialOverview));
+            }
         }
     }
 
     public bool CanRemoveSelectedAttackSpecialApplication =>
-        CanEditDocument && SelectedAttack is { IsInherited: false } && SelectedAttackSpecialApplication is not null;
+        CanEditDocument && SelectedAttack is { IsInherited: false } && CanRemoveOverviewRow(SelectedAttackSpecialApplication, true);
 
     public ObservableCollection<string> SelectedAttackInlineSpecialDefinitions { get; } = new();
 
@@ -1138,7 +1316,7 @@ public partial class MainWindowViewModel : ViewModelBase
 
     public string? UnitNameWml
     {
-        get => UnitLiteralText(RootDisplayValue(_unitNameWml, "name"));
+        get => UnitLiteralText(DisplayRootMacroText(_unitNameWml, "name"));
         set => SetUnitLiteral(ref _unitNameWml, value, "name", true, UnitNameIsEditable);
     }
 
@@ -1185,7 +1363,10 @@ public partial class MainWindowViewModel : ViewModelBase
     private string? _visualNameWml;
     public string? VisualNameWml
     {
-        get => UnitLiteralText(VisualDisplayValue(_visualNameWml, "name"));
+        get => UnitLiteralText(SelectedVisualVariant is { IsDefault: true }
+            ? DisplayRootMacroText(_visualNameWml, "name")
+            : DisplayMacroScalar(VisualDisplayValue(_visualNameWml, "name") ?? BoundedMacroValue(
+                SelectedVisualVariant?.Document?.EditableBlock, SelectedVisualVariant?.Document?.Variant.FieldStates.GetValueOrDefault("name"), "name")));
         set => SetVisualName(ref _visualNameWml, value);
     }
 
@@ -1203,7 +1384,10 @@ public partial class MainWindowViewModel : ViewModelBase
         set
         {
             if (SetVisualDisplayValue(ref _visualImage, value, "image"))
+            {
                 OnPropertyChanged(nameof(VisualImageInheritanceInfo));
+                OnPropertyChanged(nameof(VisualImagePath));
+            }
         }
     }
 
@@ -1215,6 +1399,7 @@ public partial class MainWindowViewModel : ViewModelBase
         {
             if (SetVisualDisplayValue(ref _visualProfile, value, "profile"))
             {
+                OnPropertyChanged(nameof(VisualProfilePath));
                 OnPropertyChanged(nameof(VisualPortraitInheritanceInfo));
                 OnPropertyChanged(nameof(VisualSmallProfileInheritanceInfo));
             }
@@ -1228,7 +1413,10 @@ public partial class MainWindowViewModel : ViewModelBase
         set
         {
             if (SetVisualDisplayValue(ref _visualSmallProfile, value, "small_profile"))
+            {
+                OnPropertyChanged(nameof(VisualSmallProfilePath));
                 OnPropertyChanged(nameof(VisualSmallProfileInheritanceInfo));
+            }
         }
     }
 
@@ -1269,7 +1457,11 @@ public partial class MainWindowViewModel : ViewModelBase
     public string? UnitLevel
     {
         get => RootDisplayValue(_unitLevel, "level");
-        set => SetRootDisplayValue(ref _unitLevel, value, "level");
+        set
+        {
+            if (SetRootDisplayValue(ref _unitLevel, value, "level") && !IsSynchronizingUi)
+                OnPropertyChanged(nameof(GeneralFlags));
+        }
     }
 
     private string? _unitAlignment;
@@ -1285,7 +1477,12 @@ public partial class MainWindowViewModel : ViewModelBase
     public string? UnitAdvancesTo
     {
         get => UnitLiteralText(RootDisplayValue(_unitAdvancesTo, "advances_to"));
-        set => SetUnitLiteral(ref _unitAdvancesTo, value, "advances_to", false, UnitAdvancesToIsEditable);
+        set
+        {
+            var previous = _unitAdvancesTo;
+            SetUnitLiteral(ref _unitAdvancesTo, value, "advances_to", false, UnitAdvancesToIsEditable);
+            if (previous != _unitAdvancesTo) OnPropertyChanged(nameof(UnitAmlas));
+        }
     }
 
     private string? _unitCost;
@@ -1308,7 +1505,7 @@ public partial class MainWindowViewModel : ViewModelBase
 
     public string? UnitDescriptionWml
     {
-        get => UnitLiteralText(RootDisplayValue(_unitDescriptionWml, "description"));
+        get => UnitLiteralText(DisplayRootMacroText(_unitDescriptionWml, "description"));
         set => SetUnitLiteral(ref _unitDescriptionWml, value, "description", true, UnitDescriptionIsEditable);
     }
 
@@ -1373,6 +1570,7 @@ public partial class MainWindowViewModel : ViewModelBase
         _unitSourcePublicationDepth++;
         try
         {
+        _conditionStates.Clear();
         ClearUnitEffectiveDraftTracking();
         _loadedAssetInternalId = null;
         _currentUnitAsset = null;
@@ -1398,6 +1596,8 @@ public partial class MainWindowViewModel : ViewModelBase
         VisualVariants.Clear();
         ResolvedUnitValues.Clear();
         OnPropertyChanged(nameof(HasResolvedUnitValues));
+        OnPropertyChanged(nameof(HasUnitMacroIssues));
+        OnPropertyChanged(nameof(UnitMacroIssues));
 
         SelectedAbilityMacro = null;
         SelectedAbilityRegistryId = null;
@@ -1428,6 +1628,7 @@ public partial class MainWindowViewModel : ViewModelBase
         _unitSourcePublicationDepth++;
         try
         {
+        _conditionStates.Clear();
         ClearUnitEffectiveDraftTracking();
         _loadedAssetInternalId = asset.InternalId;
         _currentUnitAsset = asset;
@@ -1488,7 +1689,8 @@ public partial class MainWindowViewModel : ViewModelBase
     public string? RenderPatchedFile(string destinationTextDomain)
         => RenderPatchedFileCore(destinationTextDomain);
 
-    private string? RenderPatchedFileCore(string? destinationTextDomain)
+    private string? RenderPatchedFileCore(string? destinationTextDomain, List<UnitConditionalEditReceipt>? receipts = null,
+        string? receiptUnit = null)
     {
         if (Units.Count == 0)
             return null;
@@ -1498,12 +1700,14 @@ public partial class MainWindowViewModel : ViewModelBase
         var originals = Units.Select(unit => unit.Document).ToArray();
         // Rendering must not advance editable blocks before Save succeeds.
         var docs = originals.Select(CloneUnitDraftDocument).ToArray();
-        if (destinationTextDomain is null) return UnitTypeFileRenderer.RenderPatchedFile(docs);
+        string Restore(UnitTypeDocument doc, string block) => RestoreUnitConditions(doc, block,
+            receiptUnit is null || receiptUnit == doc.InternalId ? receipts : null);
+        if (destinationTextDomain is null) return UnitTypeFileRenderer.RenderPatchedFileCore(docs, null, null, Restore);
         var touched = new Dictionary<UnitTypeDocument, IReadOnlySet<string>>();
         for (var index = 0; index < docs.Length; index++)
             if (_unitEffectiveTouched.TryGetValue(originals[index], out var fields))
                 touched.Add(docs[index], fields.ToHashSet(StringComparer.Ordinal));
-        return UnitTypeFileRenderer.RenderPatchedFile(docs, destinationTextDomain, touched);
+        return UnitTypeFileRenderer.RenderPatchedFileCore(docs, destinationTextDomain, touched, Restore);
     }
 
     public void AddAbilityMacro()
@@ -1520,7 +1724,7 @@ public partial class MainWindowViewModel : ViewModelBase
         NewAbilityMacro = "";
         Status = "Added ability macro.";
         OnPropertyChanged(nameof(AbilityMacros));
-        RebuildAbilitySpecialRegistryPickerOptions();
+        RebuildAbilityPickerOptions();
         SignalDocumentChanged();
     }
 
@@ -1539,7 +1743,7 @@ public partial class MainWindowViewModel : ViewModelBase
         SelectedAbilityMacro = null;
         Status = "Removed ability macro.";
         OnPropertyChanged(nameof(AbilityMacros));
-        RebuildAbilitySpecialRegistryPickerOptions();
+        RebuildAbilityPickerOptions();
         SignalDocumentChanged();
     }
 
@@ -1557,16 +1761,21 @@ public partial class MainWindowViewModel : ViewModelBase
         SelectedAbilityRegistryId = null;
         Status = "Removed ability registry id.";
         OnPropertyChanged(nameof(AbilityRegistryIds));
-        RebuildAbilitySpecialRegistryPickerOptions();
+        RebuildAbilityPickerOptions();
         SignalDocumentChanged();
     }
 
     public void RemoveSelectedAbilityApplication()
     {
-        if (IsReadOnly || SelectedUnit is null || SelectedAbilityApplication is null)
+        if (!CanRemoveSelectedAbilityApplication || SelectedUnit is null || SelectedAbilityApplication is null)
             return;
 
         var selected = SelectedAbilityApplication;
+        if (selected.Inline is not null || selected.AuthoredCallOccurrence.HasValue)
+        {
+            RemoveInlineApplication(selected, false);
+            return;
+        }
         var previousSelections = GetCurrentAbilityCatalogSelections();
         if (selected.EmissionKind == CatalogPickerEmissionKind.MacroInvocation)
         {
@@ -1592,7 +1801,7 @@ public partial class MainWindowViewModel : ViewModelBase
         }
 
         SelectedAbilityApplication = null;
-        RebuildAbilitySpecialRegistryPickerOptions();
+        RebuildAbilityPickerOptions();
         Status = "Removed ability reference.";
         SignalDocumentChanged();
         RaiseProjectLibraryBindingSelection(
@@ -1626,7 +1835,7 @@ public partial class MainWindowViewModel : ViewModelBase
         NewAttackSpecial = "";
         Status = "Added attack special macro.";
         OnPropertyChanged(nameof(SelectedAttackSpecials));
-        RebuildAbilitySpecialRegistryPickerOptions();
+        RebuildWeaponSpecialPickerOptions();
         SignalDocumentChanged();
     }
 
@@ -1645,7 +1854,7 @@ public partial class MainWindowViewModel : ViewModelBase
         SelectedAttackSpecial = null;
         Status = "Removed attack special macro.";
         OnPropertyChanged(nameof(SelectedAttackSpecials));
-        RebuildAbilitySpecialRegistryPickerOptions();
+        RebuildWeaponSpecialPickerOptions();
         SignalDocumentChanged();
     }
 
@@ -1663,16 +1872,21 @@ public partial class MainWindowViewModel : ViewModelBase
         SelectedAttackSpecialRegistryId = null;
         Status = "Removed weapon-special registry id.";
         OnPropertyChanged(nameof(SelectedAttackSpecialRegistryIds));
-        RebuildAbilitySpecialRegistryPickerOptions();
+        RebuildWeaponSpecialPickerOptions();
         SignalDocumentChanged();
     }
 
     public void RemoveSelectedAttackSpecialApplication()
     {
-        if (IsReadOnly || SelectedAttack is null || SelectedAttack.IsInherited || SelectedAttackSpecialApplication is null)
+        if (!CanRemoveSelectedAttackSpecialApplication || SelectedAttack is null || SelectedAttackSpecialApplication is null)
             return;
 
         var selected = SelectedAttackSpecialApplication;
+        if (selected.Inline is not null || selected.AuthoredCallOccurrence.HasValue)
+        {
+            RemoveInlineApplication(selected, true);
+            return;
+        }
         var previousSelections = GetCurrentAttackSpecialCatalogSelections();
         if (selected.EmissionKind == CatalogPickerEmissionKind.MacroInvocation)
         {
@@ -1698,7 +1912,7 @@ public partial class MainWindowViewModel : ViewModelBase
         }
 
         SelectedAttackSpecialApplication = null;
-        RebuildAbilitySpecialRegistryPickerOptions();
+        RebuildWeaponSpecialPickerOptions();
         Status = "Removed weapon-special reference.";
         SignalDocumentChanged();
         var attackIndex = Attacks.IndexOf(SelectedAttack);
@@ -1724,6 +1938,8 @@ public partial class MainWindowViewModel : ViewModelBase
 
     private void OnSelectedUnitChanged()
 {
+    _unitRowImageLoads.Clear();
+    UpdateUnitProcessing();
     RunUiSync(() =>
     {
         ResetUnitEffectiveDisplay();
@@ -1742,6 +1958,8 @@ public partial class MainWindowViewModel : ViewModelBase
         VisualVariants.Clear();
         ResolvedUnitValues.Clear();
         OnPropertyChanged(nameof(HasResolvedUnitValues));
+        OnPropertyChanged(nameof(HasUnitMacroIssues));
+        OnPropertyChanged(nameof(UnitMacroIssues));
 
         UnitId = null;
         UnitNameWml = null;
@@ -2184,6 +2402,8 @@ public partial class MainWindowViewModel : ViewModelBase
     {
         if (IsReadOnly)
             return false;
+        if (ReferenceEquals(states, SelectedUnit?.Document.Unit.FieldStates) && TryGetNumericMacroValue(key, out _))
+            return false;
 
         if (states is null)
             return true;
@@ -2193,14 +2413,17 @@ public partial class MainWindowViewModel : ViewModelBase
 
     private bool HasRawEditor(IReadOnlyDictionary<string, WmlFieldSafetyState>? states, string key)
     {
-        if (IsReadOnly || states is null)
+        if (states is null)
             return false;
 
-        return states.TryGetValue(key, out var state) && WmlFieldSafetyRawEditor.CanOpenRawEditor(state);
+        return states.TryGetValue(key, out var state) && !state.IsAbsentBesideCode && WmlFieldSafetyRawEditor.CanOpenRawEditor(state);
     }
 
     private void RaiseEditingStateChanged()
     {
+        NotifyRecallCost();
+        NotifyBaseUnitEditingState();
+        OnPropertyChanged(nameof(GeneralFlags));
         RaiseAttackEditingStateChanged();
         OnPropertyChanged(nameof(UnitIdIsEditable));
         OnPropertyChanged(nameof(UnitNameIsEditable));
@@ -2358,7 +2581,7 @@ public partial class MainWindowViewModel : ViewModelBase
             return null;
 
         var tempDoc = UnitTypeImporter.ImportSingleUnitFromRawText(currentUnitBlockText);
-        if (!tempDoc.Unit.FieldStates.TryGetValue(key, out var state))
+        if (!tempDoc.Unit.FieldStates.TryGetValue(key, out var state) || state.IsAbsentBesideCode)
             return null;
 
         return WmlFieldSafetyRawEditor.GetRawText(tempDoc.EditableBlock, state);
@@ -2374,7 +2597,8 @@ public partial class MainWindowViewModel : ViewModelBase
             return;
 
         var tempDoc = UnitTypeImporter.ImportSingleUnitFromRawText(currentUnitBlockText);
-        if (!tempDoc.Unit.FieldStates.TryGetValue(key, out var state))
+        if (!tempDoc.Unit.FieldStates.TryGetValue(key, out var state) || state.IsAbsentBesideCode ||
+            WmlFieldSafetyRawEditor.GetRawText(tempDoc.EditableBlock, state) is not { } current || current == newText)
             return;
 
         WmlFieldSafetyRawEditor.ApplyEditedRawText(tempDoc.EditableBlock, state, newText);
@@ -2390,7 +2614,7 @@ public partial class MainWindowViewModel : ViewModelBase
             return null;
 
         var tempDoc = UnitTypeImporter.ImportSingleAttackFromRawText(currentAttackBlockText);
-        if (!tempDoc.Attack.FieldStates.TryGetValue(key, out var state))
+        if (!tempDoc.Attack.FieldStates.TryGetValue(key, out var state) || state.IsAbsentBesideCode)
             return null;
 
         return WmlFieldSafetyRawEditor.GetRawText(tempDoc.EditableBlock, state);
@@ -2410,7 +2634,8 @@ public partial class MainWindowViewModel : ViewModelBase
             return;
 
         var tempDoc = UnitTypeImporter.ImportSingleAttackFromRawText(currentAttackBlockText);
-        if (!tempDoc.Attack.FieldStates.TryGetValue(key, out var state))
+        if (!tempDoc.Attack.FieldStates.TryGetValue(key, out var state) || state.IsAbsentBesideCode ||
+            WmlFieldSafetyRawEditor.GetRawText(tempDoc.EditableBlock, state) is not { } current || current == newText)
             return;
 
         WmlFieldSafetyRawEditor.ApplyEditedRawText(tempDoc.EditableBlock, state, newText);
@@ -2617,6 +2842,8 @@ public partial class MainWindowViewModel : ViewModelBase
             return;
         _hasWesnothInstallPathBinding = true;
         _wesnothInstallPath = path;
+        NotifyUnitConditions();
+        UpdateAnimationTerrainImage();
         RefreshUnitPreview();
     }
 
@@ -2628,160 +2855,99 @@ public partial class MainWindowViewModel : ViewModelBase
         { return path; }
     }
 
-    private void RefreshUnitPreview()
+    // A slot owns its last verified pixels while the current unit is selected.
+    // A revoked route immediately hides them. A later verified route must match
+    // the bytes or the engine's exact render key before they can be published again.
+    private sealed class UnitArtwork : IDisposable
+    {
+        public string? BaseHash;
+        public string? RenderKey;
+        public Bitmap? Pixels;
+        public string? Status;
+        public UnitVisualPreviewIndicatorState Indicator;
+        public bool IsRendering;
+        public CancellationTokenSource? Render;
+        public bool Visible;
+
+        public void Dispose()
+        {
+            Render?.Cancel();
+            Render?.Dispose();
+            Pixels?.Dispose();
+        }
+    }
+
+    private readonly Dictionary<UnitVisualPreviewSlot, UnitArtwork> _unitArtwork = new();
+    private UnitDocVm? _artworkUnit;
+    private string? _artworkInstallPath;
+
+    private void ReleaseUnitArtwork()
     {
         _imageExpressionRenderCancellation?.Cancel();
         _imageExpressionRenderCancellation?.Dispose();
-        _imageExpressionRenderCancellation = new CancellationTokenSource();
-        var renderToken = _imageExpressionRenderCancellation.Token;
-        var previewGeneration = ++_imagePreviewGeneration;
-
-        SetUnitImagePreviewBitmap(null);
-        SetUnitPortraitPreviewBitmap(null);
-        UnitImagePreviewResolvedPath = null;
-        UnitPortraitPreviewResolvedPath = null;
-        UnitImagePreviewStatus = "No unit image reference.";
-        UnitPortraitPreviewStatus = "No portrait reference.";
-        SetPreviewIndicatorState(UnitVisualPreviewSlot.RootImage, UnitVisualPreviewIndicatorState.None);
-        SetPreviewIndicatorState(UnitVisualPreviewSlot.RootPortrait, UnitVisualPreviewIndicatorState.None);
-
-        if (SelectedUnit is null)
-        {
-            RefreshSelectedVisualPreview(previewGeneration, renderToken);
-            return;
-        }
-
-        var image = ResolveEffectiveKind(WccAssetReferenceKind.Image);
-        UnitImagePreviewResolvedPath = image.ResolvedAbsolutePath;
-        SetUnitImagePreviewBitmap(BitmapFileLoader.TryLoad(image.ResolvedAbsolutePath));
-        UnitImagePreviewStatus = BuildUnitVisualStatus(image, UnitImagePreviewBitmap);
-        SetPreviewIndicatorState(
-            UnitVisualPreviewSlot.RootImage,
-            GetInitialPreviewIndicatorState(image, UnitImagePreviewBitmap));
-        QueueImageExpressionPreview(
-            image,
-            UnitVisualPreviewSlot.RootImage,
-            previewGeneration,
-            renderToken);
-
-        var portrait = ResolveEffectiveKind(WccAssetReferenceKind.Portrait);
-        UnitPortraitPreviewResolvedPath = portrait.ResolvedAbsolutePath;
-        SetUnitPortraitPreviewBitmap(BitmapFileLoader.TryLoad(portrait.ResolvedAbsolutePath));
-        UnitPortraitPreviewStatus = BuildUnitVisualStatus(portrait, UnitPortraitPreviewBitmap);
-        SetPreviewIndicatorState(
-            UnitVisualPreviewSlot.RootPortrait,
-            GetInitialPreviewIndicatorState(portrait, UnitPortraitPreviewBitmap));
-        QueueImageExpressionPreview(
-            portrait,
-            UnitVisualPreviewSlot.RootPortrait,
-            previewGeneration,
-            renderToken);
-
-        RefreshAttackIconPreviews();
-        RefreshSelectedVisualPreview(previewGeneration, renderToken);
+        _imageExpressionRenderCancellation = null;
+        _artworkUnit = null;
+        foreach (var art in _unitArtwork.Values) art.Dispose();
+        _unitArtwork.Clear();
     }
 
-    private void RefreshSelectedVisualPreview(
-        int previewGeneration,
-        CancellationToken renderToken)
+    private void RefreshUnitPreview()
     {
-        SetGenderVariantImagePreviewBitmap(null);
-        SetGenderVariantPortraitPreviewBitmap(null);
-        GenderVariantImagePreviewResolvedPath = null;
-        GenderVariantPortraitPreviewResolvedPath = null;
-        GenderVariantImagePreviewStatus = "No selected gender variant.";
-        GenderVariantPortraitPreviewStatus = "No selected gender variant.";
-        SetSelectedVisualSmallProfilePreviewBitmap(null);
-        SelectedVisualSmallProfilePreviewResolvedPath = null;
-        SelectedVisualSmallProfilePreviewStatus = "No selected visual variant.";
-        SetPreviewIndicatorState(UnitVisualPreviewSlot.VariantImage, UnitVisualPreviewIndicatorState.None);
-        SetPreviewIndicatorState(UnitVisualPreviewSlot.VariantPortrait, UnitVisualPreviewIndicatorState.None);
-        SetPreviewIndicatorState(UnitVisualPreviewSlot.SelectedSmallPortrait, UnitVisualPreviewIndicatorState.None);
-
-        if (SelectedUnit is null || SelectedVisualVariant is null)
+        if (IsSavedUnitPresentationPending) return;
+        var generation = ++_imagePreviewGeneration;
+        if (_imageExpressionRenderCancellation is null || !ReferenceEquals(_artworkUnit, SelectedUnit) ||
+            _artworkInstallPath != _wesnothInstallPath)
         {
-            RaiseSelectedVisualPreviewChanged();
-            return;
+            ReleaseUnitArtwork();
+            _imageExpressionRenderCancellation = new();
+            _artworkUnit = SelectedUnit;
+            _artworkInstallPath = _wesnothInstallPath;
         }
 
-        if (SelectedVisualVariant.IsDefault)
+        PublishUnitArtwork(UnitVisualPreviewSlot.RootImage, SelectedUnit is null ? null :
+            ResolveEffectiveKind(WccAssetReferenceKind.Image), generation);
+        if (generation != _imagePreviewGeneration) return;
+        PublishUnitArtwork(UnitVisualPreviewSlot.RootPortrait, SelectedUnit is null ? null :
+            ResolveEffectiveKind(WccAssetReferenceKind.Portrait), generation);
+        if (generation != _imagePreviewGeneration) return;
+        RefreshAttackIconPreviews();
+        if (generation != _imagePreviewGeneration) return;
+        if (SelectedUnit is not null && SelectedVisualVariant is { IsDefault: false }) RefreshVariantArtwork(generation);
+        else
         {
-            RefreshSelectedSmallProfilePreview(previewGeneration, renderToken);
-            RaiseSelectedVisualPreviewChanged();
-            return;
+            PublishUnitArtwork(UnitVisualPreviewSlot.VariantImage, null, generation);
+            PublishUnitArtwork(UnitVisualPreviewSlot.VariantPortrait, null, generation);
         }
-
-        var previewDocument = EffectivePreviewDocument();
-        var variant = SelectedVisualVariant.Document is { } selectedVariant
-            ? EffectivePreviewVariant(previewDocument, selectedVariant) : null;
-        var image = variant is null ? UnmappedGenderPreview() : _currentUnitAsset is not null
-            ? WccUnitPreviewPathResolver.ResolveGenderVariantKind(
-                _currentUnitAsset,
-                previewDocument,
-                variant,
-                WccAssetReferenceKind.Image,
-                _wesnothInstallPath)
-            : WccUnitPreviewPathResolver.ResolveGenderVariantKind(
-                _currentSourcePath,
-                _currentSourceOrigin,
-                previewDocument,
-                variant,
-                WccAssetReferenceKind.Image,
-                _wesnothInstallPath);
-        image = ApplyCapturedImageResourceContext(image);
-        GenderVariantImagePreviewResolvedPath = image.ResolvedAbsolutePath;
-        SetGenderVariantImagePreviewBitmap(BitmapFileLoader.TryLoad(image.ResolvedAbsolutePath));
-        GenderVariantImagePreviewStatus = BuildUnitVisualStatus(image, GenderVariantImagePreviewBitmap);
-        SetPreviewIndicatorState(
-            UnitVisualPreviewSlot.VariantImage,
-            GetInitialPreviewIndicatorState(image, GenderVariantImagePreviewBitmap));
-        QueueImageExpressionPreview(
-            image,
-            UnitVisualPreviewSlot.VariantImage,
-            previewGeneration,
-            renderToken);
-
-        var portrait = variant is null ? UnmappedGenderPreview() : _currentUnitAsset is not null
-            ? WccUnitPreviewPathResolver.ResolveGenderVariantKind(
-                _currentUnitAsset,
-                previewDocument,
-                variant,
-                WccAssetReferenceKind.Portrait,
-                _wesnothInstallPath)
-            : WccUnitPreviewPathResolver.ResolveGenderVariantKind(
-                _currentSourcePath,
-                _currentSourceOrigin,
-                previewDocument,
-                variant,
-                WccAssetReferenceKind.Portrait,
-                _wesnothInstallPath);
-        portrait = ApplyCapturedImageResourceContext(portrait);
-        GenderVariantPortraitPreviewResolvedPath = portrait.ResolvedAbsolutePath;
-        SetGenderVariantPortraitPreviewBitmap(BitmapFileLoader.TryLoad(portrait.ResolvedAbsolutePath));
-        GenderVariantPortraitPreviewStatus = BuildUnitVisualStatus(
-            portrait,
-            GenderVariantPortraitPreviewBitmap);
-        SetPreviewIndicatorState(
-            UnitVisualPreviewSlot.VariantPortrait,
-            GetInitialPreviewIndicatorState(portrait, GenderVariantPortraitPreviewBitmap));
-        QueueImageExpressionPreview(
-            portrait,
-            UnitVisualPreviewSlot.VariantPortrait,
-            previewGeneration,
-            renderToken);
-        RefreshSelectedSmallProfilePreview(previewGeneration, renderToken);
+        if (generation != _imagePreviewGeneration) return;
+        if (SelectedUnit is not null && SelectedVisualVariant is not null) RefreshSelectedSmallProfilePreview(generation);
+        else PublishUnitArtwork(UnitVisualPreviewSlot.SelectedSmallPortrait, null, generation);
         RaiseSelectedVisualPreviewChanged();
     }
 
-    private void RefreshSelectedSmallProfilePreview(
-        int previewGeneration,
-        CancellationToken renderToken)
+    private void RefreshVariantArtwork(int generation, WccAssetReferenceKind? changed = null)
     {
-        if (SelectedUnit is null || SelectedVisualVariant is null)
-            return;
+        var previewDocument = EffectivePreviewDocument();
+        var variant = SelectedVisualVariant!.Document is { } selectedVariant
+            ? EffectivePreviewVariant(previewDocument, selectedVariant) : null;
+        if (changed != WccAssetReferenceKind.Portrait)
+            PublishUnitArtwork(UnitVisualPreviewSlot.VariantImage, Resolve(WccAssetReferenceKind.Image), generation);
+        if (generation == _imagePreviewGeneration && changed != WccAssetReferenceKind.Image)
+            PublishUnitArtwork(UnitVisualPreviewSlot.VariantPortrait, Resolve(WccAssetReferenceKind.Portrait), generation);
 
+        WccUnitPreviewResolution Resolve(WccAssetReferenceKind kind)
+        {
+            var result = variant is null ? UnmappedGenderPreview() : _currentUnitAsset is { } asset
+                ? WccUnitPreviewPathResolver.ResolveGenderVariantKind(asset, previewDocument, variant, kind, _wesnothInstallPath)
+                : WccUnitPreviewPathResolver.ResolveGenderVariantKind(_currentSourcePath, _currentSourceOrigin,
+                    previewDocument, variant, kind, _wesnothInstallPath);
+            return ApplyCapturedImageResourceContext(result);
+        }
+    }
+
+    private void RefreshSelectedSmallProfilePreview(int generation)
+    {
         WccUnitPreviewResolution smallProfile;
-        if (SelectedVisualVariant.IsDefault)
+        if (SelectedVisualVariant!.IsDefault)
         {
             smallProfile = _currentUnitAsset is not null
                 ? WccUnitPreviewPathResolver.ResolveSmallProfile(
@@ -2813,135 +2979,153 @@ public partial class MainWindowViewModel : ViewModelBase
                     _wesnothInstallPath);
         }
 
-        smallProfile = ApplyCapturedImageResourceContext(smallProfile);
-        SelectedVisualSmallProfilePreviewResolvedPath = smallProfile.ResolvedAbsolutePath;
-        SetSelectedVisualSmallProfilePreviewBitmap(
-            BitmapFileLoader.TryLoad(smallProfile.ResolvedAbsolutePath));
-        SelectedVisualSmallProfilePreviewStatus = BuildUnitVisualStatus(
-            smallProfile,
-            SelectedVisualSmallProfilePreviewBitmap);
-        SetPreviewIndicatorState(
-            UnitVisualPreviewSlot.SelectedSmallPortrait,
-            GetInitialPreviewIndicatorState(
-                smallProfile,
-                SelectedVisualSmallProfilePreviewBitmap));
-        QueueImageExpressionPreview(
-            smallProfile,
-            UnitVisualPreviewSlot.SelectedSmallPortrait,
-            previewGeneration,
-            renderToken);
+        PublishUnitArtwork(UnitVisualPreviewSlot.SelectedSmallPortrait, ApplyCapturedImageResourceContext(smallProfile), generation);
     }
 
-    private void QueueImageExpressionPreview(
-        WccUnitPreviewResolution resolution,
-        UnitVisualPreviewSlot slot,
-        int previewGeneration,
-        CancellationToken renderToken)
+    private void PublishUnitArtwork(UnitVisualPreviewSlot slot, WccUnitPreviewResolution? resolution, int generation)
     {
-        var expression = WccImageExpressionParser.TryParse(resolution.RawExpression);
-        if (expression is not { HasModifiers: true } || !resolution.IsResolved)
+        if (generation != _imagePreviewGeneration) return;
+        if (!_unitArtwork.TryGetValue(slot, out var art)) _unitArtwork[slot] = art = new();
+        art.Visible = resolution?.IsResolved == true;
+        SetArtworkPath(slot, resolution?.ResolvedAbsolutePath);
+        if (generation != _imagePreviewGeneration) return;
+        if (resolution is null || !art.Visible)
+        {
+            SetArtworkBitmap(slot, null);
+            if (generation != _imagePreviewGeneration) return;
+            SetExpressionPreviewStatus(slot, resolution is not null ? BuildUnitVisualStatus(resolution, null) : slot switch
+            {
+                UnitVisualPreviewSlot.RootImage => "No unit image reference.",
+                UnitVisualPreviewSlot.RootPortrait => "No portrait reference.",
+                UnitVisualPreviewSlot.SelectedSmallPortrait => "No selected visual variant.",
+                _ => "No selected gender variant."
+            });
+            if (generation == _imagePreviewGeneration)
+                SetPreviewIndicatorState(slot, resolution is null ? UnitVisualPreviewIndicatorState.None : GetInitialPreviewIndicatorState(resolution, null));
             return;
+        }
 
-        SetExpressionPreviewStatus(
-            slot,
-            $"Rendering {resolution.SourceLabel} image expression with Wesnoth...");
-        SetPreviewIndicatorState(slot, UnitVisualPreviewIndicatorState.Rendering);
-        _ = RenderImageExpressionPreviewAsync(
-            resolution,
-            slot,
-            previewGeneration,
-            renderToken);
+        var expression = WccImageExpressionParser.TryParse(resolution.RawExpression);
+        var prepared = expression?.HasModifiers == true ? _imageExpressionRenderer.PreparePreview(
+            _wesnothInstallPath, resolution.RawExpression, resolution.ResolvedAbsolutePath) : null;
+        if (prepared?.CacheKey is { } key && key == art.RenderKey)
+        {
+            DisplayArtwork(slot, art, generation);
+            return;
+        }
+
+        art.Render?.Cancel();
+        art.Render?.Dispose();
+        art.Render = null;
+        art.IsRendering = false;
+        // A rendered bitmap differs from its base even when the base file stayed identical.
+        var loaded = BitmapFileLoader.LoadOrReuse(resolution.ResolvedAbsolutePath, art.BaseHash);
+        if (loaded.Hash is null || loaded.Bitmap is not null)
+        {
+            art.Pixels?.Dispose();
+            art.Pixels = loaded.Bitmap;
+        }
+        art.BaseHash = loaded.Hash;
+        art.RenderKey = prepared?.CacheKey;
+        art.Status = BuildUnitVisualStatus(resolution, art.Pixels);
+        art.Indicator = GetInitialPreviewIndicatorState(resolution, art.Pixels);
+        if (prepared is null)
+        {
+            DisplayArtwork(slot, art, generation);
+            return;
+        }
+
+        var request = CancellationTokenSource.CreateLinkedTokenSource(_imageExpressionRenderCancellation!.Token);
+        art.Render = request;
+        art.Status = $"Rendering {resolution.SourceLabel} image expression with Wesnoth...";
+        art.Indicator = UnitVisualPreviewIndicatorState.Rendering;
+        var token = request.Token;
+        DisplayArtwork(slot, art, generation);
+        if (!token.IsCancellationRequested)
+            _ = CompleteArtworkRenderAsync(slot, art, prepared, request, token);
     }
 
-    private async Task RenderImageExpressionPreviewAsync(
-        WccUnitPreviewResolution resolution,
-        UnitVisualPreviewSlot slot,
-        int previewGeneration,
-        CancellationToken renderToken)
+    private async Task CompleteArtworkRenderAsync(UnitVisualPreviewSlot slot, UnitArtwork art,
+        WccPreparedImageRender prepared, CancellationTokenSource request, CancellationToken token)
     {
         try
         {
-            var result = await _imageExpressionRenderer.RenderAsync(
-                _wesnothInstallPath,
-                resolution.RawExpression,
-                resolution.ResolvedAbsolutePath,
-                renderToken);
-            if (renderToken.IsCancellationRequested || previewGeneration != _imagePreviewGeneration)
-                return;
-
-            if (!result.IsSuccess || string.IsNullOrWhiteSpace(result.RenderedPath))
+            var work = prepared.RenderAsync(token);
+            if (!work.IsCompleted && !token.IsCancellationRequested)
             {
-                var status = result.Status ==
-                    WccImageExpressionRenderStatus.UnsupportedBinaryPathContext
-                    ? result.Diagnostic ??
-                      "Showing the resolved base image; exact rendering needs the owning package context."
+                art.IsRendering = true;
+                UpdateUnitProcessing();
+            }
+            var result = await work;
+            if (token.IsCancellationRequested) return;
+            var bitmap = result.IsSuccess ? BitmapFileLoader.TryLoad(result.RenderedPath) : null;
+            if (bitmap is not null)
+            {
+                art.Pixels?.Dispose();
+                art.Pixels = bitmap;
+                art.BaseHash = null;
+                art.Indicator = UnitVisualPreviewIndicatorState.Ready;
+                art.Status = result.Status == WccImageExpressionRenderStatus.CacheHit
+                    ? "Loaded cached Wesnoth image-expression preview." : "Rendered image expression with Wesnoth.";
+                if (result.HasNestedReferenceWarning)
+                    art.Status += " Nested image references still depend on Wesnoth's active binary-path context.";
+            }
+            else
+            {
+                // Missing inputs, failed renders and bad output may recover on refresh.
+                art.RenderKey = null;
+                art.Indicator = result.Status == WccImageExpressionRenderStatus.UnsupportedBinaryPathContext
+                    ? UnitVisualPreviewIndicatorState.Fallback : UnitVisualPreviewIndicatorState.Error;
+                art.Status = result.IsSuccess ? "Wesnoth rendered the image expression, but WCC could not display the cached PNG."
                     : $"The base image resolved, but Wesnoth could not render its image expression: {result.Diagnostic ?? result.Status.ToString()}";
-                SetExpressionPreviewStatus(
-                    slot,
-                    status);
-                SetPreviewIndicatorState(
-                    slot,
-                    result.Status == WccImageExpressionRenderStatus.UnsupportedBinaryPathContext
-                        ? UnitVisualPreviewIndicatorState.Fallback
-                        : UnitVisualPreviewIndicatorState.Error);
-                RaiseSelectedVisualPreviewChanged();
-                return;
             }
-
-            var bitmap = BitmapFileLoader.TryLoad(result.RenderedPath);
-            if (bitmap is null)
+            if (art.Visible && (!_requiresCapturedImageResources || HasCurrentCapturedImageResourceContext ||
+                CanKeepUnitArtworkWhileCheckingDraft))
             {
-                SetExpressionPreviewStatus(
-                    slot,
-                    "Wesnoth rendered the image expression, but WCC could not display the cached PNG.");
-                SetPreviewIndicatorState(slot, UnitVisualPreviewIndicatorState.Error);
+                DisplayArtwork(slot, art, _imagePreviewGeneration);
                 RaiseSelectedVisualPreviewChanged();
-                return;
             }
-
-            SetExpressionPreviewResult(slot, bitmap);
-            var cacheLabel = result.Status == WccImageExpressionRenderStatus.CacheHit
-                ? "Loaded cached Wesnoth image-expression preview."
-                : "Rendered image expression with Wesnoth.";
-            if (result.HasNestedReferenceWarning)
-            {
-                cacheLabel += " Nested image references still depend on Wesnoth's active binary-path context.";
-            }
-
-            SetExpressionPreviewStatus(slot, cacheLabel);
-            SetPreviewIndicatorState(slot, UnitVisualPreviewIndicatorState.Ready);
-            RaiseSelectedVisualPreviewChanged();
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        finally
         {
-            // A newer unit, variant, or field value superseded this preview.
+            if (ReferenceEquals(art.Render, request))
+            {
+                art.IsRendering = false;
+                UpdateUnitProcessing();
+            }
         }
     }
 
-    private void SetExpressionPreviewResult(
-        UnitVisualPreviewSlot slot,
-        Bitmap bitmap)
+    private void DisplayArtwork(UnitVisualPreviewSlot slot, UnitArtwork art, int generation)
+    {
+        SetArtworkBitmap(slot, art.Pixels);
+        if (generation != _imagePreviewGeneration) return;
+        SetExpressionPreviewStatus(slot, art.Status!);
+        if (generation == _imagePreviewGeneration) SetPreviewIndicatorState(slot, art.Indicator);
+    }
+
+    private void SetArtworkPath(UnitVisualPreviewSlot slot, string? path)
     {
         switch (slot)
         {
-            case UnitVisualPreviewSlot.RootImage:
-                SetUnitImagePreviewBitmap(bitmap);
-                break;
-            case UnitVisualPreviewSlot.RootPortrait:
-                SetUnitPortraitPreviewBitmap(bitmap);
-                break;
-            case UnitVisualPreviewSlot.VariantImage:
-                SetGenderVariantImagePreviewBitmap(bitmap);
-                break;
-            case UnitVisualPreviewSlot.VariantPortrait:
-                SetGenderVariantPortraitPreviewBitmap(bitmap);
-                break;
-            case UnitVisualPreviewSlot.SelectedSmallPortrait:
-                SetSelectedVisualSmallProfilePreviewBitmap(bitmap);
-                break;
-            default:
-                bitmap.Dispose();
-                throw new ArgumentOutOfRangeException(nameof(slot), slot, null);
+            case UnitVisualPreviewSlot.RootImage: UnitImagePreviewResolvedPath = path; break;
+            case UnitVisualPreviewSlot.RootPortrait: UnitPortraitPreviewResolvedPath = path; break;
+            case UnitVisualPreviewSlot.VariantImage: GenderVariantImagePreviewResolvedPath = path; break;
+            case UnitVisualPreviewSlot.VariantPortrait: GenderVariantPortraitPreviewResolvedPath = path; break;
+            case UnitVisualPreviewSlot.SelectedSmallPortrait: SelectedVisualSmallProfilePreviewResolvedPath = path; break;
+        }
+    }
+
+    private void SetArtworkBitmap(UnitVisualPreviewSlot slot, Bitmap? bitmap)
+    {
+        switch (slot)
+        {
+            case UnitVisualPreviewSlot.RootImage: UnitImagePreviewBitmap = bitmap; break;
+            case UnitVisualPreviewSlot.RootPortrait: UnitPortraitPreviewBitmap = bitmap; break;
+            case UnitVisualPreviewSlot.VariantImage: GenderVariantImagePreviewBitmap = bitmap; break;
+            case UnitVisualPreviewSlot.VariantPortrait: GenderVariantPortraitPreviewBitmap = bitmap; break;
+            case UnitVisualPreviewSlot.SelectedSmallPortrait: SelectedVisualSmallProfilePreviewBitmap = bitmap; break;
         }
     }
 
@@ -3019,6 +3203,7 @@ public partial class MainWindowViewModel : ViewModelBase
         UnitVisualPreviewSlot slot,
         UnitVisualPreviewIndicatorState state)
     {
+        UpdateUnitProcessing();
         if (_unitVisualPreviewIndicatorStates.GetValueOrDefault(slot) == state)
             return;
 
@@ -3061,50 +3246,6 @@ public partial class MainWindowViewModel : ViewModelBase
         return $"Resolved {resolution.SourceLabel} preview.";
     }
 
-    private void SetUnitImagePreviewBitmap(Bitmap? bitmap)
-    {
-        if (!ReferenceEquals(_unitImagePreviewBitmap, bitmap))
-        {
-            _unitImagePreviewBitmap?.Dispose();
-            UnitImagePreviewBitmap = bitmap;
-        }
-    }
-
-    private void SetUnitPortraitPreviewBitmap(Bitmap? bitmap)
-    {
-        if (!ReferenceEquals(_unitPortraitPreviewBitmap, bitmap))
-        {
-            _unitPortraitPreviewBitmap?.Dispose();
-            UnitPortraitPreviewBitmap = bitmap;
-        }
-    }
-
-    private void SetGenderVariantImagePreviewBitmap(Bitmap? bitmap)
-    {
-        if (!ReferenceEquals(_genderVariantImagePreviewBitmap, bitmap))
-        {
-            _genderVariantImagePreviewBitmap?.Dispose();
-            GenderVariantImagePreviewBitmap = bitmap;
-        }
-    }
-
-    private void SetGenderVariantPortraitPreviewBitmap(Bitmap? bitmap)
-    {
-        if (!ReferenceEquals(_genderVariantPortraitPreviewBitmap, bitmap))
-        {
-            _genderVariantPortraitPreviewBitmap?.Dispose();
-            GenderVariantPortraitPreviewBitmap = bitmap;
-        }
-    }
-
-    private void SetSelectedVisualSmallProfilePreviewBitmap(Bitmap? bitmap)
-    {
-        if (!ReferenceEquals(_selectedVisualSmallProfilePreviewBitmap, bitmap))
-        {
-            _selectedVisualSmallProfilePreviewBitmap?.Dispose();
-            SelectedVisualSmallProfilePreviewBitmap = bitmap;
-        }
-    }
 
     private void RefreshAttackIconPreviews()
     {
@@ -3128,8 +3269,11 @@ public partial class MainWindowViewModel : ViewModelBase
             var inheritedField = !localOverride && effective?.Fields.GetValueOrDefault(provenanceKey) is { IsInherited: true } field ? field : null;
             var source = inheritedField?.DefiningOwner.OpeningOrigin?.Source.Path ?? _currentSourcePath;
             row.UpdateEffectiveDisplay(_effectiveAttackDocuments.GetValueOrDefault(row)?.Attack);
-            row.UpdateIconPreview(WccAttackIconPathResolver.ResolveFields(source,
-                inheritedField is not null ? WccSourceOrigin.ImportedExternal : _currentSourceOrigin, icon, name, _wesnothInstallPath));
+            row.UpdateIconPreview(_requiresCapturedImageResources
+                ? WccAttackIconPathResolver.ResolveCapturedFields(icon, name,
+                    _capturedImageResourcesAreCurrent?.Invoke() == true ? _capturedImageResources : null)
+                : WccAttackIconPathResolver.ResolveFields(source,
+                    inheritedField is not null ? WccSourceOrigin.ImportedExternal : _currentSourceOrigin, icon, name, _wesnothInstallPath));
         }
     }
 
@@ -3208,7 +3352,7 @@ public void SetAbilityRegistryIdsFromPicker(
 
     SelectedAbilityRegistryId = null;
     OnPropertyChanged(nameof(AbilityRegistryIds));
-    RebuildAbilitySpecialRegistryPickerOptions();
+    RebuildAbilityPickerOptions();
     Status = "Updated Wesnoth 1.20 ability ids.";
     SignalDocumentChanged();
     RaiseProjectLibraryBindingSelection("abilities_list", selections);
@@ -3252,8 +3396,7 @@ public void SetAbilityApplicationsFromPicker(
     SelectedAbilityMacro = null;
     SelectedAbilityRegistryId = null;
     SelectedAbilityApplication = null;
-    RebuildAbilitySpecialRegistryPickerOptions();
-    RebuildAbilityApplicationProjection();
+    RebuildAbilityPickerOptions();
     OnPropertyChanged(nameof(AbilityMacros));
     OnPropertyChanged(nameof(AbilityRegistryIds));
     Status = "Updated ability references while preserving macro and registry representations.";
@@ -3286,11 +3429,13 @@ public void SetLibraryPickerCatalogs(
         : new HashSet<WccPackageRevisionId>(visibleRevisionIds);
     RefreshMacroDefinitionResolver();
     RebuildResolvedUnitValues();
+    RaiseEditingStateChanged();
+    NotifyUnitConditions();
 
     _advanceToCatalogOptions = BuildLibraryEntityPickerOptions(
             snapshot,
             WccEntityTypes.UnitType,
-            visibleRevisionIds)
+            visibleRevisionIds, CaptureAdvancementPreview?.Invoke(snapshot))
         .ToList();
     _raceCatalogOptions = BuildLibraryEntityPickerOptions(
             snapshot,
@@ -3303,8 +3448,7 @@ public void SetLibraryPickerCatalogs(
             visibleRevisionIds)
         .ToList();
 
-    var macroPurposeByName = WccLibraryMacroCatalogProjection.Build(snapshot, visibleRevisionIds)
-        .ToDictionary(x => x.Name, x => x.PurposeKind, StringComparer.OrdinalIgnoreCase);
+    var macroPurposeByName = WccLibraryMacroCatalogProjection.BuildPurposeMap(snapshot, visibleRevisionIds);
     var macroEntities = snapshot.FindEntities(WccEntityTypes.MacroDefinition)
         .Where(x => !string.IsNullOrWhiteSpace(x.ExportSymbol))
         .Where(x => visibleRevisionIds is null ||
@@ -3327,6 +3471,7 @@ public void SetLibraryPickerCatalogs(
     RebuildEffectiveAbilitySpecialRegistry();
 
     OnPropertyChanged(nameof(CanPickAdvancesTo));
+    OnPropertyChanged(nameof(CanPickBaseUnit));
     OnPropertyChanged(nameof(CanPickRace));
     OnPropertyChanged(nameof(CanPickMovementType));
     OnPropertyChanged(nameof(CanPickAbilityMacros));
@@ -3338,10 +3483,14 @@ public void SetLibraryPickerCatalogs(
     {
         var selectedSourceIndex = SelectedAnimation?.SourceDocumentIndex;
         var selectedMacroName = SelectedAnimation?.MacroProvenance?.MacroName;
+        var selectedAppearance = SelectedAnimation?.IsUnitAppearance == true;
         var selectedVariantDocumentIndex = SelectedAnimation?.VariantDocumentIndex;
         var selectedVariantAnimationIndex = SelectedAnimation?.VariantAnimationIndex;
+        var savedChoices = SnapshotAnimationConditions();
         RebuildAnimationViewModels();
-        SelectedAnimation = selectedSourceIndex is { } sourceIndex
+        var restoredAnimation = selectedAppearance
+            ? Animations.FirstOrDefault(row => row.IsUnitAppearance && row.VariantDocumentIndex == selectedVariantDocumentIndex)
+            : selectedSourceIndex is { } sourceIndex
             ? Animations.FirstOrDefault(x => x.SourceDocumentIndex == sourceIndex)
             : selectedVariantDocumentIndex is { } variantDocumentIndex &&
               selectedVariantAnimationIndex is { } variantAnimationIndex
@@ -3354,7 +3503,8 @@ public void SetLibraryPickerCatalogs(
                         x.MacroProvenance?.MacroName,
                         selectedMacroName,
                         StringComparison.OrdinalIgnoreCase));
-        SelectedAnimation ??= Animations.FirstOrDefault();
+        if (restoredAnimation is null) SelectedAnimation = Animations.FirstOrDefault();
+        else SelectPreviewAnimation(restoredAnimation, savedChoices);
     }
 
     // Property callbacks can rebind this editor while the catalog is published.
@@ -3435,40 +3585,39 @@ private void RebuildEffectiveAbilitySpecialRegistry()
 
 private void RebuildAbilitySpecialRegistryPickerOptions()
 {
+    RebuildAbilityPickerOptions();
+    RebuildWeaponSpecialPickerOptions();
+}
+
+private void RebuildAbilityPickerOptions()
+{
     _abilityRegistryCatalogOptions = BuildEffectiveRegistryPickerOptions(
             _effectiveAbilitySpecialRegistry?.Abilities ??
             Array.Empty<WccEffectiveAbilitySpecialDefinition>(),
             AbilityRegistryIds)
         .ToList();
+    _abilityCatalogOptions = _abilityPresetCatalogOptions
+        .Concat(_abilityRegistryCatalogOptions)
+        .Concat(BuildAuthoredMacroOptions(GetCurrentAbilityCatalogSelections(), _abilityPresetCatalogOptions))
+        .ToList();
+    RebuildAbilityApplicationProjection();
+    OnPropertyChanged(nameof(CanPickAbilityRegistryIds));
+    OnPropertyChanged(nameof(CanPickAbilities));
+}
+
+private void RebuildWeaponSpecialPickerOptions()
+{
     _weaponSpecialRegistryCatalogOptions = BuildEffectiveRegistryPickerOptions(
             _effectiveAbilitySpecialRegistry?.WeaponSpecials ??
             Array.Empty<WccEffectiveAbilitySpecialDefinition>(),
             SelectedAttackSpecialRegistryIds)
         .ToList();
-
-    _abilityCatalogOptions = _abilityPresetCatalogOptions
-        .Concat(_abilityRegistryCatalogOptions)
-        .Concat(BuildUnresolvedApplicationOptions(
-            AbilityMacros,
-            _abilityPresetCatalogOptions,
-            CatalogPickerEmissionKind.MacroInvocation,
-            "Macro"))
-        .ToList();
     _weaponSpecialCatalogOptions = _weaponSpecialPresetCatalogOptions
         .Concat(_weaponSpecialRegistryCatalogOptions)
-        .Concat(BuildUnresolvedApplicationOptions(
-            SelectedAttackSpecials,
-            _weaponSpecialPresetCatalogOptions,
-            CatalogPickerEmissionKind.MacroInvocation,
-            "Macro"))
+        .Concat(BuildAuthoredMacroOptions(GetCurrentAttackSpecialCatalogSelections(), _weaponSpecialPresetCatalogOptions))
         .ToList();
-
-    RebuildAbilityApplicationProjection();
     RebuildAttackSpecialApplicationProjection();
-
-    OnPropertyChanged(nameof(CanPickAbilityRegistryIds));
     OnPropertyChanged(nameof(CanPickAttackSpecialRegistryIds));
-    OnPropertyChanged(nameof(CanPickAbilities));
     OnPropertyChanged(nameof(CanPickAttackAbilitySpecials));
 }
 
@@ -3518,10 +3667,11 @@ private static IEnumerable<CatalogPickerOptionVm> BuildEffectiveRegistryPickerOp
     }
 }
 
-private static IEnumerable<CatalogPickerOptionVm> BuildLibraryEntityPickerOptions(
+private IEnumerable<CatalogPickerOptionVm> BuildLibraryEntityPickerOptions(
     WccLibrarySnapshot snapshot,
     WccEntityTypeId entityType,
-    IReadOnlySet<WccPackageRevisionId>? visibleRevisionIds)
+    IReadOnlySet<WccPackageRevisionId>? visibleRevisionIds,
+    Func<WccEntityId, CancellationToken, Task<UnitPickerPreview?>>? campaignPreview = null)
 {
     foreach (var entity in snapshot.FindEntities(entityType)
                  .Where(x => !string.IsNullOrWhiteSpace(x.ExportSymbol))
@@ -3534,7 +3684,7 @@ private static IEnumerable<CatalogPickerOptionVm> BuildLibraryEntityPickerOption
     {
         var symbol = entity.ExportSymbol!;
         var displayName = WmlDisplayStringNormalizer.Normalize(entity.DisplayName) ?? symbol;
-        yield return CreateLibraryPickerOption(snapshot, entity, symbol, displayName);
+        yield return CreateLibraryPickerOption(snapshot, entity, symbol, displayName, campaignPreview);
     }
 }
 
@@ -3564,30 +3714,87 @@ private static IEnumerable<CatalogPickerOptionVm> BuildLibraryMacroPickerOptions
     }
 }
 
-private static IEnumerable<CatalogPickerOptionVm> BuildUnresolvedApplicationOptions(
-    IEnumerable<string> currentValues,
-    IReadOnlyList<CatalogPickerOptionVm> resolvedOptions,
-    CatalogPickerEmissionKind emissionKind,
-    string sourceLabel)
+// Catalog definitions emit a bare call. Only inspect newly selected definitions;
+// authored invocations keep their complete arguments and existing binding.
+public async Task<string?> CheckNewUnitMacroSelectionsAsync(IReadOnlyList<CatalogPickerSelection> selections)
 {
-    var resolved = resolvedOptions
-        .Where(x => x.EmissionKind == emissionKind)
-        .Select(x => x.ValueId)
-        .ToHashSet(StringComparer.OrdinalIgnoreCase);
-    foreach (var value in currentValues
-                 .Select(x => x.Trim())
-                 .Where(x => x.Length > 0)
-                 .Distinct(StringComparer.OrdinalIgnoreCase))
+    if (_macroLibrarySnapshot is not { } snapshot) return null;
+    var files = new Dictionary<WccSourceFileId, WccEntitySourceContent>();
+    foreach (var selection in selections)
     {
-        if (resolved.Contains(value))
-            continue;
+        if (selection.EmissionKind != CatalogPickerEmissionKind.MacroInvocation ||
+            selection.LibraryEntityId is not { } id || !snapshot.EntitiesById.TryGetValue(id, out var entity) ||
+            entity.EntityType != WccEntityTypes.MacroDefinition || entity.ExportSymbol is not { } name ||
+            selection.EmittedValue != "{" + name + "}") continue;
+        if (!files.TryGetValue(entity.SourceFileId, out var content))
+        {
+            try { content = await WccLibraryEntityContentLoader.LoadAsync(snapshot, id).ConfigureAwait(false); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Save owns the source and dependency check when an indexed declaration is unavailable.
+                continue;
+            }
+            files.Add(entity.SourceFileId, content);
+        }
+        if (!content.MatchesIndexedContentHash || entity.SourceSpan is not { } span) continue;
+        ReadOnlyMemory<char> definition = default;
+        if (span.StartOffset is { } start && span.EndOffsetExclusive is { } end &&
+            start >= 0 && end > start && end <= content.SourceFileText.Length)
+            definition = content.SourceFileText.AsMemory(start, end - start);
+        else if (span is { StartOffset: null, EndOffsetExclusive: null, StartLine: { } line, EndLineExclusive: { } limit }
+                 && line >= 0 && line < limit)
+        {
+            // Mixed line endings can leave the index with only a physical line range.
+            using var reader = new StringReader(content.SourceFileText);
+            for (var n = 0; n <= line; n++)
+            {
+                var header = reader.ReadLine();
+                if (header is null) break;
+                if (n == line) definition = header.AsMemory();
+            }
+        }
+        var required = WmlMacroArgumentSignature.ReadRequiredParameters(definition.Span, name);
+        if (required is { Count: > 0 })
+            return $"{name} requires {string.Join(", ", required)}. Deselect this macro to continue. To supply its arguments, edit the invocation in unit RAW.";
+    }
+    return null;
+}
 
+private IEnumerable<CatalogPickerOptionVm> BuildAuthoredMacroOptions(
+    IReadOnlyList<CatalogPickerSelection> selections, IReadOnlyList<CatalogPickerOptionVm> definitions)
+{
+    var options = definitions.ToLookup(option => option.ValueId, StringComparer.Ordinal);
+    foreach (var selection in selections.Where(row => row.EmissionKind == CatalogPickerEmissionKind.MacroInvocation)
+                 .DistinctBy(row => row.EmittedValue, StringComparer.Ordinal))
+    {
+        var value = selection.EmittedValue;
+        var exact = options[value];
+        if (exact.Count() == 1 || exact.Any(option => option.LibraryEntityId == selection.LibraryEntityId))
+            continue;
+        // A catalog row emits {NAME}. An existing invocation owns its complete
+        // arguments; finding a definition for its label creates no new binding.
+        var description = "not resolved in the active package scope";
+        WccEntityRecord? bound = null;
+        if (_macroLibrarySnapshot is { } snapshot &&
+            WmlMacroInvocationSyntaxScanner.TryParseSingle(value, out var call))
+        {
+            var matches = snapshot.FindDefinitionsAcrossPackages(WccEntityTypes.MacroDefinition, call!.Name)
+                .Where(entity => entity.ExportSymbol == call.Name && (_macroVisibleRevisionIds is null ||
+                    WccLibraryRevisionVisibility.ContainsEntity(snapshot, _macroVisibleRevisionIds, entity))).ToArray();
+            bound = matches.FirstOrDefault(entity => entity.Id == selection.LibraryEntityId);
+            var definition = bound ?? (matches.Length == 1 ? matches[0] : null);
+            if (definition is not null && snapshot.FindPackageForEntity(definition.Id) is { } package)
+                description = "definition in " + package.Name;
+            else if (matches.Length > 1)
+                description = "multiple visible definitions";
+        }
         yield return new CatalogPickerOptionVm
         {
             ValueId = value,
-            DisplayName = $"{value} [{sourceLabel}; not resolved in the active package scope]",
-            EmissionKind = emissionKind,
-            PreviewPath = null
+            DisplayName = $"{value} [Macro; {description}]",
+            EmissionKind = CatalogPickerEmissionKind.MacroInvocation,
+            LibraryEntityId = bound?.Id,
+            LibraryPackageId = bound is null ? null : selection.LibraryPackageId
         };
     }
 }
@@ -3610,6 +3817,7 @@ private void RebuildAbilityApplicationProjection()
         currentSelections);
     SelectedAbilityApplication = null;
     OnPropertyChanged(nameof(AbilityApplications));
+    InvalidateApplicationOverview(false);
 }
 
 private void RebuildAttackSpecialApplicationProjection()
@@ -3630,6 +3838,7 @@ private void RebuildAttackSpecialApplicationProjection()
         currentSelections);
     SelectedAttackSpecialApplication = null;
     OnPropertyChanged(nameof(SelectedAttackSpecialApplications));
+    InvalidateApplicationOverview(true);
 }
 
 private static void AddApplicationProjectionRows(
@@ -3639,18 +3848,19 @@ private static void AddApplicationProjectionRows(
     IReadOnlyList<CatalogPickerOptionVm> options,
     IReadOnlyList<CatalogPickerSelection> currentSelections)
 {
+    var comparer = CatalogPickerSelection.ValueComparer(emissionKind);
     foreach (var value in values)
     {
         var binding = currentSelections.FirstOrDefault(x =>
             x.EmissionKind == emissionKind &&
-            string.Equals(x.EmittedValue, value, StringComparison.OrdinalIgnoreCase));
+            comparer.Equals(x.EmittedValue, value));
         var candidates = options.Where(x =>
                 x.EmissionKind == emissionKind &&
-                string.Equals(x.ValueId, value, StringComparison.OrdinalIgnoreCase))
+                comparer.Equals(x.ValueId, value))
             .ToArray();
-        var option = binding?.LibraryEntityId is { } entityId
-            ? candidates.FirstOrDefault(x => x.LibraryEntityId == entityId)
-            : null;
+        var option = candidates.FirstOrDefault(x => x.ToSelection() == binding);
+        option ??= binding?.LibraryEntityId is { } entityId
+            ? candidates.FirstOrDefault(x => x.LibraryEntityId == entityId) : null;
         option ??= binding?.LibraryPackageId is { } packageId
             ? candidates.FirstOrDefault(x => x.LibraryPackageId == packageId)
             : null;
@@ -3669,11 +3879,12 @@ private static void AddApplicationProjectionRows(
     }
 }
 
-private static CatalogPickerOptionVm CreateLibraryPickerOption(
+private CatalogPickerOptionVm CreateLibraryPickerOption(
     WccLibrarySnapshot snapshot,
     WccEntityRecord entity,
     string valueId,
-    string displayName)
+    string displayName,
+    Func<WccEntityId, CancellationToken, Task<UnitPickerPreview?>>? campaignPreview)
 {
     var package = snapshot.FindPackageForEntity(entity.Id);
     return new CatalogPickerOptionVm
@@ -3682,10 +3893,14 @@ private static CatalogPickerOptionVm CreateLibraryPickerOption(
         DisplayName = package is null ? displayName : $"{displayName} [{package.Name}]",
         LibraryEntityId = entity.Id,
         LibraryPackageId = package?.Id,
-        RaceId = entity.EntityType == WccEntityTypes.UnitType ? entity.Summary.GetValueOrDefault("race") ?? "" : null,
+        RaceId = entity.EntityType == WccEntityTypes.UnitType ? UnitTypeCatalogEntryVm.DecodeSourceRace(entity.Summary.GetValueOrDefault("race")) ?? "" : null,
+        FindLibraryUnit = entity.EntityType == WccEntityTypes.UnitType && LibraryUnitPickerPresentation is { } lookup
+            ? () => ReferenceEquals(snapshot, _macroLibrarySnapshot) ? lookup(snapshot, entity) : null : null,
+        CapturedUnitPreview = campaignPreview is null ? null : token => campaignPreview(entity.Id, token),
+        PreviewHint = entity.EntityType == WccEntityTypes.UnitType ? "Catalog preview of this unit definition." : null,
         PreviewPathResolver = entity.EntityType == WccEntityTypes.UnitType &&
             snapshot.SourceFilesById.TryGetValue(entity.SourceFileId, out var sourceFile)
-            ? global::Wcc.App.Preview.WccUnitCatalogPreview.CreateResolver(entity, sourceFile, package, null)
+            ? global::Wcc.App.Preview.WccUnitCatalogPreview.CreateResolver(entity, sourceFile, package, _wesnothInstallPath)
             : null
     };
 }
@@ -3739,7 +3954,7 @@ public void SetSelectedAttackSpecialRegistryIdsFromPicker(
 
     SelectedAttackSpecialRegistryId = null;
     OnPropertyChanged(nameof(SelectedAttackSpecialRegistryIds));
-    RebuildAbilitySpecialRegistryPickerOptions();
+    RebuildWeaponSpecialPickerOptions();
     Status = "Updated Wesnoth 1.20 weapon-special ids.";
     SignalDocumentChanged();
     var attackIndex = Attacks.IndexOf(SelectedAttack);
@@ -3789,8 +4004,7 @@ public void SetSelectedAttackSpecialApplicationsFromPicker(
     SelectedAttackSpecial = null;
     SelectedAttackSpecialRegistryId = null;
     SelectedAttackSpecialApplication = null;
-    RebuildAbilitySpecialRegistryPickerOptions();
-    RebuildAttackSpecialApplicationProjection();
+    RebuildWeaponSpecialPickerOptions();
     OnPropertyChanged(nameof(SelectedAttackSpecials));
     OnPropertyChanged(nameof(SelectedAttackSpecialRegistryIds));
     Status = "Updated weapon-special references while preserving macro and registry representations.";
@@ -3814,7 +4028,7 @@ private static IReadOnlyList<CatalogPickerSelection> DistinctCatalogSelections(
     IEnumerable<CatalogPickerSelection> selections,
     CatalogPickerEmissionKind emissionKind)
 {
-    var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    var seen = new HashSet<string>(CatalogPickerSelection.ValueComparer(emissionKind));
     return selections
         .Where(x => x.EmissionKind == emissionKind)
         .Where(x => !string.IsNullOrWhiteSpace(x.EmittedValue))
@@ -3834,10 +4048,7 @@ private static IReadOnlyList<CatalogPickerSelection> RetainCatalogBindings(
     var result = new List<CatalogPickerSelection>();
     foreach (var value in currentValues)
     {
-        var index = remaining.FindIndex(x => string.Equals(
-            x.EmittedValue,
-            value,
-            StringComparison.OrdinalIgnoreCase));
+        var index = remaining.FindIndex(x => CatalogPickerSelection.ValueComparer(emissionKind).Equals(x.EmittedValue, value));
         if (index >= 0)
         {
             result.Add(remaining[index]);
@@ -3901,9 +4112,13 @@ private static IReadOnlyList<CatalogPickerSelection> RetainCatalogBindings(
     public bool CanCreateLibrarySnapshotAsset =>
         Units.Count > 0 && !string.IsNullOrWhiteSpace(LoadedPath);
 
+    internal bool SelectedUnitNeedsCopyConditions() =>
+        GetSelectedAuthoredUnitBlock() is { } raw && raw.Contains("#if", StringComparison.Ordinal) &&
+        UnitConditionalSource.Parse(raw).Symbols.Count != 0;
+
     public UnitFileAsset? CreateClonedSingleUnitAsset(string clonedUnitTypeId)
     {
-        if (SelectedUnit is null || string.IsNullOrWhiteSpace(clonedUnitTypeId))
+        if (SelectedUnit is null || string.IsNullOrWhiteSpace(clonedUnitTypeId) || SelectedUnitNeedsCopyConditions())
             return null;
 
         PushUiEditsIntoModel();
@@ -3997,14 +4212,21 @@ private static IReadOnlyList<CatalogPickerSelection> RetainCatalogBindings(
         return true;
     }
 
+    internal Func<string, UnitFileAsset, bool>? CanSaveHostedLooseFile { get; set; }
+
     public WccWorkingCopyTextSaveResult SaveCurrentWorkingCopyFile(string projectRoot)
     {
-        if (_currentUnitAsset is null)
+        var asset = _currentUnitAsset;
+        if (asset is null)
         {
             return new WccWorkingCopyTextSaveResult(
                 WccWorkingCopyTextSaveStatus.InvalidSource,
                 ErrorMessage: "No campaign unit file is open.");
         }
+        bool CanSave() => !IsReadOnly && ReferenceEquals(asset, _currentUnitAsset) &&
+            CanSaveHostedLooseFile?.Invoke(projectRoot, asset) != false;
+        if (!CanSave())
+            return new(WccWorkingCopyTextSaveStatus.InvalidSource, asset.SourcePath, "Use the current editor's Save command for this unit.");
 
         string? patched;
         try
@@ -4027,7 +4249,9 @@ private static IReadOnlyList<CatalogPickerSelection> RetainCatalogBindings(
                 "The current campaign unit file could not be rendered.");
         }
 
-        var result = WccWorkingCopyUnitFileSaver.Save(projectRoot, _currentUnitAsset, patched);
+        if (!CanSave())
+            return new(WccWorkingCopyTextSaveStatus.InvalidSource, asset.SourcePath, "The unit or its writable session changed before Save.");
+        var result = WccWorkingCopyUnitFileSaver.Save(projectRoot, asset, patched);
         if (result.IsSuccess && !RebaseSavedUnitSource())
             Status = "The unit was saved. Reopen its source to refresh the editor.";
         return result;
@@ -4132,17 +4356,23 @@ public void ToggleAnimationPreviewPlayback()
 
     if (IsAnimationPreviewPlaying)
     {
+        var heldFrame = _continuousLocalPlayback && AnimationPreviewLayers.Any(layer =>
+            !_activeAnimationFrameKeys.Contains(new(layer.TrackIndex, layer.FrameIndex)));
         StopAnimationPreviewPlayback();
+        if (heldFrame) RefreshActiveAnimationPreviewPresentation();
         return;
     }
 
-    if (AnimationPreviewPositionMs >= AnimationPreviewMaximumMs)
+    _animationAudioPlayer?.Stop();
+    if (_finishedAnimationPlayback || AnimationPreviewPositionMs >= AnimationPreviewMaximumMs)
         SetAnimationPreviewPosition(AnimationPreviewMinimumMs, fromPlayback: true);
 
+    ResetRunningSoundClock(keepObservedRange: AnimationPreviewPositionMs > AnimationPreviewMinimumMs);
     _animationPlaybackAnchorMs = AnimationPreviewPositionMs;
     _animationPlaybackClock.Restart();
     IsAnimationPreviewPlaying = true;
-    _animationPlaybackTimer.Start();
+    ObserveAnimationSounds(AnimationPreviewPositionMs, AnimationPreviewPositionMs, fromPlayback: true, completedLoops: 0);
+    if (IsAnimationPreviewPlaying) _animationPlaybackTimer.Start();
 }
 
 public void RestartAnimationPreview()
@@ -4150,44 +4380,48 @@ public void RestartAnimationPreview()
     if (!HasAnimationPreview)
         return;
 
-    SetAnimationPreviewPosition(AnimationPreviewMinimumMs, fromPlayback: true);
+    if (AnimationPreviewPositionMs == AnimationPreviewMinimumMs)
+    {
+        if (_unitHaloLoopOffset != 0)
+        {
+            _unitHaloLoopOffset = 0;
+            ShowAnimationFrameAtCurrentPosition(force: false, scrubbed: true);
+        }
+        _animationAudioPlayer?.Stop();
+        _animationSoundIncludesStart = true;
+        ResetRunningSoundClock();
+    }
+    else
+    {
+        SetAnimationPreviewPosition(AnimationPreviewMinimumMs, fromPlayback: false);
+        ResetRunningSoundClock();
+    }
     if (IsAnimationPreviewPlaying)
     {
         _animationPlaybackAnchorMs = AnimationPreviewMinimumMs;
         _animationPlaybackClock.Restart();
+        ObserveAnimationSounds(AnimationPreviewMinimumMs, AnimationPreviewMinimumMs, fromPlayback: true, completedLoops: 0);
     }
 }
 
-public void StepAnimationPreviewPrevious()
-{
-    if (_animationPreviewTimeline is null || _animationPreviewTimeline.Frames.Count == 0)
-        return;
+public void StepAnimationPreviewPrevious() => StepAnimationPreview(forward: false);
+public void StepAnimationPreviewNext() => StepAnimationPreview(forward: true);
 
+private void StepAnimationPreview(bool forward)
+{
+    if (_animationPreviewTimeline is not { PrimaryTrack: { } body } timeline) return;
     StopAnimationPreviewPlayback();
-    var currentIndex = _animationPreviewTimeline.FindFrameIndex(AnimationPreviewPositionMs);
-    var targetIndex = currentIndex;
-    if (currentIndex >= 0 &&
-        AnimationPreviewPositionMs <= _animationPreviewTimeline.Frames[currentIndex].StartTimeMs + 0.5)
+    var sequence = forward ? body.Frames.AsEnumerable() : body.Frames.AsEnumerable().Reverse();
+    foreach (var frame in sequence)
     {
-        targetIndex = Math.Max(0, currentIndex - 1);
-    }
-
-    SetAnimationPreviewPosition(
-        _animationPreviewTimeline.Frames[Math.Max(0, targetIndex)].StartTimeMs,
-        fromPlayback: true);
-}
-
-public void StepAnimationPreviewNext()
-{
-    if (_animationPreviewTimeline is null || _animationPreviewTimeline.Frames.Count == 0)
+        var time = frame.FirstSampleTimeMs;
+        if ((forward ? time <= AnimationPreviewPositionMs : time >= AnimationPreviewPositionMs) ||
+            time > timeline.EndTimeMs) continue;
+        var index = body.FindFrameIndex(time);
+        if (index < 0 || !ReferenceEquals(body.Frames[index], frame)) continue;
+        SetAnimationPreviewPosition(time, fromPlayback: true);
         return;
-
-    StopAnimationPreviewPlayback();
-    var currentIndex = _animationPreviewTimeline.FindFrameIndex(AnimationPreviewPositionMs);
-    var targetIndex = Math.Min(_animationPreviewTimeline.Frames.Count - 1, currentIndex + 1);
-    SetAnimationPreviewPosition(
-        _animationPreviewTimeline.Frames[targetIndex].StartTimeMs,
-        fromPlayback: true);
+    }
 }
 
 private void AnimationPlaybackTimerOnTick(object? sender, EventArgs e)
@@ -4207,37 +4441,80 @@ private void AnimationPlaybackTimerOnTick(object? sender, EventArgs e)
 
     if (AnimationPreviewLoop && _animationPreviewTimeline.DurationMs > 0)
     {
-        var wrapped = _animationPreviewTimeline.StartTimeMs +
-                      ((target - _animationPreviewTimeline.StartTimeMs) %
-                       _animationPreviewTimeline.DurationMs);
-        SetAnimationPreviewPosition(wrapped, fromPlayback: true);
-        _animationPlaybackAnchorMs = wrapped;
-        _animationPlaybackClock.Restart();
+        var duration = _animationPreviewTimeline.DurationMs;
+        var elapsed = target - _animationPreviewTimeline.StartTimeMs;
+        var loops = (long)Math.Floor(elapsed / duration);
+        var wrapped = _animationPreviewTimeline.StartTimeMs + elapsed % duration;
+        // Keep the clock running while painting and dispatching the next cue.
+        _animationPlaybackAnchorMs -= loops * (double)duration;
+        SetAnimationPreviewPosition(wrapped, fromPlayback: true, completedLoops: loops);
         return;
     }
 
-    SetAnimationPreviewPosition(end, fromPlayback: true);
-    StopAnimationPreviewPlayback();
+    // Dispatch any final cue before asking the mixer whether its tail is still audible.
+    if (!AnimationPreviewLoop && AnimationSoundEnabled && _animationAudioPlayer is not null)
+    {
+        SetAnimationPreviewPosition(Math.Min(target, AnimationPreviewMaximumMs), fromPlayback: true);
+        if (!IsAnimationPreviewPlaying) return;
+        var active = _animationAudioPlayer.HasPlayingVoices ??
+            (_playingSoundUntil > System.Diagnostics.Stopwatch.GetTimestamp());
+        if (active && AnimationPreviewWaitForAudio)
+        {
+            if (target >= AnimationPreviewMaximumMs)
+                ExtendRunningSoundRange(target + Math.Max(50, _animationPlaybackTimer.Interval.TotalMilliseconds * 2) * AnimationPreviewSpeedPercent / 100d);
+            SetAnimationPreviewPosition(target, fromPlayback: true);
+            return;
+        }
+    }
+    else SetAnimationPreviewPosition(end, fromPlayback: true);
+    StopAnimationPreviewPlayback(preserveSounds: true);
+    _finishedAnimationPlayback = true;
 }
 
-private void StopAnimationPreviewPlayback()
+private void StopAnimationPreviewPlayback(bool preserveSounds = false)
 {
     _animationPlaybackTimer.Stop();
     _animationPlaybackClock.Reset();
-    IsAnimationPreviewPlaying = false;
+    _continuousLocalPlayback = false;
+    _preserveAnimationSoundTail = preserveSounds;
+    try
+    {
+        if (!IsAnimationPreviewPlaying && !preserveSounds) _animationAudioPlayer?.Stop();
+        IsAnimationPreviewPlaying = false;
+    }
+    finally { _preserveAnimationSoundTail = false; }
 }
 
-private void SetAnimationPreviewPosition(double value, bool fromPlayback)
+private void SetAnimationPreviewPosition(double value, bool fromPlayback, long completedLoops = 0)
 {
+    var previousPosition = _animationPreviewPositionMs;
     var generation = _animationPreviewGeneration;
     var timeline = _animationPreviewTimeline;
     var animation = SelectedAnimation;
     var unit = SelectedUnit;
-    bool IsCurrent() => generation == _animationPreviewGeneration && ReferenceEquals(timeline, _animationPreviewTimeline) &&
-        ReferenceEquals(animation, SelectedAnimation) && ReferenceEquals(unit, SelectedUnit);
     var minimum = AnimationPreviewMinimumMs;
     var maximum = AnimationPreviewMaximumMs;
     var normalized = Math.Clamp(value, minimum, maximum);
+    if (completedLoops > 0 && timeline is not null)
+        _unitHaloLoopOffset += completedLoops * (double)timeline.DurationMs;
+    if (normalized == previousPosition)
+    {
+        if (completedLoops > 0)
+        {
+            ObserveAnimationSounds(previousPosition, normalized, fromPlayback, completedLoops);
+            if (IsCurrent()) ShowAnimationFrameAtCurrentPosition(force: false);
+        }
+        return;
+    }
+    if (!fromPlayback)
+    {
+        _unitHaloLoopOffset = 0;
+        ResetRunningSoundClock(keepObservedRange: true);
+    }
+    _continuousLocalPlayback = !_isEngineAnimationPreview && IsAnimationPreviewPlaying && fromPlayback &&
+        completedLoops == 0 && normalized > previousPosition;
+    bool IsCurrent() => normalized == AnimationPreviewPositionMs && generation == _animationPreviewGeneration &&
+        ReferenceEquals(timeline, _animationPreviewTimeline) && ReferenceEquals(animation, SelectedAnimation) && ReferenceEquals(unit, SelectedUnit);
     if (!SetField(
             ref _animationPreviewPositionMs,
             normalized,
@@ -4247,11 +4524,12 @@ private void SetAnimationPreviewPosition(double value, bool fromPlayback)
     }
 
     if (!IsCurrent()) return;
+    ObserveAnimationSounds(previousPosition, normalized, fromPlayback, completedLoops);
+    if (!IsCurrent()) return;
     OnPropertyChanged(nameof(AnimationPreviewPositionLabel));
     if (!IsCurrent()) return;
-    ShowAnimationFrameAtCurrentPosition(force: false);
+    ShowAnimationFrameAtCurrentPosition(force: false, scrubbed: !fromPlayback);
     if (!IsCurrent()) return;
-
     if (IsAnimationPreviewPlaying && !fromPlayback)
     {
         _animationPlaybackAnchorMs = normalized;
@@ -4267,21 +4545,35 @@ private void SetAnimationPreviewSpeed(int value)
 
     if (IsAnimationPreviewPlaying)
     {
-        var current = _animationPlaybackAnchorMs +
-                      (_animationPlaybackClock.Elapsed.TotalMilliseconds *
-                       _animationPreviewSpeedPercent / 100.0);
-        SetAnimationPreviewPosition(current, fromPlayback: true);
+        AnimationPlaybackTimerOnTick(null, EventArgs.Empty);
         _animationPlaybackAnchorMs = AnimationPreviewPositionMs;
-        _animationPlaybackClock.Restart();
+        if (IsAnimationPreviewPlaying) _animationPlaybackClock.Restart();
     }
 
     SetField(
         ref _animationPreviewSpeedPercent,
         normalized,
         nameof(AnimationPreviewSpeedPercent));
+    _runningAudioEndMs = _playingSoundUntil > System.Diagnostics.Stopwatch.GetTimestamp() && IsAnimationPreviewPlaying
+        ? AnimationPreviewPositionMs + System.Diagnostics.Stopwatch.GetElapsedTime(System.Diagnostics.Stopwatch.GetTimestamp(), _playingSoundUntil).TotalMilliseconds * normalized / 100d
+        : double.NegativeInfinity;
+    UpdateAudioTailRange();
 }
 
-private void RefreshSelectedAnimationPreview(bool preservePlayback = false)
+private void SetPreviewStrikeOptions(UnitAnimationStrikeResults results)
+{
+    var choices = results == UnitAnimationStrikeResults.All ? AllPreviewOutcomes :
+        AllPreviewOutcomes.Where(value => (results & ParsePreviewOutcome(value).AsStrikeResult()) != 0).ToArray();
+    if (choices.Count == 0 || AnimationPreviewOutcomeOptions.SequenceEqual(choices)) return;
+    AnimationPreviewOutcomeOptions = choices;
+    if (!choices.Contains(_animationPreviewOutcome)) _animationPreviewOutcome = choices[0];
+    OnPropertyChanged(nameof(AnimationPreviewOutcomeOptions));
+    OnPropertyChanged(nameof(AnimationPreviewOutcome));
+}
+
+private void RefreshSelectedAnimationPreview(bool preservePlayback = false) => PublishSelectedAnimationPreview(preservePlayback, null);
+
+private void PublishSelectedAnimationPreview(bool preservePlayback, IReadOnlyDictionary<string, string>? conditions, UnitAnimationPreviewContext? savedScene = null)
 {
     var generation = Interlocked.Increment(ref _animationPreviewGeneration);
     var animation = SelectedAnimation;
@@ -4290,11 +4582,7 @@ private void RefreshSelectedAnimationPreview(bool preservePlayback = false)
         ReferenceEquals(animation, SelectedAnimation) && ReferenceEquals(unit, SelectedUnit);
     var wasPlaying = preservePlayback && IsAnimationPreviewPlaying;
     var previousPosition = AnimationPreviewPositionMs;
-    var previousConditionValues = preservePlayback
-        ? AnimationPreviewConditions
-            .Where(x => x.EffectiveValue is not null)
-            .ToDictionary(x => x.Key, x => x.EffectiveValue!, StringComparer.OrdinalIgnoreCase)
-        : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    var previousConditionValues = conditions ?? (preservePlayback ? SnapshotAnimationConditions() : null);
     if (!IsCurrent()) return;
     // Detach only this publication's source before cancellation invokes callbacks.
     // A reentrant refresh owns its replacement cancellation source and timeline.
@@ -4305,6 +4593,9 @@ private void RefreshSelectedAnimationPreview(bool preservePlayback = false)
     StopAnimationPreviewPlayback();
     if (!IsCurrent()) return;
     _animationPreviewTimeline = null;
+    _audioTailPose = null;
+    ResetRunningSoundClock();
+    _predictedAudioEndMs = double.NegativeInfinity;
     _animationPreviewFrameIndex = -1;
     ClearAnimationFramePreviewCache();
     if (!IsCurrent()) return;
@@ -4321,40 +4612,52 @@ private void RefreshSelectedAnimationPreview(bool preservePlayback = false)
 
     if (animation is null || unit is null)
     {
+        SetPreviewStrikeOptions(UnitAnimationStrikeResults.All);
+        if (unit is null) ReleaseLocalAnimationArt();
         RaiseAnimationPreviewTimelineChanged();
         return;
     }
 
-    var macroExpansion = animation.MacroExpansion ??
-        _macroExpansionService.Expand(
-            animation.PreviewDocument.EditableBlock.ToRawText(),
-            BuildCurrentSourceMacroExpansionDefinitions(),
-            _macroDefinitionResolver);
-    RebuildAnimationPreviewConditions(
-        UnitAnimationPreviewTimelineBuilder.DiscoverSelectableConditions(
-            animation.PreviewDocument,
-            macroExpansion),
-        previousConditionValues);
+    var macroExpansion = animation.MacroExpansion ?? ExpandAnimationEditorSource(animation.PreviewDocument.EditableBlock.ToRawText());
+    var effectiveDocument = UnitTypeImporter.ImportSingleAnimationFromRawText(macroExpansion.ExpandedText);
+    SetPreviewStrikeOptions(UnitAnimationPreviewTimelineBuilder.GetAvailableStrikeResults(effectiveDocument.EditableBlock));
     if (!IsCurrent()) return;
-    var selectedConditions = AnimationPreviewConditions
-        .Where(x => x.EffectiveValue is not null)
-        .ToDictionary(x => x.Key, x => x.EffectiveValue!, StringComparer.OrdinalIgnoreCase);
+    var inputs = UnitAnimationPreviewTimelineBuilder.ReadPreviewInputs(effectiveDocument.EditableBlock);
+    UpdateAnimationGroundChoices(inputs.TerrainFilters);
+    if (!IsCurrent()) return;
+    var context = PrepareAnimationInputSelection(inputs, effectiveDocument, previousConditionValues, savedScene);
+    if (!IsCurrent()) return;
+    RebuildAnimationPreviewConditions(inputs.Fields, context.Conditions!);
+    if (!IsCurrent()) return;
+    _terrainSubmerge = AnimationCanvasSettingsViewModel.FindTerrain(AnimationPreviewTerrain).Submerge;
+    _actorTerrainSubmerge = _terrainSubmerge == 0 ? 0 : AnimationActorTerrainSubmerge(_terrainSubmerge);
     var timeline = UnitAnimationPreviewTimelineBuilder.Build(
         animation.PreviewDocument,
-        new UnitAnimationPreviewContext(
-            AnimationPreviewDirection,
-            string.Equals(AnimationPreviewOutcome, "miss", StringComparison.OrdinalIgnoreCase)
-                ? UnitAnimationPreviewHitOutcome.Miss
-                : UnitAnimationPreviewHitOutcome.Hit,
-            selectedConditions,
-            AnimationPreviewNeutralStart,
-            AnimationPreviewNeutralEnd),
+        context with
+        { IncludeNeutralStart = AnimationPreviewNeutralStart, IncludeNeutralEnd = AnimationPreviewNeutralEnd,
+            MatchingTake = _animationPreviewTake, ResolveSoundValue = ResolveAnimationSoundValue },
         macroExpansion);
     if (!IsCurrent()) return;
     _animationPreviewTimeline = timeline;
+    if (timeline.MatchingTakeCount > 1) _animationPreviewTake %= timeline.MatchingTakeCount;
+    if (_terrainSubmerge > 0 && _animationFlightUnknown)
+        timeline.FidelityIssues.Add(new(UnitAnimationPreviewFidelityKind.Approximation,
+            "The actor's flying setting could not be resolved. The preview uses the terrain depth for its body."));
+    if (GetPreviewOpponent() is { } fighter)
+        fighter.AddTo(timeline, ElvishFighterPreview.AttackRange(animation.PreviewDocument, PreviewWeapons, timeline),
+            AnimationPreviewDirection, SelectedStrikeOutcome);
+    else if (CanPreviewOpponent && AnimationPreviewShowOpponent)
+        timeline.FidelityIssues.Add(new(UnitAnimationPreviewFidelityKind.Unresolved,
+            "The installed Core Elvish Fighter defense animations are unavailable."));
+    (_animationEditorUnitHalo ?? animation.UnitHalo)?.AddTo(timeline);
+    _unitHaloLoopOffset = 0;
+    UpdateAudioTailRange(notify: false);
     bool IsTimelineCurrent() => IsCurrent() && ReferenceEquals(timeline, _animationPreviewTimeline);
-    AnimationPreviewFidelityMessages.Add(
-        "Exact: selected source branches, bounded visible-package macro expansion with provenance, per-prefix frame clocks, supported square-bracket image expansion, static layer ordering, progressive offset/x/y positioning in a two-hex scene, and target-Wesnoth image-path rendering.");
+    if (timeline.NoMatchingAnimation)
+        AnimationPreviewStatus = "No matching variation for these preview settings. Wesnoth looks for another eligible animation.";
+    else
+        AnimationPreviewFidelityMessages.Add(
+            "Exact: selected source branches, bounded visible-package macro expansion with provenance, per-prefix frame clocks, supported square-bracket image expansion, static layer ordering, progressive offset/x/y positioning in a two-hex scene, and image effects for the selected preview renderer.");
     if (!IsTimelineCurrent()) return;
     foreach (var provenance in timeline.MacroExpansions)
     {
@@ -4370,8 +4673,9 @@ private void RefreshSelectedAnimationPreview(bool preservePlayback = false)
 
     _animationPreviewRenderCancellation = new CancellationTokenSource();
     RaiseAnimationPreviewTimelineChanged();
+    if (_isEngineAnimationPreview && IsTimelineCurrent()) QueueEngineFrames(timeline, generation);
 
-    if (!IsTimelineCurrent() || timeline.Frames.Count == 0)
+    if (!IsTimelineCurrent() || timeline.Frames.Count == 0 && timeline.SoundEvents.Count == 0)
         return;
 
     SetField(
@@ -4380,7 +4684,7 @@ private void RefreshSelectedAnimationPreview(bool preservePlayback = false)
             ? Math.Clamp(
                 previousPosition,
                 timeline.StartTimeMs,
-                timeline.EndTimeMs)
+                AnimationPreviewMaximumMs)
             : (double)timeline.StartTimeMs,
         nameof(AnimationPreviewPositionMs));
     if (!IsTimelineCurrent()) return;
@@ -4413,10 +4717,13 @@ private void RebuildAnimationPreviewConditions(
     foreach (var descriptor in descriptors)
     {
         previousValues.TryGetValue(descriptor.Key, out var previous);
+        var presence = descriptor.PresenceKey ?? (descriptor.Key.StartsWith("filter_", StringComparison.Ordinal) &&
+            descriptor.Key.Contains('.') ? descriptor.Key.Split('.')[0] : null);
         var condition = new AnimationPreviewConditionVm(
-            descriptor.Key,
-            descriptor.Values,
-            previous);
+            descriptor,
+            previous,
+            animation!.PreviewDocument.TagName,
+            presence is null || previousValues.GetValueOrDefault(presence) != "none");
         condition.SelectionChanged += AnimationPreviewConditionOnSelectionChanged;
         AnimationPreviewConditions.Add(condition);
         if (!IsCurrent()) return;
@@ -4430,6 +4737,10 @@ private void AnimationPreviewConditionOnSelectionChanged(object? sender, EventAr
 
 private void RaiseAnimationPreviewTimelineChanged()
 {
+    OnPropertyChanged(nameof(HasNoMatchingAnimationPreview));
+    OnPropertyChanged(nameof(AnimationPreviewTake));
+    OnPropertyChanged(nameof(AnimationPreviewTakeLabel));
+    OnPropertyChanged(nameof(HasAnimationPreviewTakes));
     OnPropertyChanged(nameof(HasAnimationPreview));
     OnPropertyChanged(nameof(CanControlAnimationPreview));
     OnPropertyChanged(nameof(AnimationPreviewMinimumMs));
@@ -4443,35 +4754,60 @@ private void RaiseAnimationPreviewTimelineChanged()
     OnPropertyChanged(nameof(AnimationPreviewAttackerTranslateX));
     OnPropertyChanged(nameof(AnimationPreviewAttackerTranslateY));
     OnPropertyChanged(nameof(AnimationPreviewTargetTranslateX));
+    OnPropertyChanged(nameof(CanPreviewOpponent));
     OnPropertyChanged(nameof(AnimationPreviewTargetTranslateY));
 }
 
-private void ShowAnimationFrameAtCurrentPosition(bool force)
+private void ShowAnimationFrameAtCurrentPosition(bool force, bool scrubbed = false)
 {
+    if (_animationEditorSourceIsCurrent is { } sourceCurrent && !sourceCurrent())
+    {
+        if (_isEngineAnimationPreview) CloseEnginePreview();
+        else CloseAnimationEditorPreview();
+        AnimationPreviewStatus = "The source or preview context changed. Reopen its Animation Editor.";
+        return;
+    }
+    if (!_isEngineAnimationPreview && _requiresCapturedImageResources && _capturedImageResourcesAreCurrent?.Invoke() != true)
+    {
+        ClearAnimationFramePreviewCache();
+        AnimationPreviewStatus = "The animation image context is unavailable.";
+        AnimationPreviewIndicator = "!";
+        return;
+    }
     var timeline = _animationPreviewTimeline;
     var generation = _animationPreviewGeneration;
     var animation = SelectedAnimation;
     var unit = SelectedUnit;
-    bool IsCurrent() => generation == _animationPreviewGeneration &&
+    var position = AnimationPreviewPositionMs;
+    bool IsCurrent() => position == AnimationPreviewPositionMs && generation == _animationPreviewGeneration &&
         ReferenceEquals(timeline, _animationPreviewTimeline) &&
         ReferenceEquals(animation, SelectedAnimation) && ReferenceEquals(unit, SelectedUnit);
     if (timeline is null || timeline.Tracks.Count == 0 || !IsCurrent())
         return;
 
+    var audioTail = AudioTailAt(timeline, AnimationPreviewPositionMs);
     var activeKeys = timeline.Tracks
         .Select((track, trackIndex) => new AnimationFrameCacheKey(
             trackIndex,
-            track.FindFrameIndex(AnimationPreviewPositionMs)))
-        .Where(x => x.FrameIndex >= 0)
+            track.FindFrameIndex(AnimationPreviewPositionMs, CompletedParticleLoopTime(track))))
+        .Where(x => x.FrameIndex >= 0 && TrackIsEnabled(timeline.Tracks[x.TrackIndex].TagName, false, PlayingTrackOutcome) &&
+            PresetFrameIsEnabled(timeline.Tracks[x.TrackIndex].Frames[x.FrameIndex].MacroProvenance) && (audioTail
+            ? AnimationPreviewNeutralAudioTail && (ReferenceEquals(timeline.Tracks[x.TrackIndex], _audioTailPose) ||
+                timeline.Tracks[x.TrackIndex].IsUnitHalo || timeline.Tracks[x.TrackIndex].IsPreviewOpponent)
+            : !ReferenceEquals(timeline.Tracks[x.TrackIndex], _audioTailPose)))
         .ToList();
-    var frameIndex = timeline.FindFrameIndex(AnimationPreviewPositionMs);
+    var frameIndex = audioTail || timeline.PrimaryTrack is not { } body ? -1 :
+        body.FindFrameIndex(AnimationPreviewPositionMs, CompletedParticleLoopTime(body));
     if (!force &&
         frameIndex == _animationPreviewFrameIndex &&
         activeKeys.SequenceEqual(_activeAnimationFrameKeys))
     {
         // Progressive positions can change while the image frame itself stays
         // active, so redraw the layer transforms without re-resolving bitmaps.
-        UpdateActiveAnimationPreviewLayerTranslations();
+        if (scrubbed && !_isEngineAnimationPreview)
+            QueueLocalAnimationFrames(timeline, generation, activeKeys);
+        if (IsCurrent() && scrubbed && !_isEngineAnimationPreview) RefreshActiveAnimationPreviewPresentation();
+        else if (IsCurrent()) UpdateActiveAnimationPreviewLayerTranslations();
         return;
     }
 
@@ -4483,76 +4819,20 @@ private void ShowAnimationFrameAtCurrentPosition(bool force)
     OnPropertyChanged(nameof(AnimationPreviewImageExpression));
     if (!IsCurrent()) return;
 
-    foreach (var key in activeKeys)
-    {
-        EnsureAnimationFramePreview(key);
-        if (!IsCurrent()) return;
-    }
-
-    RefreshActiveAnimationPreviewPresentation();
+    if (_isEngineAnimationPreview)
+        QueueEngineFrames(timeline, generation);
+    else
+        QueueLocalAnimationFrames(timeline, generation, activeKeys);
+    if (IsCurrent()) RefreshActiveAnimationPreviewPresentation();
+    if (IsCurrent() && !_isEngineAnimationPreview) TrimLocalArt();
 }
-
-private void EnsureAnimationFramePreview(AnimationFrameCacheKey key)
-{
-    var timeline = _animationPreviewTimeline;
-    var generation = _animationPreviewGeneration;
-    var animation = SelectedAnimation;
-    var unit = SelectedUnit;
-    bool IsCurrent() => generation == _animationPreviewGeneration && ReferenceEquals(timeline, _animationPreviewTimeline) &&
-        ReferenceEquals(animation, SelectedAnimation) && ReferenceEquals(unit, SelectedUnit);
-    if (timeline is null || !IsCurrent() ||
-        key.TrackIndex < 0 || key.TrackIndex >= timeline.Tracks.Count)
-    {
-        return;
-    }
-
-    var track = timeline.Tracks[key.TrackIndex];
-    if (key.FrameIndex < 0 || key.FrameIndex >= track.Frames.Count ||
-        _animationFrameStatuses.ContainsKey(key))
-    {
-        return;
-    }
-
-    var frame = track.Frames[key.FrameIndex];
-    var resolution = ResolveAnimationFrameImage(frame);
-    if (!IsCurrent()) return;
-    var baseBitmap = BitmapFileLoader.TryLoad(resolution.ResolvedAbsolutePath);
-    if (!IsCurrent()) { baseBitmap?.Dispose(); return; }
-    _animationFrameResolutions[key] = resolution;
-    if (baseBitmap is not null)
-        _animationFrameBitmaps[key] = baseBitmap;
-
-    var parsedExpression = WccImageExpressionParser.TryParse(resolution.RawExpression);
-    if (!resolution.IsResolved)
-    {
-        var status = resolution.IsDynamicReference
-            ? $"The {resolution.SourceLabel} image uses unresolved macro '{{{resolution.UnresolvedMacroName}}}'."
-            : $"The {resolution.SourceLabel} image could not be resolved on disk.";
-        SetAnimationFramePreviewState(key, status, "!");
-        return;
-    }
-
-    if (parsedExpression is not { HasModifiers: true })
-    {
-        SetAnimationFramePreviewState(
-            key,
-            baseBitmap is null
-                ? $"The {resolution.SourceLabel} image resolved, but WCC could not display it."
-                : $"Resolved {resolution.SourceLabel} preview.",
-            baseBitmap is null ? "!" : "✓");
-        return;
-    }
-
-    SetAnimationFramePreviewState(
-        key,
-        $"Rendering {resolution.SourceLabel} image expression with Wesnoth...",
-        "↻");
-    if (!IsCurrent()) return;
-    StartAnimationFrameExpressionRender(key, resolution);
-}
-
 private WccUnitPreviewResolution ResolveAnimationFrameImage(UnitAnimationPreviewFrame frame)
+    => ResolveUnitAnimationFrameImage(frame, SelectedAnimation);
+
+private WccUnitPreviewResolution ResolveUnitAnimationFrameImage(UnitAnimationPreviewFrame frame, UnitAnimationVm? animation)
 {
+    if (frame.IsPreviewOpponent) return ResolveOpponentImage(frame.ImageExpression);
+    if (_animationEditorFrameResolver is { } editorResolver) return editorResolver(frame);
     var visualLabel = frame.VisualKind == UnitAnimationPreviewVisualKind.Halo
         ? "animation halo"
         : "animation frame";
@@ -4563,7 +4843,6 @@ private WccUnitPreviewResolution ResolveAnimationFrameImage(UnitAnimationPreview
     {
         var previewDocument = EffectivePreviewDocument();
         UnitGenderVariantDocument? variant = null;
-        var animation = SelectedAnimation;
         if (animation?.VariantDocumentIndex is { } variantIndex)
         {
             var source = animation.IsInherited ? _unitEffectiveDisplay?.PreviewDocument : SelectedUnit.Document;
@@ -4632,81 +4911,6 @@ private WccUnitPreviewResolution ResolveAnimationFrameImage(UnitAnimationPreview
         visualLabel));
 }
 
-private void StartAnimationFrameExpressionRender(
-    AnimationFrameCacheKey key,
-    WccUnitPreviewResolution resolution)
-{
-    var cancellation = _animationPreviewRenderCancellation;
-    if (cancellation is null ||
-        _animationFrameRenderingGenerations.ContainsKey(key))
-    {
-        return;
-    }
-
-    var generation = _animationPreviewGeneration;
-    _animationFrameRenderingGenerations[key] = generation;
-    _ = RenderAnimationFrameExpressionAsync(
-        key,
-        resolution,
-        generation,
-        cancellation.Token);
-}
-
-private async Task RenderAnimationFrameExpressionAsync(
-    AnimationFrameCacheKey key,
-    WccUnitPreviewResolution resolution,
-    int generation,
-    CancellationToken cancellationToken)
-{
-    try
-    {
-        var result = await _imageExpressionRenderer.RenderAsync(
-            _wesnothInstallPath,
-            resolution.RawExpression,
-            resolution.ResolvedAbsolutePath,
-            cancellationToken);
-        if (cancellationToken.IsCancellationRequested || generation != _animationPreviewGeneration)
-            return;
-
-        if (!result.IsSuccess || string.IsNullOrWhiteSpace(result.RenderedPath))
-        {
-            var hasBase = _animationFrameBitmaps.ContainsKey(key);
-            SetAnimationFramePreviewState(
-                key,
-                $"Showing the resolved base frame; Wesnoth could not render its image expression: {result.Diagnostic ?? result.Status.ToString()}",
-                hasBase ? "△" : "!");
-            return;
-        }
-
-        var renderedBitmap = BitmapFileLoader.TryLoad(result.RenderedPath);
-        if (renderedBitmap is null)
-        {
-            SetAnimationFramePreviewState(
-                key,
-                "Wesnoth rendered this frame, but WCC could not display the cached PNG.",
-                _animationFrameBitmaps.ContainsKey(key) ? "△" : "!");
-            return;
-        }
-
-        ReplaceAnimationFrameBitmap(key, renderedBitmap);
-        var status = result.Status == WccImageExpressionRenderStatus.CacheHit
-            ? "Loaded cached Wesnoth animation-frame preview."
-            : "Rendered animation-frame image expression with Wesnoth.";
-        if (result.HasNestedReferenceWarning)
-            status += " Nested image references still depend on the available render context.";
-        SetAnimationFramePreviewState(key, status, "✓");
-    }
-    catch (OperationCanceledException)
-    {
-        // Selection or unit changed; the old timeline is no longer visible.
-    }
-    finally
-    {
-        if (_animationFrameRenderingGenerations.GetValueOrDefault(key) == generation)
-            _animationFrameRenderingGenerations.Remove(key);
-    }
-}
-
 private void SetAnimationFramePreviewState(
     AnimationFrameCacheKey key,
     string status,
@@ -4718,34 +4922,20 @@ private void SetAnimationFramePreviewState(
         RefreshActiveAnimationPreviewPresentation();
 }
 
-private void ReplaceAnimationFrameBitmap(AnimationFrameCacheKey key, Bitmap bitmap)
-{
-    if (_animationFrameBitmaps.TryGetValue(key, out var previous) &&
-        !ReferenceEquals(previous, bitmap))
-    {
-        if (ReferenceEquals(AnimationPreviewBitmap, previous))
-            AnimationPreviewBitmap = null;
-        previous.Dispose();
-    }
-
-    _animationFrameBitmaps[key] = bitmap;
-    if (_activeAnimationFrameKeys.Contains(key))
-        RefreshActiveAnimationPreviewPresentation();
-}
-
-private void RefreshActiveAnimationPreviewPresentation()
+private void RefreshActiveAnimationPreviewPresentation(AnimationFrameCacheKey? completed = null, Bitmap? completedBitmap = null)
 {
     var timeline = _animationPreviewTimeline;
     var generation = _animationPreviewGeneration;
     var animation = SelectedAnimation;
     var unit = SelectedUnit;
-    bool IsCurrent() => generation == _animationPreviewGeneration && ReferenceEquals(timeline, _animationPreviewTimeline) &&
+    var position = AnimationPreviewPositionMs;
+    bool IsCurrent() => position == AnimationPreviewPositionMs && generation == _animationPreviewGeneration && ReferenceEquals(timeline, _animationPreviewTimeline) &&
         ReferenceEquals(animation, SelectedAnimation) && ReferenceEquals(unit, SelectedUnit);
     var activeKeys = _activeAnimationFrameKeys.ToArray();
-    AnimationPreviewLayers.Clear();
-    if (!IsCurrent()) return;
     if (timeline is null || activeKeys.Length == 0)
     {
+        _visibleAnimationLayers.Present([]);
+        if (!IsCurrent()) return;
         AnimationPreviewBitmap = null;
         if (!IsCurrent()) return;
         AnimationPreviewStatus = "No explicit visual track is active at this time.";
@@ -4754,45 +4944,54 @@ private void RefreshActiveAnimationPreviewPresentation()
         return;
     }
 
-    var visibleLayers = activeKeys
-        .Where(_animationFrameBitmaps.ContainsKey)
-        .Select(key =>
-        {
-            var track = timeline.Tracks[key.TrackIndex];
-            var frame = track.Frames[key.FrameIndex];
-            return (Key: key, Track: track, Frame: frame, Bitmap: _animationFrameBitmaps[key]);
-        })
-        .OrderBy(x => x.Frame.Layer)
-        .ThenBy(x => x.Track.SourceOrder)
-        .ToList();
-
-    foreach (var layer in visibleLayers)
+    var layers = new List<AnimationPreviewLayerVm>(activeKeys.Length);
+    foreach (var key in activeKeys)
     {
-        var translation = CalculateAnimationLayerTranslation(layer.Track, layer.Frame);
-        var scale = CalculateAnimationLayerScale(layer.Frame);
-        AnimationPreviewLayers.Add(new AnimationPreviewLayerVm(
-            layer.Key.TrackIndex,
-            layer.Key.FrameIndex,
-            layer.Track.TagName,
-            layer.Frame.Layer,
-            layer.Bitmap,
-            translation.X,
-            translation.Y,
-            scale.X,
-            scale.Y));
-        if (!IsCurrent()) return;
+        var track = timeline.Tracks[key.TrackIndex];
+        var frameIndex = key.FrameIndex;
+        if (!_animationFrameBitmaps.TryGetValue(key, out var bitmap))
+        {
+            if (!_continuousLocalPlayback || !_animationFrameResolutions.TryGetValue(key, out var resolved)) continue;
+            if (!resolved.IsResolved || _animationFrameIndicators.GetValueOrDefault(key) == "!")
+            {
+                _earliestContinuousFrame[key.TrackIndex] = key.FrameIndex + 1;
+                continue;
+            }
+            var previous = AnimationPreviewLayers.FirstOrDefault(item => item.TrackIndex == key.TrackIndex);
+            int earlier = previous?.FrameIndex ?? -1;
+            bitmap = previous?.Bitmap;
+            if (completed is { } done && completedBitmap is not null && done.TrackIndex == key.TrackIndex &&
+                done.FrameIndex > earlier && done.FrameIndex < key.FrameIndex)
+            {
+                earlier = done.FrameIndex;
+                bitmap = completedBitmap;
+            }
+            if (bitmap is null || earlier < _earliestContinuousFrame.GetValueOrDefault(key.TrackIndex, key.FrameIndex) ||
+                earlier > key.FrameIndex) continue;
+            bool continuous = true;
+            for (int i = earlier + 1; i <= key.FrameIndex; i++)
+            {
+                if (track.Frames[i].HasImage && track.Frames[i - 1].EndTimeMs >= track.Frames[i].StartTimeMs &&
+                    _animationFrameIndicators.GetValueOrDefault(new(key.TrackIndex, i)) != "!") continue;
+                continuous = false;
+                break;
+            }
+            if (!continuous) continue;
+            frameIndex = earlier;
+        }
+        var frame = track.Frames[frameIndex];
+        var translation = CalculateAnimationLayerTranslation(track, frame);
+        var scale = CalculateAnimationLayerScale(frame);
+        layers.Add(new(key.TrackIndex, frameIndex, track.TagName, frame.EvaluateLayer(ParticleClock(track), track), bitmap,
+            translation.X, translation.Y, scale.X, scale.Y)
+            { SourceFrame = frame, SourceTrack = track, Appearance = frame.EvaluateAppearance(ParticleClock(track), track),
+                Submerge = SampleAnimationSubmerge(track, frame) });
     }
+    _visibleAnimationLayers.PresentInDrawOrder(layers, AnimationPreviewTargetTranslateY);
+    if (!IsCurrent()) return;
 
     var primaryTrackIndex = timeline.Tracks.FindIndex(x => x.IsPrimary);
-    var hasPrimaryKey = primaryTrackIndex >= 0 &&
-                        activeKeys.Any(x => x.TrackIndex == primaryTrackIndex);
-    var primaryKey = hasPrimaryKey
-        ? activeKeys.First(x => x.TrackIndex == primaryTrackIndex)
-        : default;
-    AnimationPreviewBitmap = hasPrimaryKey &&
-                             _animationFrameBitmaps.TryGetValue(primaryKey, out var primaryBitmap)
-        ? primaryBitmap
-        : null;
+    AnimationPreviewBitmap = layers.FirstOrDefault(item => item.TrackIndex == primaryTrackIndex)?.Bitmap;
     if (!IsCurrent()) return;
 
     var indicators = activeKeys
@@ -4812,7 +5011,14 @@ private void RefreshActiveAnimationPreviewPresentation()
     var trackStatuses = activeKeys.Select(key =>
     {
         var track = timeline.Tracks[key.TrackIndex];
-        var status = _animationFrameStatuses.GetValueOrDefault(key) ?? "Loading frame...";
+        string? status = _animationFrameStatuses.GetValueOrDefault(key);
+        if (status is null)
+        {
+            var visible = layers.FirstOrDefault(layer => layer.TrackIndex == key.TrackIndex);
+            status = visible is not null && visible.FrameIndex != key.FrameIndex
+                ? $"Loading frame {key.FrameIndex + 1}. Displaying frame {visible.FrameIndex + 1}."
+                : "Loading frame...";
+        }
         return $"[{track.TagName}]: {status}";
     });
     AnimationPreviewStatus = string.Join("  ", trackStatuses);
@@ -4823,6 +5029,7 @@ private void UpdateActiveAnimationPreviewLayerTranslations()
     if (_animationPreviewTimeline is null)
         return;
 
+    var orderChanged = false;
     foreach (var layer in AnimationPreviewLayers)
     {
         if (layer.TrackIndex < 0 || layer.TrackIndex >= _animationPreviewTimeline.Tracks.Count)
@@ -4830,47 +5037,64 @@ private void UpdateActiveAnimationPreviewLayerTranslations()
         var track = _animationPreviewTimeline.Tracks[layer.TrackIndex];
         if (layer.FrameIndex < 0 || layer.FrameIndex >= track.Frames.Count)
             continue;
-        var translation = CalculateAnimationLayerTranslation(track, track.Frames[layer.FrameIndex]);
+        var frame = track.Frames[layer.FrameIndex];
+        var translation = CalculateAnimationLayerTranslation(track, frame);
         layer.SetTranslation(translation.X, translation.Y);
+        layer.Appearance = frame.EvaluateAppearance(ParticleClock(track), track);
+        layer.Submerge = SampleAnimationSubmerge(track, frame);
+        var depth = frame.EvaluateLayer(ParticleClock(track), track);
+        if (layer.Layer != depth) { layer.Layer = depth; orderChanged = true; }
     }
+    if (orderChanged) _visibleAnimationLayers.PresentInDrawOrder(AnimationPreviewLayers, AnimationPreviewTargetTranslateY);
 }
+
+private double SampleAnimationSubmerge(UnitAnimationPreviewTrack track, UnitAnimationPreviewFrame frame) =>
+    frame.EvaluateSubmerge(ParticleClock(track), track, frame.IsPreviewOpponent ? _terrainSubmerge : _actorTerrainSubmerge);
+
+// With neutral poses enabled each loop represents a new performance. Without
+// them, a cycling particle retains its own phase across the ruler wrap.
+private double CompletedParticleLoopTime(UnitAnimationPreviewTrack track) =>
+    track.IsUnitHalo || track.Cycles && !AnimationPreviewNeutralStart && !AnimationPreviewNeutralEnd
+        ? _unitHaloLoopOffset : 0;
+
+private double ParticleClock(UnitAnimationPreviewTrack track) =>
+    AnimationPreviewPositionMs + CompletedParticleLoopTime(track);
 
 private (double X, double Y) CalculateAnimationLayerTranslation(
     UnitAnimationPreviewTrack track,
     UnitAnimationPreviewFrame frame)
 {
+    if (track.IsPreviewOpponent) return (AnimationPreviewTargetTranslateX, AnimationPreviewTargetTranslateY);
     var hex = ReadAnimationHexVector();
-    var spatial = frame.EvaluateSpatial(AnimationPreviewPositionMs, track);
-    var length = Math.Sqrt((hex.X * hex.X) + (hex.Y * hex.Y));
-    var forwardX = length <= double.Epsilon ? 0 : hex.X / length;
-    var forwardY = length <= double.Epsilon ? -1 : hex.Y / length;
-    var rightX = -forwardY;
-    var rightY = forwardX;
-    var backwardX = -forwardX;
-    var backwardY = -forwardY;
-
+    var spatial = frame.EvaluateSpatial(ParticleClock(track), track);
+    if (track.IsUnitHalo && _animationPreviewTimeline is { PrimaryTrack: { } primary } timeline &&
+        !AudioTailAt(timeline, AnimationPreviewPositionMs))
+    {
+        var index = primary.FindFrameIndex(AnimationPreviewPositionMs, CompletedParticleLoopTime(primary));
+        if (index >= 0)
+            spatial = spatial with { Offset = primary.Frames[index].EvaluateSpatial(ParticleClock(primary), primary).Offset };
+    }
     var anchorX = AnimationPreviewAttackerTranslateX + (spatial.Offset * hex.X);
     var anchorY = AnimationPreviewAttackerTranslateY + (spatial.Offset * hex.Y);
     if (frame.VisualKind == UnitAnimationPreviewVisualKind.Halo)
     {
-        var halo = frame.EvaluateHalo(AnimationPreviewPositionMs, track);
+        var halo = frame.EvaluateHalo(ParticleClock(track), track);
         var haloX = AnimationPreviewDirection is "sw" or "nw" ? -halo.X : halo.X;
         return (anchorX + haloX, anchorY + halo.Y);
     }
 
-    return (
-        anchorX +
-        spatial.X +
-        (spatial.DirectionalX * rightX) +
-        (spatial.DirectionalY * backwardX),
-        anchorY +
-        spatial.Y +
-        (spatial.DirectionalX * rightY) +
-        (spatial.DirectionalY * backwardY));
+    // Native directional displacements use screen axes and the sprite's
+    // facing flips. Only offset interpolates between the two hex centers.
+    var scale = frame.EvaluateDirectionalScale(AnimationPreviewDirection);
+    return (anchorX + spatial.X + spatial.DirectionalX * scale.X,
+        anchorY + spatial.Y + spatial.DirectionalY * scale.Y);
 }
 
 private (double X, double Y) ReadAnimationHexVector()
-    => AnimationPreviewDirection switch
+    => AnimationHexVector(AnimationPreviewDirection);
+
+internal static (double X, double Y) AnimationHexVector(string direction)
+    => direction switch
     {
         "n" => (0, -72),
         "ne" => (54, -36),
@@ -4883,7 +5107,8 @@ private (double X, double Y) ReadAnimationHexVector()
 
 private (double X, double Y) CalculateAnimationLayerScale(UnitAnimationPreviewFrame frame)
 {
-    var scale = frame.EvaluateDirectionalScale(AnimationPreviewDirection);
+    var scale = frame.EvaluateDirectionalScale(frame.IsPreviewOpponent
+        ? ElvishFighterPreview.Opposite(AnimationPreviewDirection) : AnimationPreviewDirection);
     return (scale.X, scale.Y);
 }
 
@@ -4891,7 +5116,6 @@ private void ClearAnimationFramePreviewCache()
 {
     // Release the old cache before notifying observers. A callback may already
     // populate a new selection, whose entries and bitmaps belong to that refresh.
-    var previousBitmaps = _animationFrameBitmaps.Values.Distinct().ToArray();
     var previousPreview = _animationPreviewBitmap;
     _animationPreviewBitmap = null;
     _activeAnimationFrameKeys.Clear();
@@ -4899,27 +5123,28 @@ private void ClearAnimationFramePreviewCache()
     _animationFrameResolutions.Clear();
     _animationFrameStatuses.Clear();
     _animationFrameIndicators.Clear();
-    _animationFrameRenderingGenerations.Clear();
+    ResetLocalAnimationQueue();
     AnimationPreviewLayers.Clear();
     if (previousPreview is not null) OnPropertyChanged(nameof(AnimationPreviewBitmap));
-    foreach (var bitmap in previousBitmaps)
-        bitmap.Dispose();
+    if (!_isEngineAnimationPreview) TrimLocalArt();
 }
 
 public void AddNewAnimation()
+    => StageNewAnimation(CreateNewAnimationTemplate());
+
+private void StageNewAnimation(string text, UnitAnimationPreviewContext? savedScene = null)
 {
     if (IsReadOnly || SelectedUnit is null)
         return;
 
+    var animDoc = UnitTypeImporter.ImportSingleAnimationFromRawText(text);
     InvalidateEffectiveChildStructure();
-    var animDoc = UnitTypeImporter.ImportSingleAnimationFromRawText(CreateNewAnimationTemplate());
 
     SelectedUnit.Document.AnimationDocuments.Add(animDoc);
     RefreshSelectedUnitAssetReferences();
     RebuildAnimationViewModels();
     var addedSourceIndex = SelectedUnit.Document.AnimationDocuments.Count - 1;
-    SelectedAnimation = Animations.FirstOrDefault(
-        x => x.SourceDocumentIndex == addedSourceIndex);
+    SelectPreviewAnimation(Animations.FirstOrDefault(x => x.SourceDocumentIndex == addedSourceIndex), savedScene?.Conditions, savedScene);
 
     OnPropertyChanged(nameof(Animations));
     OnPropertyChanged(nameof(CanEditSelectedAnimationRaw));
@@ -4960,7 +5185,9 @@ public string? GetSelectedAnimationRawText()
     return animationDoc?.EditableBlock.ToRawText();
 }
 
-public void ApplySelectedAnimationRawText(string newText)
+public void ApplySelectedAnimationRawText(string newText) => StageSelectedAnimationText(newText, SnapshotAnimationScene());
+
+private void StageSelectedAnimationText(string newText, UnitAnimationPreviewContext savedScene)
 {
     if (IsReadOnly || SelectedUnit is null || SelectedAnimation is null)
         return;
@@ -4975,7 +5202,7 @@ public void ApplySelectedAnimationRawText(string newText)
     SelectedUnit.Document.AnimationDocuments[index] = newDoc;
     RefreshSelectedUnitAssetReferences();
     RebuildAnimationViewModels();
-    SelectedAnimation = Animations.FirstOrDefault(x => x.SourceDocumentIndex == index);
+    SelectPreviewAnimation(Animations.FirstOrDefault(x => x.SourceDocumentIndex == index), savedScene.Conditions, savedScene);
 
     OnPropertyChanged(nameof(Animations));
     OnPropertyChanged(nameof(CanEditSelectedAnimationRaw));
@@ -5012,7 +5239,7 @@ private string? GetCurrentSelectedAttackBlockText()
         return null;
 
     PushCurrentAttackFieldsIntoModel();
-    var block = CloneUnitDraftBlock(attackDoc.EditableBlock);
+    var block = attackDoc.EditableBlock.Clone();
     AttackPatcher.Apply(attackDoc.Attack, block);
     return block.ToRawText();
 }
@@ -5064,6 +5291,7 @@ private void ReplaceSelectedUnitDocument(UnitTypeDocument importedDoc)
 
     int selectedAttackIndex = SelectedAttack is null ? -1 : Attacks.IndexOf(SelectedAttack);
     int selectedAnimationIndex = SelectedAnimation is null ? -1 : Animations.IndexOf(SelectedAnimation);
+    var savedAnimationScene = SnapshotAnimationScene();
     int selectedVisualVariantIndex = SelectedVisualVariant is null
         ? -1
         : VisualVariants.IndexOf(SelectedVisualVariant);
@@ -5140,7 +5368,7 @@ private void ReplaceSelectedUnitDocument(UnitTypeDocument importedDoc)
         SelectedAttack = Attacks[selectedAttackIndex];
 
     if (selectedAnimationIndex >= 0 && selectedAnimationIndex < Animations.Count)
-        SelectedAnimation = Animations[selectedAnimationIndex];
+        SelectPreviewAnimation(Animations[selectedAnimationIndex], savedAnimationScene.Conditions, savedAnimationScene);
 
     if (selectedVisualVariantIndex >= 0 && selectedVisualVariantIndex < VisualVariants.Count)
         SelectedVisualVariant = VisualVariants[selectedVisualVariantIndex];
@@ -5164,13 +5392,17 @@ private void RebuildAnimationViewModels()
     if (SelectedUnit is null)
         return;
 
-    if (TryRebuildEffectiveAnimationViewModels()) return;
+    if (TryRebuildEffectiveAnimationViewModels())
+    {
+        AddUnitAppearance(_unitEffectiveDisplay!.PreviewDocument, effective: true);
+        return;
+    }
     var definitions = BuildCurrentSourceMacroExpansionDefinitions();
     var projections = UnitAnimationPreviewProjectionBuilder.Build(
         SelectedUnit.Document,
         _macroExpansionService,
         definitions,
-        _macroDefinitionResolver);
+        GetAnimationMacroScope().Resolver);
     for (var ordinal = 0; ordinal < projections.Count; ordinal++)
     {
         var projection = projections[ordinal];
@@ -5185,6 +5417,7 @@ private void RebuildAnimationViewModels()
             projection.VariantDocumentIndex,
             projection.VariantAnimationIndex));
     }
+    AddUnitAppearance(SelectedUnit.Document, effective: false);
 }
 
 private void RebuildResolvedUnitValues()
@@ -5197,8 +5430,10 @@ private void RebuildResolvedUnitValues()
     }
 
     var definitions = BuildCurrentSourceMacroExpansionDefinitions();
+    RefreshUnitMacroFieldOwnership(SelectedUnit.Document, definitions);
     AddResolvedMacroFields(
         "Unit",
+        SelectedUnit.Document.EditableBlock,
         SelectedUnit.Document.Unit.FieldStates,
         UnitResolvedValueFields,
         definitions);
@@ -5210,6 +5445,7 @@ private void RebuildResolvedUnitValues()
         var variant = SelectedUnit.Document.GenderVariantDocuments[variantIndex];
         AddResolvedMacroFields(
             $"{WmlDisplayStringNormalizer.HumanizeIdentifier(variant.Kind.ToWmlTagName())} {variantIndex + 1}",
+            variant.EditableBlock,
             variant.Variant.FieldStates,
             VariantResolvedValueFields,
             definitions);
@@ -5229,31 +5465,34 @@ private void RebuildResolvedUnitValues()
             : $"Attack: {normalizedName}";
         AddResolvedMacroFields(
             scope,
+            attack.EditableBlock,
             attack.Attack.FieldStates,
             AttackResolvedValueFields,
             definitions);
     }
 
     OnPropertyChanged(nameof(HasResolvedUnitValues));
+    OnPropertyChanged(nameof(HasUnitMacroIssues));
+    OnPropertyChanged(nameof(UnitMacroIssues));
+    OnPropertyChanged(nameof(AttackDescriptionMacroSource));
+    if (HasResolvedUnitValues) RunUiSync(NotifyEffectiveDisplayFields);
 }
 
 private void AddResolvedMacroFields(
     string scope,
+    WmlEditableBlock block,
     IReadOnlyDictionary<string, WmlFieldSafetyState> fieldStates,
     IReadOnlyList<(string Key, string Name)> fields,
     IReadOnlyList<WmlMacroExpansionDefinition> definitions)
 {
     foreach (var (key, name) in fields)
     {
-        if (!fieldStates.TryGetValue(key, out var field) ||
-            string.IsNullOrWhiteSpace(field.PlainValue) ||
-            !field.PlainValue.Contains('{'))
-        {
-            continue;
-        }
+        var field = fieldStates.GetValueOrDefault(key);
+        var raw = field?.PlainValue ?? BoundedMacroValue(block, field, key);
+        if (string.IsNullOrWhiteSpace(raw) || !raw.Contains('{')) continue;
 
         var result = _macroExpansionService.ResolveValue(
-            field.PlainValue,
+            raw,
             definitions,
             _macroDefinitionResolver);
         ResolvedUnitValues.Add(new ResolvedWmlValueVm(scope, key, name, result));

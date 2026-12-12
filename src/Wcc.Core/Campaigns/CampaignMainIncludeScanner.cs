@@ -17,9 +17,9 @@ public static class CampaignMainIncludeScanner
     }
 
     internal static IReadOnlyList<CampaignIncludeReference> ScanFromCfgText(string text, string? sourcePath,
-        string? campaignRoot, bool inheritedUnitContext)
+        string? campaignRoot, bool inheritedUnitContext, WmlAuthoredStructure? structure = null)
     {
-        var structure = WmlAuthoredStructureScanner.Scan(text);
+        structure ??= WmlAuthoredStructureScanner.Scan(text);
         var tags = TagRegex.Matches(structure.MaskedText);
         var tagCursor = 0;
         var lineCursor = 0;
@@ -49,7 +49,7 @@ public static class CampaignMainIncludeScanner
             var kind = unitContext ? CampaignIncludeKind.UnitsDirectory : Classify(inner) ?? CampaignIncludeKind.CfgInclude;
             references.Add(new()
             {
-                Kind = kind, RawIncludePath = inner, IsUnitContainerInclude = unitContext,
+                Kind = kind, RawIncludePath = inner, IsUnitContainerInclude = unitContext, SourceSpan = macro,
                 ResolvedDirectoryPath = ResolveLocalPath(inner, sourcePath, campaignRoot)
             });
         }

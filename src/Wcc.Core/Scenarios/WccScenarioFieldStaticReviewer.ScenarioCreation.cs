@@ -27,7 +27,7 @@ internal static partial class WccScenarioFieldStaticReviewer
             throw new InvalidOperationException("The new scenario's exact chapter ownership companion changed after capture.");
         if (edit.Spec.Guided is { } guided)
         {
-            foreach (var definition in CreationDefinitions(guided)) RequireCapturedDefinition(definition, capture);
+            CaptureSettingsDefinitions(CreationDefinitions(guided), capture);
             var catalog = WccCampaignLocalPresetCatalog.Build(capture, plan);
             foreach (var selected in CreationPresets(guided))
             {

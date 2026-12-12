@@ -421,7 +421,6 @@ public sealed class WccInitialFieldEditorVm : ViewModelBase
             nameof(RowMaximumWidth), nameof(RowAlignment), nameof(InputTextWrapping),
             nameof(ResolvedExpressionValue), nameof(HasResolvedExpressionValue),
             nameof(ShowsDifficultyCrystal), nameof(HasDifficultyDraft), nameof(IsDifficultyLocked),
-            nameof(DifficultyGlyph), nameof(DifficultyCrystalBrush), nameof(CanToggleDifficulty), nameof(DifficultyTooltip),
             nameof(ExistingDifficultyTooltip)
         }) OnPropertyChanged(property);
         RefreshPresentation();

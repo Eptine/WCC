@@ -131,6 +131,18 @@ public sealed class WmlStructureCheckModule : IWmlCheckModule
                     AddError(document, diagnostics, "WML-S003", token, "#enddef has no matching #define in this source.");
                 else
                 {
+                    if (WmlMacroDefinitionTerminator.TryRead(document.Source.Text.AsSpan(token.StartOffset, token.Length),
+                            out var suffixStart, out var suffixLength) && suffixLength > 0)
+                        diagnostics.Add(new("WML-S123", Id, WmlCheckSeverity.Warning, WmlCheckConfidence.Proven,
+                            document.Locate(token.StartOffset + suffixStart, suffixLength),
+                            "Wesnoth ignores this text after the #enddef terminator.",
+                            "Inside a macro definition, Wesnoth stops at the literal #enddef prefix and discards the rest of the line. " +
+                            "The macro ends here; the ignored text is not part of its body. " +
+                            "The authored source has not been changed.")
+                        {
+                            RelatedLocations = Array.AsReadOnly(new[]
+                                { document.Locate(definitions.Peek().Token.StartOffset, definitions.Peek().Token.Length) })
+                        });
                     while (conditionals.Count > 0 && conditionals.Peek().DefinitionDepth >= definitions.Count)
                         AddMissing(document, diagnostics, conditionals.Pop(), "endif", token);
                     while (arguments.Count > 0 && arguments.Peek().DefinitionDepth >= definitions.Count)
@@ -208,6 +220,7 @@ public sealed class WmlStructureCheckModule : IWmlCheckModule
 
     private static string? DirectiveName(string text, WmlEditorToken token)
     {
+        if (token.CanonicalDirectiveName is { } canonical) return canonical;
         var start = token.StartOffset + 1;
         var end = start;
         while (end < token.StartOffset + token.Length && char.IsAsciiLetter(text[end])) end++;

@@ -61,9 +61,7 @@ public static class WccMacroCatalogBuilder
 
     private static readonly HashSet<string> ActionHelperTags = new(StringComparer.OrdinalIgnoreCase)
     {
-        "if",
         "then",
-        "else",
         "move_unit",
         "teleport",
         "heal_unit",
@@ -140,6 +138,7 @@ public static class WccMacroCatalogBuilder
     public static List<WccMacroCatalogEntry> Build(WccMacroRegistry registry)
     {
         if (registry is null) throw new ArgumentNullException(nameof(registry));
+        global::Wcc.Core.Instrumentation.WccResolverPerformance.Count("macros.catalog.classification-builds");
 
         var grouped = registry.Entries
             .GroupBy(x => x.Name, StringComparer.OrdinalIgnoreCase)
@@ -202,8 +201,12 @@ public static class WccMacroCatalogBuilder
             .ToList();
 
         bool hasEvent = reachableTags.Overlaps(EventTags);
-        bool hasActionHelper = reachableTags.Overlaps(ActionHelperTags);
-        bool hasAnimationHelper = reachableTags.Overlaps(AnimationHelperTags);
+        bool hasAnimationHelper = reachableTags.Overlaps(AnimationHelperTags) ||
+                                  reachableTags.Any(tag => tag.EndsWith("_frame", StringComparison.Ordinal));
+        // AnimationWML uses [if] and [else] directly around alternative frames.
+        // ActionWML can also use these tags, with executable actions or a [then] body.
+        bool hasActionHelper = reachableTags.Overlaps(ActionHelperTags) ||
+            !hasAnimationHelper && (reachableTags.Contains("if") || reachableTags.Contains("else"));
         bool hasObjectItem = reachableTags.Overlaps(ObjectItemTags) ||
                              ContainsInvocationNameFragment(directInvokedMacroNames, "PLACE_ITEM");
         bool hasAdvancement = reachableTags.Overlaps(AdvancementTags) ||

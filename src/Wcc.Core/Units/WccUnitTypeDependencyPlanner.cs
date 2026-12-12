@@ -59,6 +59,7 @@ public static class WccUnitTypeDependencyPlanner
         ArgumentNullException.ThrowIfNull(source); ArgumentNullException.ThrowIfNull(capture); ArgumentNullException.ThrowIfNull(context);
         cancellationToken.ThrowIfCancellationRequested();
         var nodes = new List<WccContentDependencyNode>(); var issues = new List<WccContentDependencyIssue>();
+        IReadOnlyDictionary<string, string>? importResources = null;
         void Issue(string code, string reference, string field, string message, WmlStaticSourceRange? origin = null)
             => issues.Add(new(code, reference, field, message, origin));
         if (!capture.IsCaptureComplete || !capture.HasCompleteCoreUnitPrelude || capture.IncludeResolver is not IWmlStaticResourceResolver resources
@@ -189,10 +190,32 @@ public static class WccUnitTypeDependencyPlanner
                         var paths = WmlResourceLookupPaths.Create(filename, folder, ["core"], folder == "images", cancellationToken, resolver.InstallationResourceFolders);
                         var matches = paths.Candidates.Where(path => resolver.ResolveResource(path, candidate) is
                             { Exists: WmlStaticTruth.True, MembershipIdentity.Length: > 0 }).ToArray();
-                        if (matches.Length == 0)
+                        if (matches.Length == 0 && source.IsExternalLibraryImport)
+                            Issue("dependency.resource-needs-materialization", filename, key,
+                                $"The selected branch uses '{filename}'. Copying a unit into the Library currently supports media supplied by Core. This file must be imported with its add-on resources.", Origin(field));
+                        else if (matches.Length == 0)
                             Issue("dependency.resource-needs-materialization", filename, key,
                                 "Resource '" + filename + "' is not proved available from captured Core paths; its bytes and activation need materialization.", Origin(field));
-                        else foreach (var path in matches) nodes.Add(new(WccContentDependencyKind.Resource, path, Origin(field), WccContentDependencyAvailability.CapturedCore));
+                        else
+                        {
+                            if (source.IsExternalLibraryImport && !paths.IsExplicitDataPath)
+                            {
+                                importResources ??= WccStaticSourceCapture.GetUnitImportResourceCandidates(capture, source.RevisionId, cancellationToken);
+                                const string possibleMount = "wcc-import-source/";
+                                // All original image spellings, including Core's, precede WebP aliases.
+                                var possiblePaths = WmlResourceLookupPaths.Create(filename, folder, ["wcc-import-source", "core"],
+                                    folder == "images", cancellationToken, resolver.InstallationResourceFolders);
+                                var competition = possiblePaths.Candidates.TakeWhile(path => path != matches[0])
+                                    .Where(path => path.StartsWith(possibleMount, StringComparison.Ordinal))
+                                    .Select(path => importResources.GetValueOrDefault(path[possibleMount.Length..])).FirstOrDefault(path => path is not null);
+                                if (competition is not null)
+                                {
+                                    Issue("dependency.resource-shadowed", filename, key, $"'{filename}' also exists at '{competition}'. The add-on can select different media from Core for this branch. Copying these add-on resources is unavailable.", Origin(field));
+                                    continue;
+                                }
+                            }
+                            foreach (var path in matches) nodes.Add(new(WccContentDependencyKind.Resource, path, Origin(field), WccContentDependencyAvailability.CapturedCore));
+                        }
                     }
                 }
         }

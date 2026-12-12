@@ -14,7 +14,7 @@ public partial class AppShellViewModel
     public async Task<WmlEditorReferenceContext> BuildRawEditorReferenceContextAsync(string text,
         string? sourcePath, WmlStaticSourceRange? origin = null, CancellationToken cancellationToken = default)
     {
-        var snapshot = LibrarySnapshot;
+        var snapshot = IsProjectWorkspace ? ProjectSourceSnapshot : LibrarySnapshot;
         var revisions = snapshot is null ? null : IsProjectWorkspace &&
             FindCurrentProjectRevisionId(snapshot) is { } projectRevision
                 ? new System.Collections.Generic.HashSet<WccPackageRevisionId>(

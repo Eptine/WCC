@@ -19,6 +19,10 @@ public sealed class WccLibraryMacroExpansionDefinitionResolver : IWmlMacroExpans
     private readonly Dictionary<WccSourceFileId, IReadOnlyList<WmlMacroDefinition>> _fileDefinitionCache = new();
     private readonly IReadOnlyList<IReadOnlySet<WccPackageRevisionId>> _revisionLevels;
 
+    /// <summary>Optional shared reader for the exact storage paths considered in this lookup.
+    /// A null result means the indexed source is currently unavailable.</summary>
+    public Func<string, string?>? ReadStorageText { private get; init; }
+
     public WccLibraryMacroExpansionDefinitionResolver(
         WccLibrarySnapshot snapshot,
         IReadOnlySet<WccPackageRevisionId>? visibleRevisionIds = null,
@@ -150,10 +154,10 @@ public sealed class WccLibraryMacroExpansionDefinitionResolver : IWmlMacroExpans
         string? result = null;
         try
         {
-            if (!string.IsNullOrWhiteSpace(sourceFile.StoragePath) &&
-                File.Exists(sourceFile.StoragePath))
+            if (!string.IsNullOrWhiteSpace(sourceFile.StoragePath))
             {
-                result = File.ReadAllText(sourceFile.StoragePath);
+                if (ReadStorageText is { } read) result = read(sourceFile.StoragePath);
+                else if (File.Exists(sourceFile.StoragePath)) result = File.ReadAllText(sourceFile.StoragePath);
             }
         }
         catch (IOException)
@@ -193,7 +197,7 @@ public sealed class WccLibraryMacroExpansionDefinitionResolver : IWmlMacroExpans
         if (string.IsNullOrWhiteSpace(currentSourcePath))
             return null;
 
-        return _snapshot.SourceFilesById.Values
+        return _snapshot.GetStoragePathCandidates(currentSourcePath)
             .Where(x => (_visibleRevisionIds is null || _visibleRevisionIds.Contains(x.PackageRevisionId))
                 && PathsEqual(x.StoragePath, currentSourcePath))
             .Select(x => (WccPackageRevisionId?)x.PackageRevisionId)

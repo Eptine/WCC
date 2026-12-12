@@ -85,3 +85,9 @@ UI/icons/arrows/arrows_up_25-pressed.png
 UI/icons/icon-info.png
 UI/icons/icon-info-error.png
 UI/wesnoth-icon.png
+UI/icons/profiles/arcane.png
+UI/icons/profiles/blade.png
+UI/icons/profiles/cold.png
+UI/icons/profiles/fire.png
+UI/icons/profiles/impact.png
+UI/icons/profiles/pierce.png

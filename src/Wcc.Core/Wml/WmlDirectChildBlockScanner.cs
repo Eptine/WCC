@@ -23,18 +23,33 @@ public static class WmlDirectChildBlockScanner
         bool collecting = false;
         int collectStart = -1;
         var stringState = new WmlStringScanState();
+        var syntaxLines = WmlInvocationLineMask.Create(block.Lines);
 
         for (int i = start; i < endExclusive; i++)
         {
-            var raw = block.Lines[i];
+            var raw = syntaxLines[i];
             var lineStartedInsideMultilineString = stringState.InsideMultilineString;
             WmlRawStringScanner.UpdateState(raw, ref stringState);
             if (lineStartedInsideMultilineString)
                 continue;
 
             var t = raw.Trim();
+            if (t.StartsWith('[')) t = WmlInlineCommentSplitter.Split(t).Value;
             if (t.Length == 0)
                 continue;
+
+            if (WmlProjectionTreeParser.IsCompactClosingLine(t))
+            {
+                // The list is also used for whole-line deletion and replacement.
+                // A visible child ending before another closer has no such slot.
+                var root = WmlProjectionTreeParser.ParseAuthored(block.ToRawText()).Roots
+                    .FirstOrDefault(node => node.StartLine == block.OpeningTagLineIndex && node.HasClosingTag);
+                return root?.Children.Where(child => child.HasStandaloneClosingLine &&
+                        WmlInlineCommentSplitter.Split(child.SourceLines[child.StartLine]).Value.Equals(
+                            $"[{tagName}]", StringComparison.OrdinalIgnoreCase))
+                    .Select(child => new WmlLineBlockSpan(tagName, child.StartLine, child.EndLineExclusive))
+                    .ToArray() ?? [];
+            }
 
             if (IsAnyOpeningTagLine(t))
             {

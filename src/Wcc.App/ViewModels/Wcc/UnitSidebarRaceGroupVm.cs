@@ -16,7 +16,7 @@ public sealed class UnitSidebarRaceGroupVm : ViewModelBase
 
     public string RaceKey { get; }
     public string DisplayName { get; }
-    public ObservableCollection<UnitTypeCatalogEntryVm> Units { get; } = new();
+    public UnitBrowserCollection<UnitTypeCatalogEntryVm> Units { get; } = new();
 
     public bool IsExpanded
     {

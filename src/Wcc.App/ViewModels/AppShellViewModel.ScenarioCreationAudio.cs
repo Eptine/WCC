@@ -15,7 +15,7 @@ public partial class AppShellViewModel
 
     private WccDependencyAudioScope? FindScenarioCreationAudioScope()
     {
-        if (LibrarySnapshot is not { } snapshot || FindCurrentProjectRevisionId(snapshot) is not { } root ||
+        if (ProjectSourceSnapshot is not { } snapshot || FindCurrentProjectRevisionId(snapshot) is not { } root ||
             CampaignEditor.SelectedCampaignEntry?.Plan is not { } plan) return null;
         var active = ScenarioEditor.CaptureCurrentDependencyAudioScope();
         if (active?.Matches(snapshot, root, plan) == true) return active;
@@ -26,7 +26,7 @@ public partial class AppShellViewModel
         var selected = membership.Contexts.FirstOrDefault(item => item.IsComplete &&
             item.Context.SemanticKey == ScenarioEditor.EvaluationContext.SemanticKey) ?? membership.Contexts.FirstOrDefault(item => item.IsComplete);
         if (selected is null) return null;
-        bool Current() => ReferenceEquals(snapshot, LibrarySnapshot) && ReferenceEquals(catalog, CampaignEditor.CampaignEntryCatalog) &&
+        bool Current() => ReferenceEquals(snapshot, ProjectSourceSnapshot) && ReferenceEquals(catalog, CampaignEditor.CampaignEntryCatalog) &&
             ReferenceEquals(entry, CampaignEditor.SelectedCampaignEntry);
         var scope = new WccDependencyAudioScope(snapshot, WccLibraryRevisionVisibility.GetVisibleRevisionIds(snapshot, root), root,
             catalog.Capture, WccCapturedImageResourceContext.Create(catalog.Capture, selected.Evaluation, selected.Projection), plan, Current);
@@ -41,7 +41,7 @@ public partial class AppShellViewModel
     {
         if (!CanCreateScenario) return null;
         if (FindScenarioCreationAudioScope() is not null) return CreateScenarioWizardModel();
-        var snapshot = LibrarySnapshot;
+        var snapshot = ProjectSourceSnapshot;
         var catalog = CampaignEditor.CampaignEntryCatalog;
         var entry = CampaignEditor.SelectedCampaignEntry;
         var project = CampaignEditor.CurrentProject;
@@ -53,7 +53,7 @@ public partial class AppShellViewModel
             ?? plan.Contexts.FirstOrDefault(item => plan.Difficulties.Any(row => row.IsDefault && row.Define == item.DifficultyDefine))
             ?? plan.Contexts.FirstOrDefault();
         if (context is null) return CreateScenarioWizardModel();
-        bool Current() => ReferenceEquals(snapshot, LibrarySnapshot) && ReferenceEquals(project, CampaignEditor.CurrentProject) &&
+        bool Current() => ReferenceEquals(snapshot, ProjectSourceSnapshot) && ReferenceEquals(project, CampaignEditor.CurrentProject) &&
             ReferenceEquals(catalog, CampaignEditor.CampaignEntryCatalog) && ReferenceEquals(entry, CampaignEditor.SelectedCampaignEntry) &&
             FindCurrentProjectRevisionId(snapshot) == root;
         WccDependencyAudioScope? preparedScope = null;

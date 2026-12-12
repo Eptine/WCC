@@ -1,0 +1,35 @@
+<UserControl xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:local="using:Wcc.App.Views.Controls" x:Class="Wcc.App.Views.Controls.UnitAmlaView" x:CompileBindings="False">
+  <StackPanel Spacing="6">
+    <ListBox x:Name="Rows" MinHeight="64" MaxHeight="240" AutoScrollToSelectedItem="False"
+             SelectionChanged="SelectionChanged" DoubleTapped="EditDoubleTapped">
+      <ListBox.Styles>
+        <Style Selector="ListBoxItem"><Setter Property="HorizontalContentAlignment" Value="Stretch"/></Style>
+        <Style Selector="Grid.suppressed"><Setter Property="Opacity" Value=".58"/></Style>
+      </ListBox.Styles>
+      <ListBox.ItemTemplate><DataTemplate>
+        <Grid ColumnDefinitions="32,Auto,*" ColumnSpacing="7" Margin="0,2" Classes.suppressed="{Binding IsSuppressed}"
+              ToolTip.Tip="{Binding Eligibility}">
+          <local:AmlaIconPreview Expression="{Binding Image}"/>
+          <Border Grid.Column="1" CornerRadius="3" Padding="5,1" Background="#26394A" VerticalAlignment="Top" ToolTip.Tip="{Binding SourcePath}">
+            <TextBlock Text="{Binding SourceBadge}" FontSize="12"/>
+          </Border>
+          <StackPanel Grid.Column="2">
+            <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Name}"/>
+            <TextBlock Text="{Binding EffectSummary}" FontSize="12" Opacity=".78" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding EffectSummary}"/>
+          </StackPanel>
+        </Grid>
+      </DataTemplate></ListBox.ItemTemplate>
+    </ListBox>
+    <TextBlock x:Name="SelectionNote" FontSize="12" TextWrapping="Wrap" IsVisible="False"/>
+    <WrapPanel Orientation="Horizontal">
+      <Button x:Name="Pick" Content="Pick preset" Click="PickClicked" local:WccButtonIcon.Action="Select" local:WccButtonIcon.IsCompact="True" ToolTip.Tip="Add an AMLA preset"/>
+      <Button x:Name="Add" Content="New inline" Click="AddClicked" local:WccButtonIcon.Action="Add" local:WccButtonIcon.IsCompact="True" ToolTip.Tip="Create an inline advancement"/>
+      <Button x:Name="Edit" Content="Edit" Click="EditClicked" local:WccButtonIcon.Action="Edit" local:WccButtonIcon.IsCompact="True" ToolTip.Tip="Open advancement editor"/>
+      <Button x:Name="Raw" Content="WML" Click="RawClicked" local:WccButtonIcon.Action="EditCode" local:WccButtonIcon.IsCompact="True" ToolTip.Tip="Open advancement source"/>
+      <Button x:Name="Remove" Content="Remove" Click="RemoveClicked" local:WccButtonIcon.Action="Remove" local:WccButtonIcon.IsCompact="True"/>
+    </WrapPanel>
+    <StackPanel x:Name="GeneratedUnitButtons" Spacing="4" IsVisible="False"/>
+    <TextBlock x:Name="Message" IsVisible="False" TextWrapping="Wrap"/>
+  </StackPanel>
+</UserControl>

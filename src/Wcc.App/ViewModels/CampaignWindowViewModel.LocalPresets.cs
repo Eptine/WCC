@@ -183,7 +183,7 @@ public partial class CampaignWindowViewModel
                 _changingCampaignPresets = true;
                 try
                 {
-                    _campaignFieldSession.Invalidate(); CollectedSaveAuthorityChanging?.Invoke();
+                    _campaignSaveCoordinator.InvalidateSession(); CollectedSaveAuthorityChanging?.Invoke();
                     if (!current() || version != _campaignPresetDraftVersion) return false;
                     _campaignDraftBinding ??= binding;
                     _campaignPresetDrafts.Add(spec); _campaignPresetDraftVersion++;
@@ -220,7 +220,8 @@ public partial class CampaignWindowViewModel
         {
             if (!CanEditCampaignPresetRaw(entry) ||
                 BeginCampaignMainRawEdit() is not { } main || main.SourcePath != entry.SourcePath || main.SourceText != entry.DefinitionRange.Source.Text) return null;
-            return new(main.Project, main.Document, main.SourcePath, main.SourceText, main.Generation, entry.DefinitionRange.StartOffset, entry.DefinitionRange.Length);
+            return new(main.Project, main.Document, main.SourcePath, main.SourceText, main.Generation, entry.DefinitionRange.StartOffset,
+                entry.DefinitionRange.Length, preset: entry);
         }
     }
     public bool CanEditCampaignPresetRaw(WccCampaignLocalPresetEntry entry) => CanEditCampaignMainRaw &&
@@ -237,7 +238,7 @@ public partial class CampaignWindowViewModel
             if (IsCampaignUiLoading || IsCampaignFieldSaveBusy || IsSynchronizingUi || _publishingCampaignProjection ||
                 (_changingCampaignScenarioCreation || _changingCampaignUnitTypeCreation) || _changingCampaignPresets || _publishingCampaignStructure || _changingCampaignStructure || _publishingCampaignCredits || _changingCampaignCredits)
                 return "Wait for the current campaign update before selecting a preset.";
-            if (_collectedSaveRecoveryPending || _campaignFieldSession.Recovery is not null) return "Finish source recovery before selecting a preset.";
+            if (_collectedSaveRecoveryPending) return "Finish source recovery before selecting a preset.";
             if (_campaignPresetCatalog is null || _campaignProjectionBinding is not { } binding || !IsCurrentCampaignBinding(binding)
                 || !IsCurrentCampaignPresetPackageSource(_campaignPresetCatalog.MainSource) || EffectiveCampaignPlan is null)
                 return "Wait for the current campaign catalog and difficulties to resolve.";

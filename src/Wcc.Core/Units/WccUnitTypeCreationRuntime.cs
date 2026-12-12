@@ -1,4 +1,5 @@
 using Wcc.Core.Library;
+using Wcc.Core.Scenarios;
 using Wcc.Core.Wml;
 
 namespace Wcc.Core.Units;
@@ -8,7 +9,13 @@ public static class WccUnitTypeCreationRuntime
 {
     public static void Validate(WccUnitTypeCreationSpec spec, WccStaticSourceCaptureResult capture,
         WmlEvaluationContext context, WmlCampaignEvaluationPlan? plan = null, bool expectCreatedType = false,
-        WmlStaticSource? entry = null, CancellationToken cancellationToken = default, WmlStaticSource? creationSource = null)
+        WmlStaticSource? entry = null, CancellationToken cancellationToken = default, WmlStaticSource? creationSource = null) =>
+        ValidateForSave(spec, capture, context, plan, null, expectCreatedType, entry, cancellationToken, creationSource);
+
+    internal static void ValidateForSave(WccUnitTypeCreationSpec spec, WccStaticSourceCaptureResult capture,
+        WmlEvaluationContext context, WmlCampaignEvaluationPlan? plan, WccSourceSaveDiagnosticCollector? diagnostics,
+        bool expectCreatedType = false, WmlStaticSource? entry = null,
+        CancellationToken cancellationToken = default, WmlStaticSource? creationSource = null)
     {
         WccUnitTypeCreationPlanner.ValidateSpec(spec);
         if (!capture.IsCaptureComplete || !capture.HasCompleteCoreUnitPrelude ||
@@ -17,11 +24,17 @@ public static class WccUnitTypeCreationRuntime
         var undefined = (plan?.Difficulties.Select(row => row.Define) ?? [])
             .Concat(["EDITOR", "MULTIPLAYER"]).Where(symbol => !context.DefinedSymbols.Contains(symbol))
             .Distinct(StringComparer.Ordinal).ToArray();
+        using var measurement = diagnostics?.Measure(WccSourceSavePhase.UnitRegistryValidation);
+        diagnostics?.Add(WccSourceSaveCount.UnitCreationRegistryEvaluations);
+        diagnostics?.Add(WccSourceSaveCount.PreprocessingEvaluations);
         var evaluated = new WmlStaticEvaluator().Evaluate(new(entry ?? capture.EntrySource!, context,
             new[] { environment!.DefinitionsSource }.Concat(capture.PreludeSources).Concat(capture.CoreUnitPreludeSources).ToArray(),
             undefined, true, capture.IncludeResolver,
             Limits: WmlStaticEvaluationLimits.Campaign), cancellationToken);
+        diagnostics?.ObserveEvaluation(evaluated);
+        diagnostics?.Add(WccSourceSaveCount.ScalarProjections);
         var scalar = WmlStaticScalarProjection.Create(evaluated, cancellationToken);
+        diagnostics?.ObserveProjection(scalar);
         var coreEntries = capture.IncludeResolver.Resolve("core/units.cfg", capture.EntrySource!).Sources;
         if (coreEntries.Count != 1) throw new InvalidOperationException("The pinned Core unit-data root is ambiguous.");
         var coreRoot = Path.GetDirectoryName(coreEntries[0].Path)!;
@@ -31,16 +44,7 @@ public static class WccUnitTypeCreationRuntime
         var count = registry.Declarations.Count(declaration => declaration.Id == spec.Id);
         if (count != (expectCreatedType ? 1 : 0))
             throw new InvalidOperationException("Unit type ID '" + spec.Id + "' already exists or is ambiguous. Choose a new ID.");
-        if (spec.Base is { } basis)
-        {
-            var matches = registry.Declarations.Where(declaration => declaration.Id == basis.Id).ToArray();
-            if (matches.Length != 1 || matches[0].Owner.IsAmended ||
-                matches[0].Owner.OpeningOrigin is not { } opening || matches[0].Owner.ClosingOrigin is not { } closing ||
-                !SameSource(opening.Source, basis.Source) || opening.StartOffset < basis.StartOffset ||
-                opening.StartOffset >= basis.StartOffset + basis.Length || !SameSource(closing.Source, basis.Source) ||
-                closing.StartOffset < basis.StartOffset || closing.StartOffset + closing.Length > basis.StartOffset + basis.Length)
-                throw new InvalidOperationException("The chosen Core base type is not its unique active captured definition in this context.");
-        }
+        if (spec.Base is { } basis) ValidateCoreBaseDeclaration(basis, registry);
         else if (spec.Copy is { } copy)
         {
             var dependencies = spec.Materialization is { } materialization
@@ -52,11 +56,25 @@ public static class WccUnitTypeCreationRuntime
                 throw new InvalidOperationException("The selected authored unit needs additional resources in " + context.SemanticKey + ": " +
                     string.Join("; ", dependencies.Issues.Select(issue => issue.Diagnostic)));
         }
-        else
-        {
-            RequireRegistered("race", "id", spec.Race);
-            RequireRegistered("movetype", "name", spec.MovementType);
-        }
+        else ValidateScratchReferences(spec, scalar, coreRoot);
+    }
+
+    internal static void ValidateCoreBaseDeclaration(WccUnitTypeCreationBase basis, WmlUnitReferenceProjection registry)
+    {
+        var matches = registry.Declarations.Where(declaration => declaration.Id == basis.Id).Take(2).ToArray();
+        // CaptureCoreBase records the physical opening '[' through the closing ']'.
+        // A matching ID in a different block of the same file cannot take its place.
+        if (!registry.HasCompleteDeclaredInventory || matches is not [{ Owner: { IsAmended: false,
+                OpeningOrigin: { } opening, ClosingOrigin: { } closing } }] ||
+            !SameSource(opening.Source, basis.Source) || opening.StartOffset != basis.StartOffset ||
+            !SameSource(closing.Source, basis.Source) || closing.StartOffset + closing.Length != basis.StartOffset + basis.Length)
+            throw new InvalidOperationException("The chosen Core base type '" + basis.Id + "' is not its unique active captured definition in this context.");
+    }
+
+    internal static void ValidateScratchReferences(WccUnitTypeCreationSpec spec, WmlStaticScalarProjection scalar, string coreRoot)
+    {
+        RequireRegistered("race", "id", spec.Race);
+        RequireRegistered("movetype", "name", spec.MovementType);
 
         void RequireRegistered(string tag, string key, string requested)
         {

@@ -1,4 +1,5 @@
 using System.Collections.Frozen;
+using Wcc.Core.Instrumentation;
 
 namespace Wcc.Core.Wml;
 
@@ -43,6 +44,7 @@ public sealed class WmlUnitReferenceProjection
     public static WmlUnitReferenceProjection Create(WmlStaticEvaluationResult evaluation,
         WmlStaticScalarProjection? projection = null, CancellationToken cancellationToken = default)
     {
+        using var measurement = WccResolverPerformance.Measure("projection.unit-registry");
         ArgumentNullException.ThrowIfNull(evaluation);
         cancellationToken.ThrowIfCancellationRequested();
         projection ??= WmlStaticScalarProjection.Create(evaluation, cancellationToken);
@@ -52,7 +54,9 @@ public sealed class WmlUnitReferenceProjection
         var types = projection.Owners.Where(owner => owner.TagName == "unit_type" &&
             owner.Parent is { } parent && rootSet.Contains(parent)).ToArray();
         var declarations = new List<WmlUnitTypeDeclaration>();
-        var complete = evaluation.IsComplete && projection.Diagnostics.Count == 0 && roots.Length != 0 && roots.All(HasCapturedPair);
+        var complete = ReferenceEquals(projection.SourceEvaluation, evaluation) && projection.HasCompleteOwnerInventory &&
+            (evaluation.IsComplete || evaluation.HasOnlyLocalInvocationFailures) && projection.Diagnostics.Count == 0 &&
+            roots.Length != 0 && roots.All(root => HasCapturedPair(root) && !root.HasUnresolvedDirectContents);
         foreach (var type in types)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -78,7 +82,9 @@ public sealed class WmlUnitReferenceProjection
             if (side || leader || unit)
             {
                 // Saved variation instances carry parent_type; it overrides type.
-                Add(owner, owner.Fields.ContainsKey("parent_type") ? "parent_type" : "type", WmlUnitReferenceKind.UnitType, false);
+                var typeKey = owner.ResolveField("parent_type").State == WmlStaticScalarResolutionState.ProvenAbsent
+                    ? "type" : "parent_type";
+                Add(owner, typeKey, WmlUnitReferenceKind.UnitType, false);
                 Add(owner, "extra_recruit", WmlUnitReferenceKind.ExtraRecruit, true);
                 if (side) Add(owner, "recruit", WmlUnitReferenceKind.Recruit, true);
             }

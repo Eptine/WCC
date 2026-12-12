@@ -1,7 +1,11 @@
 using System.ComponentModel;
+using System.Linq;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Wcc.App.ViewModels;
+using Wcc.App.ViewModels.Wcc;
+using Wcc.Core.Units;
+using Wcc.Core.Wml;
 
 namespace Wcc.App.Views;
 
@@ -14,10 +18,21 @@ public partial class PresetManagerView : UserControl
         DataContextChanged += (_, _) => _duplicateHostEpoch++;
     }
 
-    private void NewClicked(object? sender, RoutedEventArgs e)
+    private async void NewClicked(object? sender, RoutedEventArgs e)
     {
         if (DataContext is not PresetManagerWindowViewModel vm)
             return;
+
+        if (vm.IsAmlaManager && TopLevel.GetTopLevel(this) is Window owner)
+        {
+            var name = WmlMacroDefinitionScanner.Scan(vm.BuildNewTemplate()).Single().Name;
+            var host = _duplicateHostEpoch;
+            var editor = new AmlaEditorWindow(AmlaEditorDocument.NewSource, presetName: name, pickerContext: vm.AmlaPickerContext);
+            if (await editor.ShowDialog<string?>(owner) is { } source && editor.PresetName is { } chosen &&
+                _duplicateHostEpoch == host && ReferenceEquals(DataContext, vm))
+                vm.SaveNew(AmlaPresetMacro.Wrap(chosen, source));
+            return;
+        }
 
         ShowEditor(new RawCodeEditorWindow(
             "Create WCC Entry",
@@ -70,23 +85,34 @@ public partial class PresetManagerView : UserControl
 
     private async void ViewOrEditClicked(object? sender, RoutedEventArgs e)
     {
-        if (DataContext is not PresetManagerWindowViewModel vm ||
-            vm.SelectedEntry is not { } selected ||
-            !await vm.EnsureSelectedRawTextAsync() ||
-            !ReferenceEquals(vm.SelectedEntry, selected))
+        if (DataContext is not PresetManagerWindowViewModel vm) return;
+        var host = _duplicateHostEpoch;
+        bool Current() => host == _duplicateHostEpoch && ReferenceEquals(DataContext, vm);
+        if (await vm.CreateSourceDocumentForHostAsync(Current) is not { } document) return;
+        var blocks = vm.IsAmlaManager ? AmlaPresetMacro.LiteralBlocks(document.Text) : [];
+        if (ReferenceEquals(sender, PresetSourceButton) || blocks.Count == 0 || TopLevel.GetTopLevel(this) is not Window owner)
         {
+            ShowEditor(new RawCodeEditorWindow(document));
             return;
         }
 
-        var isReadOnly = !selected.CanEdit;
-        ShowEditor(new RawCodeEditorWindow(
-            isReadOnly ? "View Package Entry" : "Edit Package Entry",
-            selected.RawText,
-            isReadOnly ? null : text => vm.SaveEntry(selected, text),
-            isReadOnly,
-            isReadOnly
-                ? "This package entry is read-only here. Clone it to WCC or explicitly open its package for editing."
-                : "Edit the definition WML below. Changes are saved to its owning editable package when this window closes."));
+        var selected = blocks[0];
+        if (blocks.Count > 1)
+        {
+            var options = blocks.Select((block, i) => vm.AmlaPickerContext!.CreateAmlaChoice(i.ToString(), block.Label, block.Image));
+            var picker = new CatalogPickerWindow(new CatalogPickerWindowViewModel(options, null, false,
+                "Choose advancement", "Choose an advancement from this preset."));
+            await picker.ShowDialog(owner);
+            if (!Current() || !picker.WasAccepted || !int.TryParse(picker.SelectedCsv, out var index)) return;
+            selected = blocks[index];
+        }
+        var siblings = blocks.Where(block => block.Id is not null)
+            .Select(block => vm.AmlaPickerContext!.CreateAmlaChoice(block.Id!, block.Label, block.Image)).ToArray();
+        var result = await new AmlaEditorWindow(selected.Source, document.IsReadOnly, prerequisiteChoices: siblings,
+            pickerContext: vm.AmlaPickerContext).ShowDialog<string?>(owner);
+        if (!Current() || document.IsReadOnly || result is null || result == selected.Source) return;
+        document.Text = selected.ReplaceIn(document.Text, result);
+        if (!document.TryApply()) ShowEditor(new RawCodeEditorWindow(document));
     }
 
     private void DeleteClicked(object? sender, RoutedEventArgs e)

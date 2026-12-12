@@ -166,6 +166,11 @@ public partial class ScenarioWindowViewModel
             }
 
             SelectedSide = selection;
+            // During a refresh the list can briefly be empty before generated sides arrive.
+            // Switch panels only once this scenario confirms there are no initial sides.
+            if (generation == _staticInitialValuesGeneration && rows.Count == 0 && IsShowingInitialSides &&
+                !scenario.HasUnresolvedContributions && !scenario.DirectChildren.Any(child => child.TagName == "side"))
+                SelectedEditorSectionIndex = 0;
         });
         if (generation != _staticInitialValuesGeneration)
             return;

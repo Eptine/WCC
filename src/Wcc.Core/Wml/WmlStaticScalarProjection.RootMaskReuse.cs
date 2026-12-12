@@ -45,7 +45,7 @@ public sealed partial class WmlStaticScalarProjection
             ArgumentNullException.ThrowIfNull(original);
             cancellationToken.ThrowIfCancellationRequested();
             maximumOwners = Math.Min(maximumOwners, 262_144);
-            if (maximumOwners <= 0 || original.Owners.Count == 0 || original.Owners.Count > maximumOwners
+            if (maximumOwners <= 0 || !original.HasCompleteOwnerInventory || original.Owners.Count == 0 || original.Owners.Count > maximumOwners
                 || original.SourceEvaluation is not { IsComplete: true } source
                 || !ReferenceEquals(source, evaluation.MaskedOriginalEvaluation)
                 || !evaluation.IsComplete || source.OutputLimitExceeded || evaluation.OutputLimitExceeded
@@ -98,26 +98,7 @@ public sealed partial class WmlStaticScalarProjection
             }
             if (roots.Count == 0 || !source.Text.AsSpan(cursor).SequenceEqual(evaluation.Text.AsSpan(cursor))) return null;
 
-            // A public inconsistent original must not gain exact mappings merely
-            // because the mask factory regenerated its segment text. Validate the
-            // entire ordered partition and its original mapping receipts once.
-            if (source.Segments.Count != evaluation.Segments.Count) return null;
-            cursor = 0;
-            for (var index = 0; index < source.Segments.Count; index++)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var before = source.Segments[index];
-                var after = evaluation.Segments[index];
-                if (before.OutputOffset != cursor || after.OutputOffset != before.OutputOffset
-                    || before.Text.Length != after.Text.Length || before.Origin.Length != before.Text.Length
-                    || !ReferenceEquals(before.Origin, after.Origin)
-                    || !ReferenceEquals(before.ExpansionStack, after.ExpansionStack)
-                    || before.OutputOffset < 0 || before.OutputOffset > source.Text.Length - before.Text.Length
-                    || !source.Text.AsSpan(before.OutputOffset, before.Text.Length).SequenceEqual(before.Text.AsSpan())
-                    || !evaluation.Text.AsSpan(after.OutputOffset, after.Text.Length).SequenceEqual(after.Text.AsSpan())) return null;
-                cursor += before.Text.Length;
-            }
-            if (cursor != source.Text.Length) return null;
+            if (!HasExactMaskSegmentPartition(source, evaluation, cancellationToken)) return null;
             var rootArray = roots.ToArray();
             if (!TryGetRootMaskOwnerGroups(original.Owners, rootArray.Select(root => root.Owner).ToArray(),
                     cancellationToken, out var groups)) return null;
@@ -144,6 +125,30 @@ public sealed partial class WmlStaticScalarProjection
             reusedContributions = (int)contributionCount;
             return true;
         }
+    }
+
+    // A mask factory can regenerate the segment text of inconsistent public input.
+    // Require its entire ordered partition, including mappings outside the erased roots.
+    private static bool HasExactMaskSegmentPartition(WmlStaticEvaluationResult source,
+        WmlStaticEvaluationResult evaluation, CancellationToken cancellationToken)
+    {
+        if (source.Segments.Count != evaluation.Segments.Count) return false;
+        var cursor = 0;
+        for (var index = 0; index < source.Segments.Count; index++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var before = source.Segments[index];
+            var after = evaluation.Segments[index];
+            if (before.OutputOffset != cursor || after.OutputOffset != before.OutputOffset
+                || before.Text.Length != after.Text.Length || before.Origin.Length != before.Text.Length
+                || !ReferenceEquals(before.Origin, after.Origin)
+                || !ReferenceEquals(before.ExpansionStack, after.ExpansionStack)
+                || before.OutputOffset < 0 || before.OutputOffset > source.Text.Length - before.Text.Length
+                || !source.Text.AsSpan(before.OutputOffset, before.Text.Length).SequenceEqual(before.Text.AsSpan())
+                || !evaluation.Text.AsSpan(after.OutputOffset, after.Text.Length).SequenceEqual(after.Text.AsSpan())) return false;
+            cursor += before.Text.Length;
+        }
+        return cursor == source.Text.Length;
     }
 
     private static bool SameRootMaskTag(string before, string after, int offset, int length) =>

@@ -20,6 +20,7 @@ public partial class AppShellViewModel
     // These are captured display receipts, never editor or save authority. One
     // evaluation serves every derived unit in the same exact package/context.
     private WccLibrarySnapshot? _unitDisplaySnapshot;
+    private WccLibrarySnapshot? _projectUnitDisplaySnapshot;
     private readonly object _unitDisplaySync = new();
     private readonly Dictionary<string, UnitDisplayWork> _unitDisplayScopes = new(StringComparer.Ordinal);
     private readonly HashSet<string> _unitDisplayPublications = new(StringComparer.Ordinal);
@@ -27,10 +28,12 @@ public partial class AppShellViewModel
     private readonly Dictionary<string, UnitDisplayGrouping> _unitDisplaySummaries = new(StringComparer.Ordinal);
 
     private readonly Dictionary<MainWindowViewModel, long> _unitDraftDisplayRequests = new();
+    private readonly Dictionary<MainWindowViewModel, Task> _unitDisplayPublicationsInProgress = new();
     private readonly Dictionary<MainWindowViewModel, UnitDisplayLease> _unitEditorDisplayLeases = new();
     private UnitDisplayLease? _unitCampaignContextLease;
     private readonly Dictionary<MainWindowViewModel, CancellationTokenSource> _unitDraftDisplayCancellations = new();
     private readonly SemaphoreSlim _unitDisplayCaptureGate = new(1, 1);
+    private readonly WccUnitBaseDisplayCache _campaignBaseDisplay = new();
     private readonly HashSet<Task> _unitDisplayWorkers = new();
     private long _unitDisplayAccess;
     private long _unitDisplayEpoch;
@@ -71,6 +74,9 @@ public partial class AppShellViewModel
         WmlScenarioInspectionResult? imageInspection = null)
     {
         private readonly Dictionary<(string Path, string Hash, int Start, int Length), WccUnitTypeEffectiveDisplay?> _displays = new();
+        private ((string Path, string Hash, int Start, int Length) Key, WccUnitTypeEffectiveDisplay? Display)? _splitLibraryDisplay;
+        private (WmlStaticSourceRange Range, WccUnitPreviewContextObservation Observation)? _libraryObservation;
+        private Dictionary<string, List<WmlStaticScalarOwner>>? _physicalUnitsByHash;
         private readonly object _drafts = new();
         private string? _completedDraftKey;
         private UnitDisplayScope? _completedDraft;
@@ -93,6 +99,9 @@ public partial class AppShellViewModel
         public bool RequiresCapturedImages { get; init; }
         public string? LibraryPreviewNotice { get; init; }
         public string? LibraryBaseClosureUnavailableReason { get; init; }
+        public bool IsLibraryInspection { get; init; }
+        public WccCapturedWmlContext? SharedContext { get; init; }
+        public WccUnitBaseDisplayCache? BaseDisplayCache { get; init; }
         public string PreviewContextLabel => request.Context.DisplayName;
         public Func<WccCapturedImageResourceContext>? LibraryImageFactory { get; init; }
         public long RetainedExpandedCharacters
@@ -107,7 +116,8 @@ public partial class AppShellViewModel
             lock (_unitRegistrySync)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                return _unitRegistry ??= WmlUnitReferenceProjection.Create(evaluation, projection, cancellationToken);
+                return _unitRegistry ??= SharedContext?.GetUnitRegistry(cancellationToken) ??
+                    WmlUnitReferenceProjection.Create(evaluation, projection, cancellationToken);
             }
         }
         private readonly Lazy<WccCapturedImageResourceContext> _imageResources = new(() =>
@@ -193,6 +203,12 @@ public partial class AppShellViewModel
                 _pendingDraft = null;
                 running = _runningDraft?.Lifetime;
             }
+            lock (_displays)
+            {
+                _displays.Clear();
+                _splitLibraryDisplay = null;
+                _libraryObservation = null;
+            }
             SettlePendingDraft(pending);
             if (running is not null) RetireDraftLifetime(running);
         }
@@ -226,7 +242,7 @@ public partial class AppShellViewModel
                 }
                 try
                 {
-                    var resolver = new UnitDraftDisplayResolver(Capture.IncludeResolver, work.Original, work.Candidate);
+                    var resolver = new UnitDraftDisplayResolver(request.IncludeResolver ?? Capture.IncludeResolver, work.Original, work.Candidate);
                     var draftRequest = request with
                     {
                         EntrySource = resolver.Replace(request.EntrySource),
@@ -239,6 +255,7 @@ public partial class AppShellViewModel
                     var scope = new UnitDisplayScope(Capture, draftRequest, result, WmlStaticScalarProjection.Create(result, token))
                         { LifetimeCancellation = LifetimeCancellation, RequiresCapturedImages = RequiresCapturedImages,
                             LibraryPreviewNotice = LibraryPreviewNotice,
+                            IsLibraryInspection = IsLibraryInspection,
                             LibraryBaseClosureUnavailableReason = LibraryBaseClosureUnavailableReason };
                     lock (_drafts)
                     {
@@ -268,6 +285,39 @@ public partial class AppShellViewModel
         public WccUnitTypeEffectiveDisplay? FindScalarPreview(string path, string contentHash, int start, int length, CancellationToken cancellationToken)
             => FindCore(path, contentHash, start, length, true, cancellationToken);
 
+        public WccUnitTypeEffectiveDisplay? FindSplitLibraryDisplay(string path, string hash, int start, int length,
+            CancellationToken token)
+        {
+            lock (_displays)
+            {
+                token.ThrowIfCancellationRequested();
+                if (Volatile.Read(ref _retired)) return null;
+                var key = (path,hash,start,length);
+                if (_splitLibraryDisplay is { } recent && recent.Key == key) return recent.Display;
+                var files = Evaluation.Sources.Where(f => PathsEqual(f.Path,path) && f.ContentHash == hash).Take(2).ToArray();
+                var opening = files.Length == 1 ? WccUnitPreviewContextObservation.FindSplitUnitOpening(Evaluation,Projection,new(files[0],start,length),token) : null;
+                var display = opening is null ? null : SharedContext is { } shared ? shared.FindUnitDisplay(opening,token)
+                    : WccUnitTypeEffectiveDisplay.Create(Evaluation,Projection,opening,GetUnitRegistry(token),token);
+                token.ThrowIfCancellationRequested();
+                _splitLibraryDisplay = (key,display);
+                return display;
+            }
+        }
+
+        public WccUnitPreviewContextObservation ObserveLibraryUnit(WmlStaticSourceRange range, CancellationToken token)
+        {
+            lock (_displays)
+            {
+                token.ThrowIfCancellationRequested();
+                if (_libraryObservation is { } cached && cached.Range == range) return cached.Observation;
+                var observation = WccUnitPreviewContextObservation.Observe(Evaluation,Projection,range,
+                    LibraryPreviewNotice,Capture.CoreVersion,token);
+                token.ThrowIfCancellationRequested();
+                _libraryObservation = (range,observation);
+                return observation;
+            }
+        }
+
         private WccUnitTypeEffectiveDisplay? FindCore(string path, string contentHash, int start, int length,
             bool scalarOnly, CancellationToken cancellationToken)
         {
@@ -280,25 +330,75 @@ public partial class AppShellViewModel
             if (Volatile.Read(ref _retired)) return null;
             var key = (path, contentHash, start, length);
             if (!scalarOnly && _displays.TryGetValue(key, out var cached)) return cached;
-            var candidates = Projection.Owners.Where(owner => owner.TagName == "unit_type" &&
-                owner.Parent is { TagName: "units", Parent: null } &&
+            var candidates = PhysicalUnitsForHash(contentHash, token).Where(owner =>
                 owner.OpeningOrigin is { } opening && owner.ClosingOrigin is { } closing &&
-                PathsEqual(opening.Source.Path, path) && opening.Source.ContentHash == contentHash &&
-                PathsEqual(closing.Source.Path, path) && closing.Source.ContentHash == contentHash &&
+                PathsEqual(opening.Source.Path, path) && PathsEqual(closing.Source.Path, path) &&
                 opening.StartOffset >= start && opening.StartOffset < start + length &&
-                closing.StartOffset >= start && closing.StartOffset + closing.Length <= start + length).ToArray();
-            if (candidates.Length != 1) { if (!scalarOnly) _displays[key] = null; return null; }
+                closing.StartOffset >= start && closing.StartOffset + closing.Length <= start + length).Take(2).ToArray();
+            if (candidates.Length != 1)
+            {
+                if (!scalarOnly)
+                {
+                    if (_displays.Count >= 8) _displays.Clear();
+                    _displays[key] = null;
+                }
+                return null;
+            }
             var selected = candidates[0];
             WccUnitTypeEffectiveDisplay? display;
-                try { display = scalarOnly
+                try { display = SharedContext is { } shared
+                    ? scalarOnly ? shared.FindScalarUnit(selected, token) : shared.FindUnitDisplay(selected, token, BaseDisplayCache)
+                    : scalarOnly
                     ? WccUnitTypeEffectiveDisplay.CreateScalarPreview(Evaluation, Projection, selected, GetUnitRegistry(token), token)
                     : WccUnitTypeEffectiveDisplay.Create(Evaluation, Projection, selected, GetUnitRegistry(token), token); }
                 catch (Exception failure) when (failure is ArgumentException or InvalidOperationException) { display = null; }
             token.ThrowIfCancellationRequested();
             if (Volatile.Read(ref _retired)) return null;
-            if (!scalarOnly) _displays[key] = display;
+            if (!scalarOnly)
+            {
+                // A shared package can contain thousands of unit trees. Keep
+                // only a few recently requested full editor displays, never one
+                // retained child graph for every unit visited in the Library.
+                if (_displays.Count >= 8) _displays.Clear();
+                _displays[key] = display;
+            }
             return display;
             }
+        }
+
+        // A physical file range can contain an ambiguous or unregistered unit.
+        // Index every eligible owner; the caller still checks both exact paths
+        // and the interval before consulting this scope's active registry.
+        private IReadOnlyList<WmlStaticScalarOwner> PhysicalUnitsForHash(string hash, CancellationToken token)
+        {
+            if (_physicalUnitsByHash is null)
+            {
+                var buckets = new Dictionary<string, List<WmlStaticScalarOwner>>(StringComparer.Ordinal);
+                foreach (var owner in Projection.Owners)
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (owner.TagName != "unit_type" || owner.Parent is not { TagName: "units", Parent: null } ||
+                        owner.OpeningOrigin is not { } opening || owner.ClosingOrigin is not { } closing ||
+                        opening.Source.ContentHash != closing.Source.ContentHash) continue;
+                    if (!buckets.TryGetValue(opening.Source.ContentHash, out var matches))
+                        buckets.Add(opening.Source.ContentHash, matches = new());
+                    matches.Add(owner);
+                }
+                token.ThrowIfCancellationRequested();
+                _physicalUnitsByHash = buckets;
+            }
+            return _physicalUnitsByHash.TryGetValue(hash, out var owners) ? owners : Array.Empty<WmlStaticScalarOwner>();
+        }
+
+        public UnitDisplaySummary? FindCompactSummary(string path, string hash, int start, int length, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            LifetimeCancellation.ThrowIfCancellationRequested();
+            if (SharedContext is not { } context) return null;
+            var sources = Capture.Sources.Where(source => PathsEqual(source.Path, path) && source.ContentHash == hash).Take(2).ToArray();
+            if (sources.Length != 1) return null;
+            var summary = context.FindUnitSummary(new WmlStaticSourceRange(sources[0], start, length), token);
+            return CompactUnitDisplaySummary(summary, expression => ImageResources.Resolve(expression).ResolvedAbsolutePath);
         }
     }
 
@@ -329,11 +429,17 @@ public partial class AppShellViewModel
         string EntryPath, string PackageRoot, WmlEvaluationContext Context, WmlCampaignEvaluationPlan? Plan,
         bool Campaign, bool Core, bool Managed, string ProfileIdentity, string? AddonsPath)
     {
-        public string[] UndefinedSymbols => (Plan?.Difficulties.Select(row => row.Define) ?? [])
+        public LibraryPackagePlanDescriptor? LibraryPlan { get; init; }
+        public WccCapturedPackageContextPlan.UnitResources? InspectionResources { get; init; }
+        public WeakReference<WccStaticSourceCaptureResult>? OpenPackageSource { get; init; }
+        public bool InspectionOnly { get; init; }
+        public string RetentionProfileInputs { get; init; } = "";
+        public string[] UndefinedSymbols => LibraryPlan?.UndefinedSymbols ?? InspectionResources?.UndefinedSymbols.ToArray() ?? (Plan?.Difficulties.Select(row => row.Define) ?? [])
             .Concat(["EDITOR", "MULTIPLAYER"]).Where(symbol => !Context.DefinedSymbols.Contains(symbol))
             .Distinct(StringComparer.Ordinal).OrderBy(symbol => symbol, StringComparer.Ordinal).ToArray();
         public string Key => Revision.Value + "\u001f" + EntryPath + "\u001f" + Context.SemanticKey + "\u001f" +
-            ProfileIdentity + "\u001f" + AddonsPath + "\u001f" + Plan?.CampaignMainTextHash + "\u001f" + string.Join("\u001e", UndefinedSymbols);
+            ProfileIdentity + "\u001f" + AddonsPath + "\u001f" + Plan?.CampaignMainTextHash + "\u001f" + string.Join("\u001e", UndefinedSymbols) +
+            "\u001f" + LibraryPlan?.CaptureIdentity + "\u001finspection=" + InspectionOnly + "\u001fresourceContext=" + (InspectionResources is not null);
     }
 
     // Sidebar receipts deliberately contain detached documents only. Retaining a
@@ -341,27 +447,43 @@ public partial class AppShellViewModel
     private sealed record UnitDisplaySummary(string? EffectiveRace, UnitTypeDocument? PreviewDocument,
         string? PreviewPath, bool RequiresCapturedImages);
     private sealed record UnitDisplayGrouping(UnitDisplayBinding Binding,
-        IReadOnlyDictionary<UnitDisplayLookup, UnitDisplaySummary?> Values);
+        IReadOnlyDictionary<UnitDisplayLookup, UnitDisplaySummary?> Values)
+    {
+        public UnitSummaryInputReceipt? Inputs { get; init; }
+    }
 
     private void InitializeUnitInheritanceDisplay()
     {
+        UnitEditor.ConditionTextDomain = () => UnitSession.Scope == WccEditorSessionScope.Project
+            ? CampaignEditor.CurrentUnitAuthoringDomain() : null;
         ScenarioEditor.InitialUnitGenderResolver = ResolveInitialUnitGendersAsync;
         CampaignEditor.PresetUnitGenderResolver = ResolveInitialUnitGendersAsync;
         CampaignEditor.PresetEventSpeakerIds = ScenarioEditor.PresetEventSpeakerIds;
         CampaignEditor.PresetEventMapProvider = () => ScenarioEditor.MapPreview;
         ScenarioEditor.LeaderUnitPreviewResolver = ResolveContextualLeaderUnitPreviewAsync;
-        UnitEditor.PropertyChanged += (_, change) =>
+        UnitEditor.PropertyChanged += (_, change) => EditorChanged(UnitEditor, change.PropertyName);
+        LibraryUnitEditor.PropertyChanged += (_, change) => EditorChanged(LibraryUnitEditor, change.PropertyName);
+        void EditorChanged(MainWindowViewModel editor, string? property)
         {
-            if (!UnitEditor.IsPublishingUnitSource && (change.PropertyName is nameof(MainWindowViewModel.SelectedUnit) or nameof(MainWindowViewModel.LoadedPath) or nameof(MainWindowViewModel.EditVersion) or nameof(MainWindowViewModel.IsPublishingUnitSource) ||
-                !UnitEditor.IsSynchronizingUi && IsUnitEditorMutationProperty(change.PropertyName)))
-                _ = RefreshUnitInheritanceDisplayAsync(UnitEditor);
-        };
-        LibraryUnitEditor.PropertyChanged += (_, change) =>
-        {
-            if (!LibraryUnitEditor.IsPublishingUnitSource && (change.PropertyName is nameof(MainWindowViewModel.SelectedUnit) or nameof(MainWindowViewModel.LoadedPath) or nameof(MainWindowViewModel.EditVersion) or nameof(MainWindowViewModel.IsPublishingUnitSource) ||
-                !LibraryUnitEditor.IsSynchronizingUi && IsUnitEditorMutationProperty(change.PropertyName)))
-                _ = RefreshUnitInheritanceDisplayAsync(LibraryUnitEditor);
-        };
+            if (editor.IsPublishingUnitSource) return;
+            if (property == nameof(MainWindowViewModel.EditVersion)) return;
+            if (property is nameof(MainWindowViewModel.SelectedUnit) or nameof(MainWindowViewModel.LoadedPath) or
+                nameof(MainWindowViewModel.IsUnitPresetContextRequested) or
+                nameof(MainWindowViewModel.UnitDisplaySourceVersion) or nameof(MainWindowViewModel.IsPublishingUnitSource) ||
+                property == nameof(MainWindowViewModel.UnitConditionChoices) && editor.UnitHasBaseUnit)
+            {
+                _ = RefreshUnitInheritanceDisplayAsync(editor);
+                return;
+            }
+            if (editor.IsSynchronizingUi || !IsUnitEditorMutationProperty(property)) return;
+            if (editor.TryRefreshLocalUnitField(property)) return;
+            // For these units the campaign capture supplies image search paths only.
+            // Its input is the structural document (EditVersion). Typed controls already
+            // own their displayed values, including the filename of an edited image.
+            if (ReferenceEquals(editor, UnitEditor) && UnitSession.Scope == WccEditorSessionScope.Project &&
+                !editor.UnitHasBaseUnit && property != nameof(MainWindowViewModel.UnitBaseId)) return;
+            _ = RequestUnitInheritanceDisplayAsync(editor, deferFieldInput: true);
+        }
         ScenarioEditor.PropertyChanged += (_, change) =>
         {
             if (change.PropertyName == nameof(ScenarioWindowViewModel.EvaluationContext))
@@ -372,12 +494,15 @@ public partial class AppShellViewModel
                 QueueProjectUnitInheritanceDisplay();
             }
         };
-        LibrarySnapshotChanged += (_, _) =>
+        ProjectSourceSnapshotChanged += (_, _) =>
         {
             _ = RefreshUnitInheritanceDisplayAsync(UnitEditor);
-            _ = RefreshUnitInheritanceDisplayAsync(LibraryUnitEditor);
             QueueProjectUnitInheritanceDisplay();
-            QueueManagedUnitInheritanceDisplay();
+            if (IsStandaloneLibraryCurrent)
+            {
+                _ = RefreshUnitInheritanceDisplayAsync(LibraryUnitEditor);
+                QueueManagedUnitInheritanceDisplay();
+            }
         };
     }
 
@@ -385,7 +510,7 @@ public partial class AppShellViewModel
         WccLeaderUnitPreviewRequest request, CancellationToken cancellationToken)
     {
         static WccLeaderUnitPreviewResult Unavailable(string diagnostic) => new(new(), Diagnostic: diagnostic);
-        bool IsCurrent() => ReferenceEquals(request.Snapshot, LibrarySnapshot) &&
+        bool IsCurrent() => ReferenceEquals(request.Snapshot, ProjectSourceSnapshot) &&
             FindCurrentProjectRevisionId(request.Snapshot) == request.RootRevisionId &&
             ScenarioSession.Scope == WccEditorSessionScope.Project &&
             ReferenceEquals(request.Plan, _campaignFieldEvaluationPlan) &&
@@ -409,8 +534,9 @@ public partial class AppShellViewModel
         {
         cancellationToken.ThrowIfCancellationRequested();
         reader.Token.ThrowIfCancellationRequested();
-        if (!scope.Capture.IsCaptureComplete || !scope.Capture.HasCompleteCoreUnitPrelude || !scope.Evaluation.IsComplete ||
-            !scope.UnitRegistry.HasCompleteDeclaredInventory || !scope.Capture.Sources.Any(source =>
+        if (!scope.Capture.IsCaptureComplete || !scope.Capture.HasCompleteCoreUnitPrelude ||
+            scope.SharedContext is not { } shared || shared.GetUnitResolutionUnavailableReason(cancellationToken) is not null ||
+            !scope.Capture.Sources.Any(source =>
                 PathsEqual(source.Path, request.SourcePath) && source.Text == request.SourceText))
             return Unavailable("The leader type needs a complete captured campaign unit registry. Scenario inspection cannot choose an omitted unit definition.");
         var declarations = scope.UnitRegistry.Declarations.Where(item => item.Id == request.UnitTypeId).Take(2).ToArray();
@@ -418,12 +544,11 @@ public partial class AppShellViewModel
             return Unavailable(declarations.Length == 0 ? "The leader type is not registered in this captured context." :
                 "Several active unit declarations match this leader in the captured context.");
         var owner = declarations[0].Owner;
-        if (owner.OpeningOrigin is not { } opening || owner.ClosingOrigin is not { } closing ||
-            !PathsEqual(opening.Source.Path, closing.Source.Path) || opening.Source.ContentHash != closing.Source.ContentHash ||
-            closing.StartOffset < opening.StartOffset)
-            return Unavailable("The active leader unit has no exact captured definition span.");
-        var display = scope.Find(opening.Source.Path, opening.Source.ContentHash, opening.StartOffset,
-            closing.StartOffset + closing.Length - opening.StartOffset, cancellationToken);
+        if (owner.OpeningOrigin is not { } opening || owner.ClosingOrigin is null)
+            return Unavailable("The active leader unit has no captured opening or closing tag.");
+        // Macro expansion can close a registered unit in another file. The
+        // registry already selected its exact owner in this gameplay context.
+        var display = shared.FindScalarUnit(owner, cancellationToken);
         var fieldKey = request.Kind == WccAssetReferenceKind.Image ? "image" : "profile";
         if (display is null || !ReferenceEquals(display.SelectedOwner, owner) || !display.Root.IsStructureKnown ||
             !display.HasResolvedInheritance || display.Root.Fields.TryGetValue(fieldKey, out var field) && !field.IsKnown)
@@ -447,12 +572,20 @@ public partial class AppShellViewModel
 
     private UnitDisplayBinding? GetUnitDisplayBinding(MainWindowViewModel editor)
     {
-        if (LibrarySnapshot is not { } snapshot || editor.CurrentUnitAsset?.SourcePath is not { } path) return null;
         var project = ReferenceEquals(editor, UnitEditor) && UnitSession.Scope == WccEditorSessionScope.Project;
-        var revisions = snapshot.SourceFilesById.Values.Where(file => _activeLibraryRevisionIds.Contains(file.PackageRevisionId) &&
-            file.StoragePath is { } sourcePath && PathsEqual(sourcePath, path)).Select(file => file.PackageRevisionId).Distinct().ToArray();
-        var revision = project ? FindCurrentProjectRevisionId(snapshot) : revisions.Length == 1 ? (WccPackageRevisionId?)revisions[0] : null;
-        return revision is { } id ? CreateUnitDisplayBinding(snapshot, id, path, project) : null;
+        if ((project ? ProjectSourceSnapshot : LibrarySnapshot) is not { } snapshot ||
+            editor.CurrentUnitAsset?.SourcePath is not { } path) return null;
+        var revision = project ? FindCurrentProjectRevisionId(snapshot) : FindSourceRevision();
+        WccPackageRevisionId? FindSourceRevision()
+        {
+            var revisions = snapshot.GetStoragePathCandidates(path).Where(file => _activeLibraryRevisionIds.Contains(file.PackageRevisionId) &&
+                file.StoragePath is { } sourcePath && PathsEqual(sourcePath, path)).Select(file => file.PackageRevisionId).Distinct().Take(2).ToArray();
+            return revisions.Length == 1 ? revisions[0] : null;
+        }
+        if (revision is not { } id || CreateUnitDisplayBinding(snapshot, id, path, project) is not { } binding) return null;
+        return editor.SelectedUnit is { } selected ? ApplyLibraryInspectionSelection(binding, path,
+            WccContentHash.ComputeText(selected.Document.OriginalText), selected.Document.BlockSpan.StartIndex,
+            selected.Document.BlockSpan.EndIndexExclusive - selected.Document.BlockSpan.StartIndex) : binding;
     }
 
     private UnitDisplayBinding? CreateUnitDisplayBinding(WccLibrarySnapshot snapshot, WccPackageRevisionId revisionId,
@@ -470,8 +603,18 @@ public partial class AppShellViewModel
         var context = campaign ? ScenarioEditor.EvaluationContext : new WmlEvaluationContext(
             targetCompatibility: FindActiveWesnothInstallationProfile()?.CompatibilityTarget);
         var profile = campaign ? ResolvePinnedProjectSourceResourceProfile() : FindActiveWesnothInstallationProfile();
-        return new(snapshot, revisionId, entry, root, context, campaign ? _campaignFieldEvaluationPlan : null, campaign, core, managed,
-            BuildWesnothSourceResourceProfileIdentity(profile), profile?.AddonsPath);
+        var profileIdentity = BuildWesnothSourceResourceProfileIdentity(profile);
+        var binding = new UnitDisplayBinding(snapshot, revisionId, entry, root, context, campaign ? _campaignFieldEvaluationPlan : null, campaign, core, managed,
+            profileIdentity, profile?.AddonsPath)
+        {
+            RetentionProfileInputs = UnitSummaryProfileInputs(profile, profileIdentity),
+            OpenPackageSource = campaign && ProjectSession.CanWrite && PathsEqual(ProjectSession.RootPath, root) &&
+                CampaignEditor.LoadedCampaignSourceCapture is { } source ? new(source) : null
+        };
+        var primary = !campaign && !core && !managed ? LibraryPackagePlan(binding) : null;
+        return primary is { Available: true } ? binding with
+        { EntryPath = primary.MainPath, Context = primary.Context, LibraryPlan = primary } : binding with
+        { InspectionOnly = !campaign && !core && !managed && (primary is { Available: false } || IndexedLibraryPackageMain(binding) is null) };
     }
 
     private Task<UnitDisplayScope?> GetUnitDisplayScope(UnitDisplayBinding binding)
@@ -493,15 +636,16 @@ public partial class AppShellViewModel
 
     private UnitDisplayLease? AcquireUnitDisplayScope(UnitDisplayBinding binding)
     {
-        if (!ReferenceEquals(binding.Snapshot, LibrarySnapshot)) return null;
-        if (!ReferenceEquals(_unitDisplaySnapshot, binding.Snapshot)) ResetUnitDisplayScopes();
+        if (!IsCurrentUnitDisplayBinding(binding)) return null;
+        if (!IsPublishedUnitDisplayBinding(binding))
+            RetireUnitDisplayScopes(campaignOnly: false, standaloneOnly: !binding.Campaign && _projectSourceSnapshot is not null);
         var currentCampaign = binding.Campaign && FindCurrentProjectRevisionId(binding.Snapshot) == binding.Revision &&
             CreateUnitDisplayBinding(binding.Snapshot, binding.Revision, binding.EntryPath, true)?.Key == binding.Key;
         UnitDisplayLease? previousCampaign = null;
         UnitDisplayLease? lease;
         lock (_unitDisplaySync)
         {
-            if (!ReferenceEquals(binding.Snapshot, _unitDisplaySnapshot)) return null;
+            if (!IsPublishedUnitDisplayBinding(binding)) return null;
             _ = GetUnitDisplayScope(binding);
             var work = _unitDisplayScopes[binding.Key];
             lease = work.Lifetime.Acquire() is { } reader ? new(this, work, reader) : null;
@@ -522,7 +666,7 @@ public partial class AppShellViewModel
         lock (_unitDisplaySync) previous = _unitCampaignContextLease;
         if (previous is null) return;
         var binding = previous.Work.Binding;
-        if (ReferenceEquals(binding.Snapshot, LibrarySnapshot) && FindCurrentProjectRevisionId(binding.Snapshot) == binding.Revision &&
+        if (IsCurrentUnitDisplayBinding(binding) && FindCurrentProjectRevisionId(binding.Snapshot) == binding.Revision &&
             CreateUnitDisplayBinding(binding.Snapshot, binding.Revision, binding.EntryPath, true)?.Key == binding.Key) return;
         lock (_unitDisplaySync)
         {
@@ -579,11 +723,18 @@ public partial class AppShellViewModel
         finally { await scope.CancellationCompletion.ConfigureAwait(false); }
     }
 
-    private void ResetUnitDisplayScopes() => RetireUnitDisplayScopes(campaignOnly: false);
-    private void RetireCampaignUnitDisplayScopes() => RetireUnitDisplayScopes(campaignOnly: true);
+    private void ResetUnitDisplayScopes() => RetireUnitDisplayScopes(campaignOnly: false, standaloneOnly: false);
+    private void RetireCampaignUnitDisplayScopes() => RetireUnitDisplayScopes(campaignOnly: true, standaloneOnly: false);
 
-    private void RetireUnitDisplayScopes(bool campaignOnly)
+    private bool IsCurrentUnitDisplayBinding(UnitDisplayBinding binding) =>
+        ReferenceEquals(binding.Snapshot, binding.Campaign ? ProjectSourceSnapshot : LibrarySnapshot);
+
+    private bool IsPublishedUnitDisplayBinding(UnitDisplayBinding binding) =>
+        ReferenceEquals(binding.Snapshot, binding.Campaign ? _projectUnitDisplaySnapshot : _unitDisplaySnapshot);
+
+    private void RetireUnitDisplayScopes(bool campaignOnly, bool standaloneOnly)
     {
+        bool Retires(bool campaign) => campaign ? !standaloneOnly : !campaignOnly;
         if (!campaignOnly) RetireLibraryUnitSidebarPreparation();
         UnitDisplayWork[] retired;
         UnitDisplayLease[] readers;
@@ -594,12 +745,15 @@ public partial class AppShellViewModel
         {
             if (!campaignOnly)
             {
-                _unitDisplayEpoch++;
+                if (!standaloneOnly) _unitDisplayEpoch++;
                 _unitDisplaySnapshot = LibrarySnapshot;
+                _projectUnitDisplaySnapshot = ProjectSourceSnapshot;
+                _libraryPackagePlans.Clear();
+                _libraryInspectionSelections.Clear();
             }
-            retired = _unitDisplayScopes.Values.Where(work => !campaignOnly || work.Binding.Campaign).ToArray();
+            retired = _unitDisplayScopes.Values.Where(work => Retires(work.Binding.Campaign)).ToArray();
             foreach (var work in retired) RemoveUnitDisplayWork(work);
-            var keys = _unitDisplaySummaries.Where(item => !campaignOnly || item.Value.Binding.Campaign)
+            var keys = _unitDisplaySummaries.Where(item => Retires(item.Value.Binding.Campaign))
                 .Select(item => item.Key).Concat(retired.Select(work => work.Binding.Key)).Distinct(StringComparer.Ordinal).ToArray();
             foreach (var key in keys)
             {
@@ -607,11 +761,12 @@ public partial class AppShellViewModel
                 _unitDisplayPublications.Remove(key);
                 _unitDisplayGroupingRequests.Remove(key);
             }
-            editors = _unitEditorDisplayLeases.Where(item => !campaignOnly || item.Value.Work.Binding.Campaign)
-                .Select(item => item.Key).ToArray();
-            readers = editors.Select(editor => _unitEditorDisplayLeases[editor])
-                .Concat(_unitCampaignContextLease is { } currentCampaign ? new[] { currentCampaign } : []).ToArray();
-            _unitCampaignContextLease = null;
+            editors = _unitEditorDisplayLeases.Where(item => Retires(item.Value.Work.Binding.Campaign))
+                .Select(item => item.Key).Concat(_unitDraftDisplayCancellations.Keys.Where(editor =>
+                    Retires(ReferenceEquals(editor, UnitEditor) && UnitSession.Scope == WccEditorSessionScope.Project))).Distinct().ToArray();
+            readers = editors.Where(_unitEditorDisplayLeases.ContainsKey).Select(editor => _unitEditorDisplayLeases[editor])
+                .Concat(!standaloneOnly && _unitCampaignContextLease is { } currentCampaign ? new[] { currentCampaign } : []).ToArray();
+            if (!standaloneOnly) _unitCampaignContextLease = null;
             requests = editors.Where(_unitDraftDisplayCancellations.ContainsKey)
                 .Select(editor => _unitDraftDisplayCancellations[editor]).ToArray();
             foreach (var editor in editors)
@@ -627,6 +782,8 @@ public partial class AppShellViewModel
         foreach (var reader in readers) reader.Dispose();
         foreach (var editor in editors)
         {
+            if (!StillRetired(editor)) continue;
+            editor.SetUnitInheritanceActivity(retiredRequests[editor], null);
             if (!StillRetired(editor)) continue;
             editor.ConfigureUnitEffectiveDisplayResolver(null);
             if (!StillRetired(editor)) continue;
@@ -673,6 +830,14 @@ public partial class AppShellViewModel
             var count = 0;
             foreach (var work in idle)
             {
+                // Completed package graphs belong to the current opened Library
+                // editor only. Background work retains detached summaries instead.
+                if (!work.Binding.Campaign && !work.Binding.Core && !work.Binding.Managed)
+                {
+                    RemoveUnitDisplayWork(work);
+                    retired.Add(work);
+                    continue;
+                }
                 var characters = work.Task.IsCompletedSuccessfully ? work.Task.Result?.RetainedExpandedCharacters ?? 0 : 0;
                 if (work.Task.IsCompletedSuccessfully && count < MaximumIdleUnitDisplayScopes &&
                     characters <= MaximumIdleUnitDisplayCharacters - retained)
@@ -692,14 +857,18 @@ public partial class AppShellViewModel
     {
         try
         {
-            var capture = await WccStaticSourceCapture.CaptureAsync(binding.Snapshot, binding.Revision, binding.EntryPath,
+            using var dependencies = binding.OpenPackageSource?.TryGetTarget(out var loaded) == true
+                ? WccStaticSourceCapture.UseOpenPackageDependencies(loaded) : null;
+            var capture = await WccStaticSourceCapture.CaptureForDisplayAsync(binding.Snapshot, binding.Revision, binding.EntryPath,
                 cancellationToken: cancellationToken,
                 configuredAddonsPath: binding.AddonsPath,
                 includeCoreUnits: true);
             if (!capture.IsCaptureComplete || !capture.HasCompleteCoreUnitPrelude ||
                 !WmlStaticSingleplayerEnvironment.TryCreate(capture.CoreVersion, out var environment)) return null;
             if (binding.Campaign && (binding.Plan is null || capture.EntrySource!.ContentHash != binding.Plan.CampaignMainTextHash)) return null;
-            return await Task.Run(() => CreateCapturedUnitDisplayScope(binding, capture, null, cancellationToken),
+            _committedUnitDisplaySnapshots.TryGetValue(binding.Snapshot, out var changes);
+            return await Task.Run(() => CreateCapturedUnitDisplayScope(binding, capture, null, cancellationToken,
+                binding.Campaign ? changes : null, _collectedSaveCoordinator, binding.Campaign ? _campaignBaseDisplay : null),
                 cancellationToken).ConfigureAwait(false);
         }
         catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException)
@@ -709,9 +878,22 @@ public partial class AppShellViewModel
     }
 
     private static UnitDisplayScope? CreateCapturedUnitDisplayScope(UnitDisplayBinding binding,
-        WccStaticSourceCaptureResult capture, IReadOnlyList<string>? batchPaths, CancellationToken cancellationToken)
+        WccStaticSourceCaptureResult capture, IReadOnlyList<string>? batchPaths, CancellationToken cancellationToken,
+        WccCommittedSourceChangeSet? committed = null, WccProjectSourceEditCoordinator? coordinator = null,
+        WccUnitBaseDisplayCache? baseDisplay = null)
     {
         if (!WmlStaticSingleplayerEnvironment.TryCreate(capture.CoreVersion, out var environment)) return null;
+        if (binding.LibraryPlan is { } primary)
+        {
+            var primaryRequest = RebindPrimaryLibraryRequest(capture, primary);
+            if (primaryRequest is null) return null;
+            var shared = WccCapturedWmlContext.Create(capture, primaryRequest, cancellationToken);
+            return new UnitDisplayScope(capture, primaryRequest, shared.Evaluation, shared.GetProjection(cancellationToken))
+            {
+                LifetimeCancellation = cancellationToken, RequiresCapturedImages = true, SharedContext = shared,
+                LibraryImageFactory = () => shared.GetImageResources(cancellationToken), LibraryPreviewNotice = primary.Notice
+            };
+        }
         // The Library has no game entry point. This explicit, nonauthored
         // preview wrapper registers the selected file in its captured Core
         // scope. Stored sibling files are independent reusable content,
@@ -731,8 +913,11 @@ public partial class AppShellViewModel
             new[] { environment!.DefinitionsSource }.Concat(capture.PreludeSources).Concat(capture.CoreUnitPreludeSources).ToArray(),
             undefined, true, capture.IncludeResolver,
             Limits: WmlStaticEvaluationLimits.Campaign);
-        var evaluated = new WmlStaticEvaluator().Evaluate(request, cancellationToken);
-        var projection = WmlStaticScalarProjection.Create(evaluated, cancellationToken);
+        var campaignContext = !binding.Campaign ? null : committed is not null && coordinator is not null
+            ? WccCapturedWmlContext.CreateForCommittedUnitDisplay(capture, request, coordinator, committed, cancellationToken)
+            : WccCapturedWmlContext.Create(capture, request, cancellationToken);
+        var evaluated = campaignContext?.Evaluation ?? new WmlStaticEvaluator().Evaluate(request, cancellationToken);
+        var projection = campaignContext?.GetProjection(cancellationToken) ?? WmlStaticScalarProjection.Create(evaluated, cancellationToken);
         // Reuse the ordered, bounded inspection solely for active image
         // paths. Full unit values, inheritance and write proof still use
         // the ordinary result above. Changed-source draft scopes keep
@@ -741,10 +926,13 @@ public partial class AppShellViewModel
         // captured package/context rather than once per opened unit.
         var imageInspection = binding.Campaign && evaluated.OutputLimitExceeded
             ? new WmlStaticEvaluator().InspectScenarios(request, cancellationToken) : null;
+        var libraryImages = binding.InspectionResources?.Rebind(capture) ?? libraryPreview?.CreateImageResourceContext(capture, evaluated, cancellationToken);
         return new UnitDisplayScope(capture, request, evaluated, projection, imageInspection)
-            { LifetimeCancellation = cancellationToken, RequiresCapturedImages = binding.Campaign || libraryPreview is not null,
-                LibraryImageFactory = libraryPreview is null ? null : () => libraryPreview.CreateImageResourceContext(capture, evaluated, cancellationToken),
+            { LifetimeCancellation = cancellationToken, RequiresCapturedImages = binding.Campaign || libraryPreview is not null || binding.InspectionResources is not null,
+                SharedContext = campaignContext, BaseDisplayCache = baseDisplay,
+                LibraryImageFactory = libraryImages is null ? null : () => libraryImages,
                 LibraryPreviewNotice = libraryPreview?.Notice,
+                IsLibraryInspection = !binding.Campaign && !binding.Core && !binding.Managed,
                 LibraryBaseClosureUnavailableReason = libraryPreview?.BaseClosureUnavailableReason };
     }
 
@@ -790,23 +978,93 @@ public partial class AppShellViewModel
         }
     }
 
-    private async Task RefreshUnitInheritanceDisplayAsync(MainWindowViewModel editor)
+    private Task RefreshUnitInheritanceDisplayAsync(MainWindowViewModel editor)
+        => RequestUnitInheritanceDisplayAsync(editor, deferFieldInput: false);
+
+    private static Task<T> RunUnitDisplayQuery<T>(Func<T> query, CancellationToken token, CancellationToken lifetime) =>
+        Task.Run(() =>
+        {
+            try { return Task.FromResult(query()); }
+            catch (OperationCanceledException canceled)
+            {
+                // A lookup can observe scope retirement before its callback has
+                // propagated to the task's token. Preserve unrelated faults.
+                var owner = token.IsCancellationRequested ? token : lifetime;
+                return owner.IsCancellationRequested && canceled.CancellationToken.IsCancellationRequested
+                    ? Task.FromCanceled<T>(owner) : Task.FromException<T>(canceled);
+            }
+        }, token);
+
+    private async Task WaitForCurrentUnitDisplayAsync(MainWindowViewModel editor)
     {
-        if (editor.IsPublishingUnitSource) return;
-        long requestId;
-        CancellationTokenSource? previousCancellation;
-        var cancellation = new CancellationTokenSource();
-        var cancellationToken = cancellation.Token;
+        while (true)
+        {
+            Task? current;
+            lock (_unitDisplaySync) current = _unitDisplayPublicationsInProgress.GetValueOrDefault(editor);
+            if (current is null) return;
+            await current;
+            lock (_unitDisplaySync)
+                if (ReferenceEquals(current, _unitDisplayPublicationsInProgress.GetValueOrDefault(editor))) return;
+        }
+    }
+
+    private Task RequestUnitInheritanceDisplayAsync(MainWindowViewModel editor, bool deferFieldInput)
+    {
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        // The request can resume after its current capture/query worker ends.
+        // Own that parent before callbacks or work can retire its child slots.
         lock (_unitDisplaySync)
         {
-            _unitDraftDisplayCancellations.TryGetValue(editor, out previousCancellation);
-            _unitDraftDisplayCancellations[editor] = cancellation;
-            _unitDraftDisplayRequests.TryGetValue(editor, out var previous);
-            _unitDraftDisplayRequests[editor] = requestId = previous + 1;
+            _unitDisplayPublicationsInProgress[editor] = completion.Task;
+            TrackUnitDisplayWorker(completion.Task);
         }
-        if (previousCancellation is not null) CancelUnitDisplayRequest(previousCancellation);
-        try { await RefreshUnitInheritanceDisplayCoreAsync(editor, requestId, cancellationToken); }
-        catch (OperationCanceledException) { /* A newer request or retired shared scope owns publication. */ }
+        _ = CompleteRequestAsync();
+        return completion.Task;
+
+        async Task CompleteRequestAsync()
+        {
+            try
+            {
+                await RefreshRequestAsync();
+                completion.TrySetResult();
+            }
+            catch (OperationCanceledException cancellation)
+            { completion.TrySetCanceled(cancellation.CancellationToken); }
+            catch (Exception failure) { completion.TrySetException(failure); }
+        }
+
+        async Task RefreshRequestAsync()
+        {
+            if (editor.IsPublishingUnitSource) return;
+            long requestId;
+            CancellationTokenSource? previousCancellation;
+            var cancellation = new CancellationTokenSource();
+            var cancellationToken = cancellation.Token;
+            lock (_unitDisplaySync)
+            {
+                _unitDraftDisplayCancellations.TryGetValue(editor, out previousCancellation);
+                _unitDraftDisplayCancellations[editor] = cancellation;
+                _unitDraftDisplayRequests.TryGetValue(editor, out var previous);
+                _unitDraftDisplayRequests[editor] = requestId = previous + 1;
+            }
+            if (previousCancellation is not null) CancelUnitDisplayRequest(previousCancellation);
+            try
+            {
+                var selected = editor.SelectedUnit;
+                var work = deferFieldInput ? ResolveAfterInputAsync() :
+                    RefreshUnitInheritanceDisplayCoreAsync(editor, requestId, cancellationToken);
+                editor.SetUnitInheritanceActivity(requestId, work.IsCompleted ? null : selected);
+                await work;
+            }
+            catch (OperationCanceledException) { /* A newer request or retired shared scope owns publication. */ }
+            finally { editor.SetUnitInheritanceActivity(requestId, null); }
+
+            async Task ResolveAfterInputAsync()
+            {
+                await Task.Delay(150, cancellationToken);
+                await RefreshUnitInheritanceDisplayCoreAsync(editor, requestId, cancellationToken);
+            }
+        }
     }
 
     private void CancelUnitDisplayRequest(CancellationTokenSource cancellation)
@@ -838,14 +1096,26 @@ public partial class AppShellViewModel
         previous?.Dispose();
     }
 
+    private UnitDisplayLease? AcquireCompletedUnitDisplayScope(UnitDisplayBinding binding)
+    {
+        lock (_unitDisplaySync)
+        {
+            if (!IsPublishedUnitDisplayBinding(binding) || !_unitDisplayScopes.TryGetValue(binding.Key,out var work) ||
+                !ReferenceEquals(work.Binding.Snapshot,binding.Snapshot) || !work.Task.IsCompletedSuccessfully ||
+                work.Task.Result is null || work.Lifetime.Acquire() is not { } reader) return null;
+            return new(this,work,reader);
+        }
+    }
+
     private async Task RefreshUnitInheritanceDisplayCoreAsync(MainWindowViewModel editor, long requestId, CancellationToken cancellationToken)
     {
         bool IsRequestCurrent() => !cancellationToken.IsCancellationRequested &&
             _unitDraftDisplayRequests.GetValueOrDefault(editor) == requestId;
         var asset = editor.CurrentUnitAsset;
         var selected = editor.SelectedUnit;
-        var editVersion = editor.EditVersion;
-        var inherits = selected?.Document.Unit.BaseUnits.Count is > 0;
+        var selectedDocument = selected?.Document;
+        var displayVersion = editor.UnitDisplaySourceVersion;
+        var inherits = editor.UnitHasBaseUnit;
         if (IsRequestCurrent()) editor.UnitLibraryPreviewNotice = null;
         if (IsRequestCurrent()) editor.IsUsingLibraryContextPreview = false;
         if (selected is null)
@@ -869,17 +1139,30 @@ public partial class AppShellViewModel
                 ReferenceEquals(editor, UnitEditor) && UnitSession.Scope == WccEditorSessionScope.Project
                     ? "Campaign images need an indexed source and its pinned Core package." : null);
             if (!IsRequestCurrent()) return;
-            if (inherits) editor.ConfigureUnitEffectiveDisplayResolver(null);
+            if (inherits || editor.IsUnitPresetContextRequested) editor.ConfigureUnitEffectiveDisplayResolver(null);
             return;
+        }
+        if (IndexedLibraryPackageMain(binding) is not null && LibraryPackagePlan(binding) is null)
+        {
+            editor.UnitInheritancePreviewStatus = "Preparing the package's captured unit context...";
+            if (!IsRequestCurrent()) return;
+            var planning = EnsureLibraryPackagePlanAsync(binding, cancellationToken);
+            TrackUnitDisplayWorker(planning);
+            await planning;
+            if (!IsRequestCurrent() || GetUnitDisplayBinding(editor) is not { } preparedBinding) return;
+            binding = preparedBinding;
         }
         // Only the actual campaign entry point proves active binary paths. The
         // standalone selected-file wrapper remains an owner/Core preview scope.
+        // While a new draft is being evaluated, keep the last displayed images
+        // of this same unit and scope. New lookups still require the exact draft.
         if (!binding.Campaign) editor.ConfigureCapturedImageResourceContext(null);
-        else if (!editor.HasCurrentCapturedImageResourceContext)
+        else if (!editor.HasCurrentCapturedImageResourceContext && !editor.CanKeepUnitArtworkWhileCheckingDraft)
             editor.ConfigureCapturedImageResourceContext(null,
                 unavailableReason: "Resolving the captured campaign image search paths...");
         if (!IsRequestCurrent()) return;
-        var resolveEffective = inherits || !binding.Campaign && !binding.Core && !binding.Managed;
+        var needsUnitGrouping = inherits || !binding.Campaign && !binding.Core && !binding.Managed;
+        var resolveEffective = needsUnitGrouping || editor.IsUnitPresetContextRequested;
         if (!resolveEffective && !binding.Campaign)
         {
             ReleaseUnitEditorDisplayLease(editor);
@@ -889,29 +1172,105 @@ public partial class AppShellViewModel
             editor.ConfigureUnitEffectiveDisplayResolver(null);
             return;
         }
-        using var reader = AcquireUnitDisplayScope(binding);
+        var workspaceKey = binding.Key;
+        var cachedCondition = binding.Campaign && inherits && !editor.ConditionMatchesCapture(binding.Context);
+        var selectedContext = editor.SelectedUnitConditionContext(binding.Context);
+        var previewRegisteredConditions = false;
+        UnitDisplayLease? conditionReader = null;
+        if (cachedCondition)
+        {
+            var alternatives = binding.Plan?.Contexts.Where(context => editor.ConditionMatchesCapture(context))
+                .DistinctBy(context => context.SemanticKey).Take(2).ToArray();
+            if (alternatives is [var match])
+            {
+                var matchingBinding = binding with { Context = match };
+                conditionReader = AcquireCompletedUnitDisplayScope(matchingBinding);
+                if (conditionReader is not null) binding = matchingBinding;
+            }
+            if (conditionReader is null)
+            {
+                previewRegisteredConditions = true;
+                // Prefer an already registered difficulty even when, for example,
+                // Multiplayer is a new unit-local authoring condition.
+                var difficulty = binding.Plan?.Contexts.Where(c => c.DifficultyDefine == selectedContext.DifficultyDefine)
+                    .DistinctBy(c => c.SemanticKey).Take(2).ToArray();
+                if (difficulty is [var level] && level.SemanticKey != binding.Context.SemanticKey)
+                {
+                    var levelBinding = binding with { Context = level };
+                    conditionReader = AcquireCompletedUnitDisplayScope(levelBinding);
+                    if (conditionReader is not null) binding = levelBinding;
+                }
+            }
+        }
+        using var reader = conditionReader ?? AcquireUnitDisplayScope(binding);
         if (reader is null || !IsRequestCurrent()) return;
+        using var queryCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, reader.Token);
+        var queryToken = queryCancellation.Token;
         SetUnitEditorDisplayLease(editor, reader.Work);
         var task = reader.Task;
-        if (resolveEffective) lock (_unitDisplaySync) _unitDisplayGroupingRequests.Add(binding.Key);
+        if (needsUnitGrouping && !cachedCondition) lock (_unitDisplaySync) _unitDisplayGroupingRequests.Add(binding.Key);
         if (!task.IsCompleted)
         {
             editor.UnitInheritancePreviewStatus = inherits ? "Resolving inherited values in " + binding.Context.DisplayName + "..." : null;
             if (!IsRequestCurrent()) return;
-            if (inherits) editor.ConfigureUnitEffectiveDisplayResolver(null, binding.Context.DisplayName);
+            if (resolveEffective) editor.ConfigureUnitEffectiveDisplayResolver(null, binding.Context.DisplayName);
         }
         var scope = await task.WaitAsync(cancellationToken);
-        bool IsCurrent() => !editor.IsPublishingUnitSource && ReferenceEquals(binding.Snapshot, LibrarySnapshot) &&
+        bool IsCurrent() => !editor.IsPublishingUnitSource && IsCurrentUnitDisplayBinding(binding) &&
             !reader.Work.Lifetime.IsRetired &&
-            ReferenceEquals(asset, editor.CurrentUnitAsset) && ReferenceEquals(selected, editor.SelectedUnit) &&
-            editor.EditVersion == editVersion && GetUnitDisplayBinding(editor)?.Key == binding.Key &&
+            ReferenceEquals(asset, editor.CurrentUnitAsset) && ReferenceEquals(selectedDocument,editor.SelectedUnit?.Document) &&
+            editor.UnitDisplaySourceVersion == displayVersion && GetUnitDisplayBinding(editor)?.Key == workspaceKey &&
             _unitDraftDisplayRequests.GetValueOrDefault(editor) == requestId;
-        bool IsResourceContextCurrent() => !editor.IsPublishingUnitSource && ReferenceEquals(binding.Snapshot, LibrarySnapshot) &&
+        bool IsResourceScopeCurrent() => !editor.IsPublishingUnitSource && IsCurrentUnitDisplayBinding(binding) &&
             !reader.Work.Lifetime.IsRetired &&
-            ReferenceEquals(asset, editor.CurrentUnitAsset) && ReferenceEquals(selected, editor.SelectedUnit) &&
-            editor.EditVersion == editVersion && GetUnitDisplayBinding(editor)?.Key == binding.Key;
+            ReferenceEquals(asset, editor.CurrentUnitAsset) && ReferenceEquals(selectedDocument,editor.SelectedUnit?.Document) &&
+            GetUnitDisplayBinding(editor)?.Key == workspaceKey;
+        bool IsResourceContextCurrent() => editor.UnitDisplaySourceVersion == displayVersion && IsResourceScopeCurrent();
         UnitDraftDisplayCandidate? candidate;
         WmlStaticSource? source;
+        UnitDisplaySummary? activeSummary = null;
+        WccUnitTypeEffectiveDisplay? splitLibraryDisplay = null;
+        if (binding.LibraryPlan is not null && scope is not null)
+        {
+            var hash = WccContentHash.ComputeText(selected.Document.OriginalText);
+            var span = selected.Document.BlockSpan;
+            var length = span.EndIndexExclusive - span.StartIndex;
+            var readOnly = editor.IsReadOnly;
+            var activeQuery = RunUnitDisplayQuery(() =>
+            {
+                var summary = scope.FindCompactSummary(path,hash,span.StartIndex,length,queryToken);
+                var opening = summary is null && readOnly ? scope.FindSplitLibraryDisplay(path,hash,span.StartIndex,length,queryToken) : null;
+                return (summary,opening);
+            }, queryToken, reader.Token);
+            TrackUnitDisplayWorker(activeQuery);
+            (activeSummary,splitLibraryDisplay) = await activeQuery;
+        }
+        if (binding.LibraryPlan is not null && scope is not null && activeSummary is null && splitLibraryDisplay is null)
+        {
+            var document = selected.Document;
+            var hash = WccContentHash.ComputeText(document.OriginalText);
+            var start = document.BlockSpan.StartIndex;
+            var length = document.BlockSpan.EndIndexExclusive - start;
+            var sourceMatches = scope.Capture.Sources.Where(item => PathsEqual(item.Path, path) && item.ContentHash == hash).Take(2).ToArray();
+            WccCapturedPackageContextPlan.UnitResources? resources = null;
+            if (sourceMatches is [var physical])
+            {
+                var lookup = RunUnitDisplayQuery(() => WccCapturedPackageContextPlan.FindInspectionUnitResources(scope.Capture,
+                    new(physical, start, length), binding.Context.TargetCompatibility, queryToken), queryToken, reader.Token);
+                TrackUnitDisplayWorker(lookup);
+                resources = await lookup;
+            }
+            lock (_unitDisplaySync)
+            {
+                if (!IsCurrent()) return;
+                _libraryInspectionSelections[LibraryInspectionSelectionKey(binding, path, hash, start, length)] = resources;
+            }
+            // Inspection has its own source-keyed work/lease. It cannot be
+            // mistaken for a successful actual package registration.
+            reader.Dispose();
+            await RefreshUnitInheritanceDisplayCoreAsync(editor, requestId, cancellationToken);
+            return;
+        }
         lock (_unitDisplaySync)
         {
         if (!IsCurrent()) return;
@@ -934,14 +1293,14 @@ public partial class AppShellViewModel
             editor.ConfigureCapturedImageResourceContext(null, unavailableReason: binding.Campaign
                 ? "Campaign images need an unchanged captured source baseline in " + binding.Context.DisplayName + "." : null);
             if (!IsCurrent()) return;
-            if (inherits) editor.ConfigureUnitEffectiveDisplayResolver(null, binding.Context.DisplayName);
+            if (resolveEffective) editor.ConfigureUnitEffectiveDisplayResolver(null, binding.Context.DisplayName);
             return;
         }
         }
-        if (resolveEffective) QueueUnitDisplayGrouping(binding);
+        if (needsUnitGrouping && !cachedCondition) QueueUnitDisplayGrouping(binding);
         // Coalesce quick field edits before evaluating the immutable candidate.
         // No disk capture or index refresh is needed for a local draft.
-        if (candidate.Text != source.Text) await Task.Delay(80, cancellationToken);
+        if (!cachedCondition && candidate.Text != source.Text) await Task.Delay(80, cancellationToken);
         lock (_unitDisplaySync) if (!IsCurrent()) return;
         UnitDisplayScope? draftScope;
         try
@@ -954,29 +1313,30 @@ public partial class AppShellViewModel
         // Build resource search and inherited preview documents on a worker. UI
         // callbacks and all selection/source/version checks stay on the owner.
         var draftDocument = candidate.SelectedDocument;
-        var preparation = Task.Run(() =>
+        var preparation = RunUnitDisplayQuery(() =>
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            reader.Token.ThrowIfCancellationRequested();
+            queryToken.ThrowIfCancellationRequested();
             var images = draftScope?.RequiresCapturedImages == true ? draftScope.ImageResources : null;
-            var display = resolveEffective ? draftScope?.Find(path, WccContentHash.ComputeText(candidate.Text),
+            var display = resolveEffective ? (ReferenceEquals(draftScope, scope) ? splitLibraryDisplay : null) ?? draftScope?.Find(path, WccContentHash.ComputeText(candidate.Text),
                 draftDocument.BlockSpan.StartIndex, draftDocument.BlockSpan.EndIndexExclusive - draftDocument.BlockSpan.StartIndex,
-                cancellationToken) : null;
+                queryToken) : null;
+            var registeredDisplay = display;
+            if (previewRegisteredConditions && display is not null && draftScope is not null)
+                display = display.PreviewRegisteredConditions(draftScope.UnitRegistry, selectedContext, binding.UndefinedSymbols, queryToken);
             WccUnitPreviewContextObservation? observation = null;
             if (!binding.Campaign && draftScope is not null)
             {
                 var actualSources = draftScope.Evaluation.Sources.Where(value => PathsEqual(value.Path, path) &&
                     value.ContentHash == WccContentHash.ComputeText(candidate.Text)).Take(2).ToArray();
                 if (actualSources.Length == 1)
-                    observation = WccUnitPreviewContextObservation.Observe(draftScope.Evaluation, draftScope.Projection,
+                    observation = draftScope.ObserveLibraryUnit(
                         new(actualSources[0], draftDocument.BlockSpan.StartIndex,
                             draftDocument.BlockSpan.EndIndexExclusive - draftDocument.BlockSpan.StartIndex),
-                        draftScope.LibraryPreviewNotice, draftScope.Capture.CoreVersion, cancellationToken);
+                        queryToken);
             }
-            cancellationToken.ThrowIfCancellationRequested();
-            reader.Token.ThrowIfCancellationRequested();
-            return (Images: images, Display: display, Observation: observation);
-        }, cancellationToken);
+            queryToken.ThrowIfCancellationRequested();
+            return (Images: images, Display: display, RegisteredDisplay: registeredDisplay, Observation: observation);
+        }, queryToken, reader.Token);
         TrackUnitDisplayWorker(preparation);
         var prepared = await preparation;
         lock (_unitDisplaySync)
@@ -984,10 +1344,24 @@ public partial class AppShellViewModel
             if (!IsCurrent()) return;
             editor.IsUsingLibraryContextPreview = !binding.Campaign && draftScope is not null;
             if (!IsCurrent()) return;
-            editor.UnitLibraryPreviewNotice = prepared.Observation?.Notice ?? (!inherits ? prepared.Observation?.UnavailableReason : null);
+            // Package registration context alone is not a unit-specific warning.
+            // The observer follows this exact unit, reached helpers and base chain.
+            var specificNotice = prepared.Observation?.Notice ?? prepared.Observation?.UnavailableReason;
+            // A bounded registration plan proves that this exact file is included. A
+            // helper can close the unit and open a second one before its physical end.
+            var inspectionNotice = binding.InspectionResources?.Notice ?? (draftScope?.LibraryPreviewNotice is null
+                ? LibraryInspectionNotice
+                : prepared.Observation?.RegisteredOpeningId is { } opened && opened == selected.Document.Unit.Id
+                    ? $"Library inspection preview uses this file directly. Its opening for {opened} was reached in the package context."
+                    : "Library inspection preview uses this file directly. The inspected package includes the file.");
+            editor.UnitLibraryPreviewNotice = draftScope?.IsLibraryInspection == true
+                ? inspectionNotice + (string.IsNullOrWhiteSpace(specificNotice) ? "" : "\n\n" + specificNotice)
+                : prepared.Observation?.Notice ?? (!inherits ? prepared.Observation?.UnavailableReason : null);
+            if (!IsCurrent()) return;
+            editor.SetLibraryHelperGuards(prepared.Observation?.HelperGuards ?? []);
             if (!IsCurrent()) return;
             if (binding.Campaign || draftScope?.RequiresCapturedImages == true)
-                editor.ConfigureCapturedImageResourceContext(prepared.Images, IsResourceContextCurrent,
+                editor.PublishDraftImageResourceContext(prepared.Images, IsResourceContextCurrent, IsResourceScopeCurrent,
                     draftScope is null ? "The campaign image search context could not be captured." : null);
             if (!IsCurrent()) return;
             if (!resolveEffective)
@@ -1001,20 +1375,42 @@ public partial class AppShellViewModel
             }
             var display = prepared.Display;
             editor.UnitInheritancePreviewStatus = prepared.Observation?.UnavailableReason ?? (display is null
-                ? "Inherited values are unavailable in " + binding.Context.DisplayName + ". Check RAW macros and the captured source context." : null);
+                ? previewRegisteredConditions
+                    ? $"Inherited values are unavailable for these unit conditions. The registered base or its helpers could not be verified using {binding.Context.DisplayName}."
+                    : "Inherited values are unavailable in " + binding.Context.DisplayName + ". Check RAW macros and the captured source context." : null);
             if (inherits && display?.HasResolvedInheritance != true && draftScope?.LibraryBaseClosureUnavailableReason is { } closureProblem)
                 editor.UnitInheritancePreviewStatus = (editor.UnitInheritancePreviewStatus is { } existingProblem ? existingProblem + "\n" : "") + closureProblem;
             if (!IsCurrent()) return;
             editor.SetUnitEffectiveDraftCandidate(candidate);
+            var displayedContext = previewRegisteredConditions ? selectedContext : binding.Context;
+            editor.UnitConditionCaptureContext = displayedContext;
+            editor.PreviewAmlaDraft = !binding.Campaign || editor.IsReadOnly || draftScope is null ||
+                prepared.RegisteredDisplay is not { } amlaOwner ? null : (document,context) =>
+                IsCurrent() ? amlaOwner.PreviewAdvancementDraft(draftScope.UnitRegistry,document,context,
+                    binding.UndefinedSymbols,reader.Token) : null;
+            editor.AmlaDisplayForContext = !binding.Campaign || editor.IsReadOnly || draftScope is null ||
+                prepared.RegisteredDisplay is not { } registered ? null : (current,target) =>
+                ReferenceEquals(current,display) && IsCurrent()
+                    ? registered.PreviewRegisteredConditions(draftScope.UnitRegistry,target,binding.UndefinedSymbols,reader.Token) : null;
+            editor.AmlaRegisteredSymbols = !binding.Campaign || editor.IsReadOnly || draftScope is null ? null :
+                candidateDisplay => IsCurrent() ? candidateDisplay.RegisteredConditionSymbols(draftScope.UnitRegistry,reader.Token) : null;
+            editor.CompleteAmlaCampaignPlan = !binding.Campaign || editor.IsReadOnly ? null : () =>
+                IsCurrent() ? CampaignEditor.CapturedEventDifficultyPlan(binding.Plan,binding.Snapshot,binding.Revision,
+                    binding.AddonsPath,binding.ProfileIdentity) : null;
+            editor.UnitPresetRegistryScopeCurrent = () => IsCurrentUnitDisplayBinding(binding) && !reader.Work.Lifetime.IsRetired &&
+                ReferenceEquals(asset,editor.CurrentUnitAsset) && GetUnitDisplayBinding(editor)?.Key == workspaceKey &&
+                editor.ConditionMatchesCapture(displayedContext);
             editor.ConfigureUnitEffectiveDisplayResolver(display is null ? null : document =>
-                ReferenceEquals(document, selected.Document) ? display : null, draftScope?.PreviewContextLabel ?? binding.Context.DisplayName);
+                ReferenceEquals(document, selectedDocument) ? display : null, previewRegisteredConditions
+                    ? $"Unit conditions applied to units, helpers and artwork registered in {binding.Context.DisplayName}"
+                    : draftScope?.PreviewContextLabel ?? binding.Context.DisplayName);
         }
     }
 
     private UnitDisplayScope? CachedUnitDisplayScope(UnitDisplayBinding? binding)
     {
         lock (_unitDisplaySync)
-            return binding is not null && ReferenceEquals(binding.Snapshot, _unitDisplaySnapshot) &&
+            return binding is not null && IsPublishedUnitDisplayBinding(binding) &&
                 _unitDisplayScopes.TryGetValue(binding.Key, out var work) && !work.Lifetime.IsRetired &&
                 work.Task.IsCompletedSuccessfully ? work.Task.Result : null;
     }
@@ -1025,10 +1421,10 @@ public partial class AppShellViewModel
         // the UI publishes or retires the summary dictionary.
         lock (_unitDisplaySync)
         {
-        if (LibrarySnapshot is not { } snapshot || FindCurrentProjectRevisionId(snapshot) is not { } revision ||
+        if (ProjectSourceSnapshot is not { } snapshot || FindCurrentProjectRevisionId(snapshot) is not { } revision ||
             CampaignEditor.CurrentProject?.SourcePath is not { } entryPath ||
             CreateUnitDisplayBinding(snapshot, revision, entryPath, true) is not { } binding ||
-            !ReferenceEquals(binding.Snapshot, _unitDisplaySnapshot) ||
+            !IsPublishedUnitDisplayBinding(binding) ||
             !_unitDisplaySummaries.TryGetValue(binding.Key, out var grouping) ||
             !ReferenceEquals(grouping.Binding.Snapshot, binding.Snapshot)) return (_, _) => null;
 
@@ -1056,7 +1452,7 @@ public partial class AppShellViewModel
 
     private UnitDisplaySummary? CachedUnitDisplaySummary(UnitDisplayBinding? binding, UnitDisplayLookup lookup)
     {
-        lock (_unitDisplaySync) return binding is not null && ReferenceEquals(binding.Snapshot, _unitDisplaySnapshot) &&
+        lock (_unitDisplaySync) return binding is not null && IsPublishedUnitDisplayBinding(binding) &&
             _unitDisplaySummaries.TryGetValue(binding.Key, out var grouping) && ReferenceEquals(grouping.Binding.Snapshot, binding.Snapshot)
                 ? grouping.Values.GetValueOrDefault(lookup) : null;
     }
@@ -1070,26 +1466,28 @@ public partial class AppShellViewModel
             return null;
         var projectRevision = FindCurrentProjectRevisionId(snapshot);
         var project = projectRevision == source.PackageRevisionId;
-        var binding = CreateUnitDisplayBinding(snapshot, source.PackageRevisionId, path, project);
+        var ownerSnapshot = project ? ProjectSourceSnapshot : snapshot;
+        if (ownerSnapshot is null) return null;
+        var binding = CreateUnitDisplayBinding(ownerSnapshot, source.PackageRevisionId, path, project);
         if (binding is null) return null;
         using var reader = AcquireUnitDisplayScope(binding);
         if (reader is null) return null;
         var scope = await reader.Task;
-        if (reader.Work.Lifetime.IsRetired || !ReferenceEquals(snapshot, LibrarySnapshot) || projectRevision != FindCurrentProjectRevisionId(snapshot) ||
-            CreateUnitDisplayBinding(snapshot, source.PackageRevisionId, path, project)?.Key != binding.Key ||
+        if (reader.Work.Lifetime.IsRetired || !IsCurrentUnitDisplayBinding(binding) || projectRevision != FindCurrentProjectRevisionId(ownerSnapshot) ||
+            CreateUnitDisplayBinding(ownerSnapshot, source.PackageRevisionId, path, project)?.Key != binding.Key ||
             !ScenarioEditor.GetUnitTypeCatalogOptions().Any(current => ReferenceEquals(current, option))) return null;
         // This captured display supplies choices only. Checked Save independently
         // verifies a selected gender against each affected registration context.
         var genders = await Task.Run(() => WccUnitTypeGenderOptions.Read(scope?.Find(path, source.ContentHash!, start, end - start)), reader.Token);
-        return !reader.Work.Lifetime.IsRetired && ReferenceEquals(snapshot, LibrarySnapshot) &&
-            projectRevision == FindCurrentProjectRevisionId(snapshot) &&
-            CreateUnitDisplayBinding(snapshot, source.PackageRevisionId, path, project)?.Key == binding.Key &&
+        return !reader.Work.Lifetime.IsRetired && IsCurrentUnitDisplayBinding(binding) &&
+            projectRevision == FindCurrentProjectRevisionId(ownerSnapshot) &&
+            CreateUnitDisplayBinding(ownerSnapshot, source.PackageRevisionId, path, project)?.Key == binding.Key &&
             ScenarioEditor.GetUnitTypeCatalogOptions().Any(current => ReferenceEquals(current, option)) ? genders : null;
     }
 
     private void QueueProjectUnitInheritanceDisplay()
     {
-        if (LibrarySnapshot is not { } snapshot || CampaignEditor.CurrentProject is not { } project ||
+        if (ProjectSourceSnapshot is not { } snapshot || CampaignEditor.CurrentProject is not { } project ||
             !project.ProjectUnitFiles.Any(file => file.Documents.Count != 0) ||
             FindCurrentProjectRevisionId(snapshot) is not { } revision || project.SourcePath is not { } path) return;
         if (CreateUnitDisplayBinding(snapshot, revision, path, true) is { } binding) QueueUnitDisplayGrouping(binding);
@@ -1144,7 +1542,7 @@ public partial class AppShellViewModel
         return binding.Snapshot.EntitiesById.Values.Where(entity => entity.EntityType == WccEntityTypes.UnitType &&
                 binding.Snapshot.SourceFilesById.TryGetValue(entity.SourceFileId, out var file) &&
                 file.PackageRevisionId == binding.Revision && file.StoragePath is { } path &&
-                (binding.Core || PathsEqual(path, binding.EntryPath)) && entity.SourceSpan?.StartOffset is not null &&
+                (binding.Core || binding.LibraryPlan is not null || PathsEqual(path, binding.EntryPath)) && entity.SourceSpan?.StartOffset is not null &&
                 entity.SourceSpan.EndOffsetExclusive is not null)
             .Select(entity =>
             {
@@ -1163,14 +1561,23 @@ public partial class AppShellViewModel
             {
                 var scope = await reader.Task;
                 if (scope is null || reader.Work.Lifetime.IsRetired) return;
-                var summaries = await Task.Run(() =>
+                await _unitDisplayCaptureGate.WaitAsync(reader.Token);
+                UnitDisplayGrouping summaries;
+                try
+                {
+                summaries = await Task.Run(() =>
                 {
                     var values = new Dictionary<UnitDisplayLookup, UnitDisplaySummary?>();
                     var rawDocuments = new Dictionary<string, IReadOnlyList<UnitTypeDocument>>(StringComparer.Ordinal);
                     foreach (var lookup in lookups)
                     {
                         reader.Token.ThrowIfCancellationRequested();
-                        var display = scope.Find(lookup.Path, lookup.Hash, lookup.Start, lookup.Length);
+                        if (scope.SharedContext is { } shared && shared.GetUnitResolutionUnavailableReason(reader.Token) is null)
+                        {
+                            values[lookup] = scope.FindCompactSummary(lookup.Path, lookup.Hash, lookup.Start, lookup.Length, reader.Token);
+                            continue;
+                        }
+                        var display = scope.FindScalarPreview(lookup.Path, lookup.Hash, lookup.Start, lookup.Length, reader.Token);
                         var preview = display?.PreviewDocument;
                         if (preview is null && scope.RequiresCapturedImages)
                         {
@@ -1197,7 +1604,8 @@ public partial class AppShellViewModel
                             scope.RequiresCapturedImages && (display is not null || scope.Evaluation.OutputLimitExceeded)
                                 ? CapturedPreview(preview) : null, scope.RequiresCapturedImages);
                     }
-                    return values;
+                    var grouping = new UnitDisplayGrouping(binding, values);
+                    return scope.Evaluation.IsComplete ? WithUnitSummaryInputReceipt(grouping, scope.Capture) : grouping;
 
                     string? CapturedPreview(UnitTypeDocument document)
                     {
@@ -1215,13 +1623,15 @@ public partial class AppShellViewModel
                         return null;
                     }
                 }, reader.Token);
+                }
+                finally { _unitDisplayCaptureGate.Release(); }
                 if (!reader.Work.Lifetime.IsRetired && ReferenceEquals(scope, CachedUnitDisplayScope(binding)))
                 {
                     lock (_unitDisplaySync)
                     {
-                        if (reader.Work.Lifetime.IsRetired || !ReferenceEquals(binding.Snapshot, LibrarySnapshot) ||
+                        if (reader.Work.Lifetime.IsRetired || !IsCurrentUnitDisplayBinding(binding) ||
                             CreateUnitDisplayBinding(binding.Snapshot, binding.Revision, binding.EntryPath, binding.Campaign)?.Key != binding.Key) return;
-                        _unitDisplaySummaries[binding.Key] = new(binding, summaries);
+                        _unitDisplaySummaries[binding.Key] = summaries;
                     }
                     PublishUnitDisplayGrouping(binding);
                 }
@@ -1236,7 +1646,7 @@ public partial class AppShellViewModel
     {
         lock (_unitDisplaySync)
         {
-        if (!_unitDisplayGroupingRequests.Contains(binding.Key) || !ReferenceEquals(binding.Snapshot, LibrarySnapshot) ||
+        if (!_unitDisplayGroupingRequests.Contains(binding.Key) || !IsCurrentUnitDisplayBinding(binding) ||
             CreateUnitDisplayBinding(binding.Snapshot, binding.Revision, binding.EntryPath, binding.Campaign)?.Key != binding.Key ||
             binding.Campaign && FindCurrentProjectRevisionId(binding.Snapshot) != binding.Revision ||
             !binding.Campaign && !_activeLibraryRevisionIds.Contains(binding.Revision) ||

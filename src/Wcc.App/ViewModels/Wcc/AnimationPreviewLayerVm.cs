@@ -1,4 +1,5 @@
 using Avalonia.Media.Imaging;
+using Wcc.Core.Units;
 
 namespace Wcc.App.ViewModels.Wcc;
 
@@ -32,10 +33,15 @@ public sealed class AnimationPreviewLayerVm : ViewModelBase
     public int TrackIndex { get; }
     public int FrameIndex { get; }
     public string TrackTagName { get; }
-    public int Layer { get; }
+    public int Layer { get; internal set; }
     public Bitmap Bitmap { get; }
+    public UnitAnimationPreviewAppearance Appearance { get; set; } = UnitAnimationPreviewAppearance.Normal;
+    public double Submerge { get; set; }
     public double ScaleX { get; }
     public double ScaleY { get; }
+    public UnitAnimationPreviewTrack? SourceTrack { get; init; }
+    public UnitAnimationPreviewFrame? SourceFrame { get; init; }
+    public string Description => $"{TrackTagName} · {SourceFrame?.ImageExpression ?? "unit image"}";
 
     public double TranslateX
     {

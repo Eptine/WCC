@@ -1,5 +1,6 @@
 using System;
 using System.ComponentModel;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -18,11 +19,12 @@ public partial class AppShellViewModel
     private async Task<bool> SaveCurrentProjectUnitIfDirtyAsync(CancellationToken cancellationToken)
     {
         if (!_unitEditorDirty || UnitSession.Scope != WccEditorSessionScope.Project) return true;
-        if (_collectedSaveCoordinator.Recovery is { } recovery)
+        if (ProjectSourceRecovery is { } recovery)
         { Status = DescribeCollectedSaveResult(recovery); return false; }
         var asset = UnitEditor.CurrentUnitAsset;
         var project = CampaignEditor.CurrentProject;
         var session = UnitSession;
+        var deferHiddenStructure = IsSavingVisibleProjectUnitOnly;
         if (asset is null || project is null || !session.CanWrite ||
             !project.ProjectUnitFiles.Any(file => ReferenceEquals(file, asset)))
         { Status = "The current unit must remain a file in the open writable campaign."; return false; }
@@ -33,12 +35,14 @@ public partial class AppShellViewModel
         // A preceding campaign/scenario RAW save may be publishing a newer index.
         if (_libraryRefreshTask is { IsCompleted: false } refresh) await refresh.WaitAsync(cancellationToken);
         await CampaignEditor.WaitForCampaignFieldProjectionAsync(cancellationToken);
-        await ScenarioEditor.WaitForScenarioUiLoadingAsync(cancellationToken);
+        if (!IsSavingVisibleProjectUnitOnly)
+            await ScenarioEditor.WaitForSelectedScenarioPublicationAsync(cancellationToken);
         if (!ReferenceEquals(asset, UnitEditor.CurrentUnitAsset) || !ReferenceEquals(project, CampaignEditor.CurrentProject) || session != UnitSession)
         { Status = "The editing context changed before checking this unit. Your edits remain open."; return false; }
         if (CampaignEditor.CaptureCampaignUnitTypeUpdateBinding(out var problem) is not { } binding)
         { Status = problem; return false; }
-        if (!UnitEditor.TryCaptureWorkingCopyUnitSources(binding.TextDomain, out var original, out var candidate, out problem))
+        var conditionalEdits = new List<UnitConditionalEditReceipt>();
+        if (!UnitEditor.TryCaptureWorkingCopyUnitSources(binding.TextDomain, out var original, out var candidate, out problem, conditionalEdits))
         { Status = problem; return false; }
         var snapshot = binding.State.Snapshot;
         var profileIdentity = BuildWesnothSourceResourceProfileIdentity(ResolvePinnedProjectSourceResourceProfile());
@@ -57,47 +61,25 @@ public partial class AppShellViewModel
             asset.RawTextSnapshot == original!.Text && binding.IsCurrent() &&
             profileIdentity == BuildWesnothSourceResourceProfileIdentity(ResolvePinnedProjectSourceResourceProfile());
         if (!Current()) { Status = "The unit or source catalog changed before checking. Your edits remain open."; return false; }
-        SetGlobalSaveActivity(true, "Reading the unit's campaign and Library dependencies…");
-        var projectCapture = await WccStaticSourceCapture.CaptureAsync(snapshot, binding.State.RootRevisionId,
-            binding.State.Plan!.CampaignMainSourcePath, cancellationToken: cancellationToken,
-            configuredAddonsPath: binding.State.ConfiguredAddonsPath, includeCoreUnits: true);
-        if (!Current()) { Status = "The unit changed while reading dependencies. Your edits remain open."; return false; }
-        var managed = snapshot.RevisionsById.Values.Where(revision => _activeLibraryRevisionIds.Contains(revision.Id) &&
-            snapshot.PackagesById.TryGetValue(revision.PackageId, out var package) && package.IsAvailable &&
-            package.StorageMode == WccPackageStorageMode.ManagedSnapshot && package.SourceKind == WccPackageSourceKinds.WccManagedLibrary &&
-            package.SourceLocation is { } location && PathsEqual(location, _unitCatalogLibraryRoot)).ToArray();
-        if (managed.Length > 1)
-        { Status = "The WCC Library has more than one active revision. Refresh its catalog before saving this unit."; return false; }
-        WccStaticSourceCaptureResult managedCapture;
-        if (managed.Length == 1)
-        {
-            var entry = snapshot.SourceFilesById.Values.Where(file => file.PackageRevisionId == managed[0].Id &&
-                    file.FileType == WccSourceFileTypes.Wml && file.StoragePath is not null)
-                .OrderBy(file => file.RelativePath, StringComparer.Ordinal).FirstOrDefault();
-            if (entry?.StoragePath is not { } managedPath)
-            { Status = "The selected WCC Library revision has no captured WML source."; return false; }
-            managedCapture = await WccStaticSourceCapture.CaptureAsync(snapshot, managed[0].Id, managedPath,
-                cancellationToken: cancellationToken, configuredAddonsPath: binding.State.ConfiguredAddonsPath, includeCoreUnits: true);
-        }
-        else
-        {
-            var core = FindUnitCreationCore(snapshot, binding.State.RootRevisionId);
-            if (core is null || !snapshot.RevisionsById.TryGetValue(core.Value, out var revision) ||
-                snapshot.PackagesById[revision.PackageId].SourceLocation is not { } coreRoot)
-            { Status = "The campaign needs its exact available pinned Core revision."; return false; }
-            managedCapture = await WccStaticSourceCapture.CaptureAsync(snapshot, core.Value, Path.Combine(coreRoot, "units.cfg"),
-                cancellationToken: cancellationToken, configuredAddonsPath: binding.State.ConfiguredAddonsPath, includeCoreUnits: true);
-        }
-        if (!Current()) { Status = "The unit or Library sources changed while reading dependencies. Your edits remain open."; return false; }
         if (binding.Contexts.Count == 0)
-        { Status = "The campaign's complete declared difficulties are unavailable."; return false; }
-        SetGlobalSaveActivity(true, "Planning shared unit dependencies for every difficulty…");
-        var plans = await Task.Run(() => binding.Contexts.Select(context => WccUnitTypeUpdatePlanner.Plan(original!, candidate!,
-            managedCapture, projectCapture, context, binding.TextDomain, cancellationToken)).ToArray(), cancellationToken);
+        { Status = "The campaign's declared difficulties are unavailable."; return false; }
+        WccUnitTypeUpdateEdit? plan = null;
+        if (CampaignEditor.LoadedCampaignSourceCapture is { } loaded)
+        {
+            SetGlobalSaveActivity(true, "Checking the edited unit source…");
+            var registry = UnitEditor.CurrentUnitPickerRegistry;
+            var selections = _currentProjectMetadata?.EntityBindings.ToArray();
+            var measurements = _savePerformanceCollector;
+            plan = await MeasureSavePhaseAsync("Check loaded unit source", () => Task.Run(() =>
+                WccUnitTypeUpdatePlanner.TryPlanLoadedSource(original!, candidate!, loaded, binding.Contexts[0], binding.TextDomain,
+                    registry, selections, snapshot, reason => measurements?.RecordUnitDependencyReview(reason),
+                    binding.Contexts, cancellationToken, conditionalEdits), cancellationToken));
+        }
+        else _savePerformanceCollector?.RecordUnitDependencyReview("The open campaign's source capture is unavailable.");
+        plan ??= await PlanUnitDependencies();
+        if (plan is null) return false;
         if (!Current()) { Status = "The unit changed during dependency planning. Your edits remain open."; return false; }
-        if (plans.Select(plan => plan.Identity).Distinct(StringComparer.Ordinal).Count() != 1)
-        { Status = "This unit needs different Library dependencies between difficulties. Keep one identical dependency plan for this Save."; return false; }
-        SetGlobalSaveActivity(true, "Checking the unit and shared dependencies in every declared context…");
+        SetGlobalSaveActivity(true, "Checking the unit save…");
         void EditorChanged(object? sender, PropertyChangedEventArgs args)
         {
             if (!Current()) _collectedSaveCoordinator.InvalidateSession();
@@ -107,7 +89,7 @@ public partial class AppShellViewModel
         try
         {
             saved = await CampaignEditor.SaveCampaignUnitTypeUpdateAsync(_collectedSaveCoordinator, binding,
-                plans[0], Current, cancellationToken);
+                plan, Current, request => PrepareCheckedSourceAsync([request], cancellationToken), cancellationToken);
         }
         finally { UnitEditor.PropertyChanged -= EditorChanged; }
         if (saved is null) { Status = CampaignEditor.Status; return false; }
@@ -121,16 +103,82 @@ public partial class AppShellViewModel
         foreach (var created in reviewed.SourceCreates)
             if (await File.ReadAllTextAsync(created.Path) != created.Text)
             { Status = "A newly copied dependency changed before publication. Reload the unit; your drafts remain open."; return false; }
+        var displayChanges = IncludeImportedMedia(saved.CommittedChanges);
+        var selectedContext = UnitEditor.SelectedUnitConditionContext(ScenarioEditor.EvaluationContext).SemanticKey;
+        using var presentation = displayChanges?.ChangedPaths is [var changedPath] && PathsEqual(changedPath, candidate!.Path)
+            ? UnitEditor.DeferSavedUnitPresentation(() => session == UnitSession && ReferenceEquals(project, CampaignEditor.CurrentProject) &&
+                ReferenceEquals(asset, UnitEditor.CurrentUnitAsset) && ReferenceEquals(installation, _activeWesnothInstallation) &&
+                _unitSourceSaveDraftVersion == draftVersion && (UnitEditor.IsPublishingUnitSource ||
+                UnitEditor.SelectedUnitConditionContext(ScenarioEditor.EvaluationContext).SemanticKey == selectedContext))
+            : null;
         if (!Current() || !UnitEditor.PublishCheckedWorkingCopyUnitSource(original!, candidate!))
         { Status = "The unit was saved, but its editor changed. Reload its source."; return false; }
         ClearCurrentUnitDirty();
+        using var campaignDisplayPublication = CampaignEditor.BeginCheckedCampaignEntryDisplayPublication(reviewed,
+            displayChanges, _collectedSaveCoordinator, _savePerformanceCollector, deferHiddenStructure);
         SetGlobalSaveActivity(true, "Refreshing the saved unit and shared campaign dependencies…");
-        var refreshSaved = CampaignEditor.CampaignFieldLibraryRefreshAsync;
-        if (refreshSaved is not null) await refreshSaved();
-        else await RefreshOwnedProjectPackageIndexAsync();
+        if (CampaignEditor.CampaignFieldLibraryRefreshAsync is not null || CampaignEditor.CommittedCampaignFieldLibraryRefreshAsync is not null)
+            await CampaignEditor.RefreshCampaignLibraryAfterCommitAsync(displayChanges);
+        else await RefreshCommittedProjectSourceIndexAsync(displayChanges);
+        // The fresh campaign projection starts a separate membership task. It uses
+        // the remaining checked difficulties to publish the saved unit workspace.
+        if (ReferenceEquals(project, CampaignEditor.CurrentProject) && session == UnitSession)
+            await MeasureSavePhaseAsync("Wait for saved unit campaign workspace", () => WaitForCampaignEntriesAsync());
+        if (presentation is not null && UnitEditor.IsSavedUnitPresentationPending)
+        {
+            await WaitForCurrentUnitDisplayAsync(UnitEditor);
+            // A custom index refresh can publish the final package binding after
+            // its earlier unit request finished. Present that exact binding once.
+            if (UnitEditor.IsSavedUnitPresentationPending && !UnitEditor.HasCurrentCapturedImageResourceContext)
+                await RefreshUnitInheritanceDisplayAsync(UnitEditor);
+        }
         if (saved.Status == WccProjectSourceEditStatus.SucceededWithCleanupWarning)
             _collectedSaveCompletionMessage = DescribeCollectedSaveResult(saved);
         return ReferenceEquals(project, CampaignEditor.CurrentProject) && session == UnitSession &&
             ReferenceEquals(asset, UnitEditor.CurrentUnitAsset) && !_unitEditorDirty;
+
+        async Task<WccUnitTypeUpdateEdit?> PlanUnitDependencies()
+        {
+            SetGlobalSaveActivity(true, "Reading the unit's campaign and Library dependencies…");
+            var projectCapture = await MeasureSavePhaseAsync("Capture unit campaign inputs", () => WccStaticSourceCapture.CaptureAsync(snapshot, binding.State.RootRevisionId,
+                binding.State.Plan!.CampaignMainSourcePath, cancellationToken: cancellationToken,
+                configuredAddonsPath: binding.State.ConfiguredAddonsPath, includeCoreUnits: true));
+            if (!Current()) { Status = "The unit changed while reading dependencies. Your edits remain open."; return null; }
+            var managed = snapshot.RevisionsById.Values.Where(revision => _activeLibraryRevisionIds.Contains(revision.Id) &&
+                snapshot.PackagesById.TryGetValue(revision.PackageId, out var package) && package.IsAvailable &&
+                package.StorageMode == WccPackageStorageMode.ManagedSnapshot && package.SourceKind == WccPackageSourceKinds.WccManagedLibrary &&
+                package.SourceLocation is { } location && PathsEqual(location, _unitCatalogLibraryRoot)).ToArray();
+            if (managed.Length > 1)
+            { Status = "The WCC Library has more than one active revision. Refresh its catalog before saving this unit."; return null; }
+            WccStaticSourceCaptureResult managedCapture;
+            if (managed.Length == 1)
+            {
+                var entry = snapshot.SourceFilesById.Values.Where(file => file.PackageRevisionId == managed[0].Id &&
+                        file.FileType == WccSourceFileTypes.Wml && file.StoragePath is not null)
+                    .OrderBy(file => file.RelativePath, StringComparer.Ordinal).FirstOrDefault();
+                if (entry?.StoragePath is not { } managedPath)
+                { Status = "The selected WCC Library revision has no captured WML source."; return null; }
+                managedCapture = await WccStaticSourceCapture.CaptureAsync(snapshot, managed[0].Id, managedPath,
+                    cancellationToken: cancellationToken, configuredAddonsPath: binding.State.ConfiguredAddonsPath, includeCoreUnits: true);
+            }
+            else
+            {
+                var core = FindUnitCreationCore(snapshot, binding.State.RootRevisionId);
+                if (core is null || !snapshot.RevisionsById.TryGetValue(core.Value, out var revision) ||
+                    snapshot.PackagesById[revision.PackageId].SourceLocation is not { } coreRoot)
+                { Status = "The campaign needs its exact available pinned Core revision."; return null; }
+                managedCapture = await WccStaticSourceCapture.CaptureAsync(snapshot, core.Value, Path.Combine(coreRoot, "units.cfg"),
+                    cancellationToken: cancellationToken, configuredAddonsPath: binding.State.ConfiguredAddonsPath, includeCoreUnits: true);
+            }
+            if (!Current()) { Status = "The unit or Library sources changed while reading dependencies. Your edits remain open."; return null; }
+            // Propose one recipe. Prepare independently verifies that exact recipe
+            // in every gameplay context before the coordinator can issue a ticket.
+            SetGlobalSaveActivity(true, "Planning shared unit dependencies…");
+            return await MeasureSavePhaseAsync("Plan unit dependencies", () => Task.Run(() =>
+                (conditionalEdits.Count == 0 ? WccUnitTypeUpdatePlanner.TryPlanScalarNameRepair(original!, candidate!, projectCapture,
+                    binding.State.Plan!, binding.TextDomain, snapshot, cancellationToken) : null) ??
+                WccUnitTypeUpdatePlanner.Plan(original!, candidate!, managedCapture, projectCapture,
+                    binding.Contexts[0], binding.TextDomain, cancellationToken, conditionalEdits), cancellationToken));
+        }
     }
 }

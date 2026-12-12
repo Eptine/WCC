@@ -3,7 +3,7 @@ using Wcc.Core.Wml;
 namespace Wcc.Core.Projects;
 
 /// <summary>
-/// Scenario-asset adapter over the generic guarded WorkingCopy text writer.
+/// Persists an explicitly rendered loose scenario file and updates its source snapshot.
 /// </summary>
 public static class WccWorkingCopyScenarioFileSaver
 {

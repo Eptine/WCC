@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.Text;
+using Wcc.Core.Campaigns;
 using Wcc.Core.Wml;
 
 namespace Wcc.Core.Scenarios;
@@ -9,8 +10,8 @@ public static partial class WccScenarioUnitInstancePlanner
     internal static WccScenarioFieldSourcePatch PlanPatch(WccScenarioUnitInstanceEdit edit)
     {
         _ = Create(edit.Kind, edit.Snapshot, edit.Entry, edit.Spec);
-        var newline = edit.Source.Text.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : edit.Source.Text.Contains('\n') ? "\n" : "\r";
         if (edit.Kind == WccScenarioUnitInstanceEditKind.Remove) return new(edit.Entry!.Range.StartOffset, edit.Entry.Range.Length, "");
+        var newline = WccCampaignStructurePlanner.LineEndingAt(edit.Source.Text, edit.Entry?.UnitRange.StartOffset ?? edit.Snapshot.InsertionOffset);
         var spec = edit.Spec!;
         if (edit.Kind == WccScenarioUnitInstanceEditKind.Add)
         {
@@ -18,12 +19,7 @@ public static partial class WccScenarioUnitInstancePlanner
                 Wrap(RenderUnit(spec, edit.Snapshot.Indent, newline, spec.IsLoyal, null), spec.DifficultyDefine, newline) + newline);
         }
         var entry = edit.Entry!; var literal = entry.Literal!;
-        var unitText = entry.UnitRange.Text;
-        if (entry.Preset is null)
-        {
-            unitText = PatchLocalUnitFields(literal, spec, newline, unitText);
-        }
-        else unitText = RenderUnit(spec, literal.Indent[..^4], newline, spec.IsLoyal ?? entry.IsLoyal, null);
+        var unitText = PatchLocalUnitFields(literal, spec, newline, entry.UnitRange.Text, entry);
         var within = new WccScenarioFieldSourcePatch(entry.UnitRange.StartOffset - entry.Range.StartOffset, entry.UnitRange.Length, unitText);
         var groupPatches = new List<WccScenarioFieldSourcePatch> { within };
         if (entry.DifficultyDefine is not null && spec.DifficultyDefine != entry.DifficultyDefine)
@@ -40,12 +36,16 @@ public static partial class WccScenarioUnitInstancePlanner
     }
 
     private static string PatchLocalUnitFields(WccUnitInstanceLiteral literal, WccScenarioUnitInstanceSpec spec,
-        string newline, string unitText)
+        string newline, string unitText, WccScenarioUnitInstanceEntry? previous = null)
     {
         var patches = new List<WccScenarioFieldSourcePatch>();
+        var defaults = spec.Preset?.Payload?.UnitTemplate?.Values;
         foreach (var pair in literal.Fields.Where(pair => IsEditableKey(pair.Key)))
         {
-            if (!spec.Values.TryGetValue(pair.Key, out var desired))
+            WccScenarioFieldValueCodec.TryGetDefinition("leader", pair.Key, out var definition);
+            var hasValue = spec.Values.TryGetValue(pair.Key, out var desired);
+            if (hasValue && WccScenarioFieldValueCodec.Equivalent(definition!, pair.Value.RawValue, desired!)) continue;
+            if (!hasValue || defaults?.GetValueOrDefault(pair.Key) == desired)
             {
                 if (literal.Fields.Any(other => other.Key != pair.Key
                     && other.Value.AssignmentStart == pair.Value.AssignmentStart
@@ -54,17 +54,20 @@ public static partial class WccScenarioUnitInstancePlanner
                 patches.Add(new(pair.Value.AssignmentStart, pair.Value.AssignmentLength, ""));
             }
             else
-            {
-                WccScenarioFieldValueCodec.TryGetDefinition("leader", pair.Key, out var definition);
-                if (!WccScenarioFieldValueCodec.Equivalent(definition!, pair.Value.RawValue, desired))
-                    patches.Add(new(pair.Value.ValueStart, pair.Value.ValueLength, Encode(pair.Key, desired, pair.Value.RawValue)));
-            }
+                patches.Add(new(pair.Value.ValueStart, pair.Value.ValueLength, Encode(pair.Key, desired!, pair.Value.RawValue)));
         }
-        foreach (var pair in spec.Values.Where(pair => !literal.Fields.ContainsKey(pair.Key)))
+        foreach (var pair in spec.Values.Where(pair => !literal.Fields.ContainsKey(pair.Key) && defaults?.GetValueOrDefault(pair.Key) != pair.Value))
             patches.Add(new(literal.ClosingLineStart, 0, literal.Indent + pair.Key + "=" + Encode(pair.Key, pair.Value) + newline));
-        AddLoyaltyPatches(literal, spec, patches, newline);
-        unitText = Apply(unitText, patches);
-        return unitText;
+        if (previous?.Preset is not null && spec.Preset is null)
+        {
+            var call = literal.PresetInvocation ?? throw new InvalidOperationException("The saved unit preset call lost its physical range.");
+            patches.Add(new(call.StartOffset, call.Length, ""));
+            if ((spec.IsLoyal ?? previous.IsLoyal) == true)
+                patches.Add(new(literal.ClosingLineStart, 0, RenderLoyalModifications(literal.Indent, newline)));
+        }
+        else if (spec.Preset is null)
+            AddLoyaltyPatches(literal, spec, patches, newline);
+        return Apply(unitText, patches);
     }
 
     internal static bool SameLayout(WccScenarioUnitInstanceSnapshot left, WccScenarioUnitInstanceSnapshot right) =>

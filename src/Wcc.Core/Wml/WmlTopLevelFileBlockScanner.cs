@@ -12,8 +12,7 @@ public static class WmlTopLevelFileBlockScanner
         if (text is null) throw new ArgumentNullException(nameof(text));
         if (string.IsNullOrWhiteSpace(tagName)) throw new ArgumentException("Tag name must be set.", nameof(tagName));
 
-        var newLine = text.Contains("\r\n") ? "\r\n" : "\n";
-        var lines = text.Replace("\r\n", "\n").Split('\n');
+        var lines = WmlAuthoredStructureScanner.SplitLines(text, CancellationToken.None);
 
         var blocks = new List<WmlBlock>();
 
@@ -21,11 +20,14 @@ public static class WmlTopLevelFileBlockScanner
         int currentStart = -1;
         string? currentTopLevelTag = null;
 
-        for (int i = 0; i < lines.Length; i++)
+        for (int i = 0; i < lines.Count; i++)
         {
-            var trimmed = lines[i].Trim();
+            var line = lines[i];
+            var trimmed = text[line.StartOffset..line.ContentEndOffset].Trim();
             if (trimmed.Length == 0)
                 continue;
+            if (WmlAllBlockScanner.MayContainCompactClosers(trimmed))
+                return WmlAllBlockScanner.FindPairedBlocks(text, tagName, rootsOnly: true);
 
             if (TryReadOpeningTagName(trimmed, out var openingTag))
             {
@@ -51,10 +53,7 @@ public static class WmlTopLevelFileBlockScanner
                         string.Equals(currentTopLevelTag, tagName, StringComparison.OrdinalIgnoreCase) &&
                         string.Equals(closingTag, tagName, StringComparison.OrdinalIgnoreCase))
                     {
-                        var raw = string.Join(
-                            newLine,
-                            lines.Skip(currentStart).Take(i - currentStart + 1));
-
+                        var raw = text[lines[currentStart].StartOffset..line.ContentEndOffset];
                         blocks.Add(new WmlBlock(tagName, raw));
                     }
 

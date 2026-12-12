@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Text.RegularExpressions;
+using Wcc.Core.Instrumentation;
 using Wcc.Core.Library;
 using Wcc.Core.Projects;
 using Wcc.Core.References;
@@ -96,91 +97,210 @@ public partial class AppShellViewModel
 
     private async Task PrepareLibraryUnitSidebarAsync(LibraryUnitSidebarPreparation work, LibraryUnitSidebarFile[] files)
     {
+        var timingStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+        var timingOutcome = "completed";
+        using var preparationMeasurement = WccResolverPerformance.Measure("library.sidebar.prepare");
+        WccResolverPerformance.Count("library.sidebar.candidate-files", files.Length);
         var token = work.Lifetime.Token;
+        var originalFallbackBatchCacheEligible = false;
+        WccUnitSidebarCacheRequest? originalFallbackBatchRequest = null;
+        WccUnitSidebarSummaryCache? fallbackTerminalCache = null;
+        string? fallbackIndexIdentity = null;
+        string? fallbackBranchIdentity = null;
+        var fallbackBranchDepth = 0;
         try
         {
             foreach (var package in files.GroupBy(file => file.Binding.Revision))
             {
+                using var packageMeasurement = WccResolverPerformance.Measure("library.sidebar.package", package.Key.Value.ToString("D"));
                 token.ThrowIfCancellationRequested();
                 lock (_unitDisplaySync) if (!IsCurrentLibraryUnitSidebarPreparation(work)) return;
-                var pending = package.Where(NeedsPreparation).ToArray();
-                if (pending.Length == 0) continue;
-                WccStaticSourceCaptureResult capture;
-                await _unitDisplayCaptureGate.WaitAsync(token).ConfigureAwait(false);
                 try
                 {
-                    var first = pending[0].Binding;
-                    capture = await WccStaticSourceCapture.CaptureAsync(work.Snapshot, first.Revision, first.EntryPath,
-                        cancellationToken: token, configuredAddonsPath: first.AddonsPath, includeCoreUnits: true).ConfigureAwait(false);
+                    var packageFiles = package.ToArray();
+                    if (IndexedLibraryPackageMain(packageFiles[0].Binding) is not null)
+                    {
+                        // Primary context and cache membership are always the
+                        // complete physical package inventory. Indexed literals
+                        // and earlier per-source summaries cannot narrow it.
+                        if (HasCompletePrimarySummary(packageFiles)) continue;
+                        WccResolverPerformance.Count("library.sidebar.primary-files", packageFiles.Length);
+                        if (await PreparePrimaryLibraryPackageAsync(work, packageFiles).ConfigureAwait(false) is { } primarySummaries)
+                        {
+                            await PublishAsync(primarySummaries).ConfigureAwait(false);
+                            continue;
+                        }
+                    }
+                    var pending = packageFiles.Where(NeedsPreparation).ToArray();
+                    WccResolverPerformance.Count("library.sidebar.pending-files", pending.Length);
+                    if (pending.Length == 0) continue;
+                    // A genuinely unavailable primary plan uses the existing
+                    // distinct per-source inspection keys, never its main key.
+                    pending = pending.Select(file => file with
+                    {
+                        Binding = CreateUnitDisplayBinding(work.Snapshot, file.Binding.Revision,
+                            file.Source.StoragePath!, false) ?? file.Binding
+                    }).ToArray();
+                    WccStaticSourceCaptureResult capture;
+                    using (WccResolverPerformance.Measure("library.sidebar.capture-gate-wait"))
+                        await _unitDisplayCaptureGate.WaitAsync(token).ConfigureAwait(false);
+                    try
+                    {
+                        var first = pending[0].Binding;
+                        using var captureMeasurement = WccResolverPerformance.Measure("library.sidebar.capture");
+                        capture = await WccStaticSourceCapture.CaptureForDisplayAsync(work.Snapshot, first.Revision, first.EntryPath,
+                            cancellationToken: token, configuredAddonsPath: first.AddonsPath, includeCoreUnits: true).ConfigureAwait(false);
+                    }
+                    catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException)
+                    {
+                        timingOutcome = "completed with unavailable packages";
+                        WccResolverPerformance.Count("library.sidebar.capture-failures");
+                        continue;
+                    }
+                    finally { _unitDisplayCaptureGate.Release(); }
+                    var cache = new WccUnitSidebarSummaryCache(Path.Combine(
+                        Path.GetDirectoryName(Path.GetFullPath(_unitCatalogLibraryRoot))!, "Cache", "unit-sidebar-v1"));
+                    var firstBinding = pending[0].Binding;
+                    WccUnitSidebarCacheRequest? cacheRequest;
+                    using (WccResolverPerformance.Measure("library.sidebar.cache-request"))
+                        cacheRequest = WccUnitSidebarSummaryCache.CreateRequest(capture,
+                        pending.SelectMany(file => file.Lookups).Distinct().Select(lookup =>
+                            new WccUnitSidebarLookup(lookup.Path, lookup.Hash, lookup.Start, lookup.Length)).ToArray(),
+                        firstBinding.Context.TargetCompatibility ?? "unspecified", work.ProfileIdentity,
+                        firstBinding.Revision.Value + "\u001f" + firstBinding.Context.SemanticKey + "\u001fcore=" + firstBinding.Core,
+                        typeof(AppShellViewModel).Module.ModuleVersionId + "\u001f" + typeof(WccStaticSourceCapture).Module.ModuleVersionId, token);
+                    IReadOnlyList<WccUnitSidebarCachedSummary>? cached = null;
+                    if (cacheRequest is not null)
+                    {
+                        using (WccResolverPerformance.Measure("library.sidebar.cache-load"))
+                            cached = await cache.TryLoadAsync(cacheRequest, token).ConfigureAwait(false);
+                        WccResolverPerformance.Count(cached is null ? "library.sidebar.cache-misses" : "library.sidebar.cache-hits");
+                    }
+                    else WccResolverPerformance.Count("library.sidebar.cache-request-unavailable");
+                    if (cached is not null)
+                    {
+                        var entries = cached.ToDictionary(entry => new UnitDisplayLookup(entry.Lookup.Path,
+                            entry.Lookup.ContentHash, entry.Lookup.Start, entry.Lookup.Length));
+                        var groups = new Dictionary<string, UnitDisplayGrouping>(StringComparer.Ordinal);
+                        foreach (var filesByKey in pending.GroupBy(file => file.Binding.Key))
+                        {
+                            var binding = filesByKey.First().Binding;
+                            groups.Add(binding.Key, WithUnitSummaryInputReceipt(new(binding, filesByKey.SelectMany(file => file.Lookups).Distinct().ToDictionary(
+                                lookup => lookup, lookup => entries[lookup] is { Available: true } entry
+                                    ? new UnitDisplaySummary(entry.EffectiveRace, null, entry.PreviewPath, entry.RequiresCapturedImages) : null)), capture));
+                        }
+                        // Cache reuse can cover a large add-on. Keep owner-thread
+                        // publications as small as the ordinary preparation batches.
+                        foreach (var chunk in groups.Chunk(WccLibraryUnitPreviewPlan.MaximumBatchFiles))
+                            await PublishAsync(chunk.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal)).ConfigureAwait(false);
+                        continue;
+                    }
+                    var summaries = new Dictionary<string, UnitDisplayGrouping>(StringComparer.Ordinal);
+                    var packageSummaries = new Dictionary<string, UnitDisplayGrouping>(StringComparer.Ordinal);
+                    var paths = capture.Sources.ToLookup(source => source.Path,
+                        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+                    bool HasLocalDirectives(LibraryUnitSidebarFile file) =>
+                        paths[file.Binding.EntryPath].Any(source => LibraryUnitLocalDirective.IsMatch(source.Text));
+                    // Prepare independent files first. Definitions local to a unit
+                    // need an isolated environment, but share this same capture.
+                    var batches = (pending[0].Binding.Core ? new[] { pending } : pending.Where(file => !HasLocalDirectives(file))
+                        .Chunk(WccLibraryUnitPreviewPlan.MaximumBatchFiles)
+                        .Concat(pending.Where(HasLocalDirectives).Select(file => new[] { file }))).ToArray();
+                    // Freeze the original partition before any hit. Removing
+                    // hits and re-batching misses could change sibling semantics.
+                    var batchCache = new WccUnitSidebarSummaryCache(Path.Combine(
+                        Path.GetDirectoryName(Path.GetFullPath(_unitCatalogLibraryRoot))!, "Cache", "unit-sidebar-fallback-batch-v1"));
+                    var indexIdentity = CreateLibraryFallbackIndexIdentity(pending[0].Binding, token);
+                    fallbackIndexIdentity = indexIdentity;
+                    fallbackTerminalCache = new WccUnitSidebarSummaryCache(Path.Combine(
+                        Path.GetDirectoryName(Path.GetFullPath(_unitCatalogLibraryRoot))!, "Cache", "unit-sidebar-fallback-batch-v1", "reached-terminals-v1"));
+                    foreach (var batch in batches)
+                    {
+                        WccUnitSidebarCacheRequest? batchRequest;
+                        using (WccResolverPerformance.Measure("library.sidebar.batch-cache-request"))
+                            batchRequest = CreateLibraryFallbackBatchCacheRequestCore(capture, batch,
+                                work.ProfileIdentity, indexIdentity, null, token);
+                        Dictionary<string, UnitDisplayGrouping>? batchGroups = null;
+                        if (batchRequest is not null)
+                        {
+                            using var lookupMeasurement = WccResolverPerformance.Measure("library.sidebar.batch-cache-load");
+                            if (await batchCache.TryLoadAsync(batchRequest, token).ConfigureAwait(false) is { } batchEntries)
+                                batchGroups = RebindLibraryFallbackBatchSummaries(batch, batchEntries);
+                        }
+                        WccResolverPerformance.Count(batchGroups is null ? "library.sidebar.batch-cache-misses" : "library.sidebar.batch-cache-hits");
+                        if (batchGroups is not null) summaries = batchGroups;
+                        else
+                        {
+                            originalFallbackBatchCacheEligible = true;
+                            originalFallbackBatchRequest = batchRequest;
+                            fallbackBranchIdentity = null;
+                            await PrepareBatchAsync(capture, batch, summaries).ConfigureAwait(false);
+                            var entries = originalFallbackBatchCacheEligible
+                                ? CollectLibraryFallbackBatchSummaries(batch, summaries) : null;
+                            var saved = false;
+                            if (batchRequest is not null && entries is not null)
+                            {
+                                lock (_unitDisplaySync) if (!IsCurrentLibraryUnitSidebarPreparation(work)) return;
+                                using var saveMeasurement = WccResolverPerformance.Measure("library.sidebar.batch-cache-save");
+                                saved = await batchCache.TrySaveAsync(batchRequest, entries, token).ConfigureAwait(false);
+                            }
+                            WccResolverPerformance.Count(saved ? "library.sidebar.batch-cache-saves" : "library.sidebar.batch-cache-refusals");
+                        }
+                        foreach (var key in summaries.Keys.ToArray())
+                            summaries[key] = WithUnitSummaryInputReceipt(summaries[key], capture);
+                        foreach (var (key, grouping) in summaries) packageSummaries[key] = grouping;
+                        await PublishAsync(summaries).ConfigureAwait(false);
+                        summaries.Clear();
+                    }
+                    if (cacheRequest is not null)
+                    {
+                        lock (_unitDisplaySync) if (!IsCurrentLibraryUnitSidebarPreparation(work)) return;
+                        var entries = packageSummaries.Values.SelectMany(grouping => grouping.Values).Select(pair =>
+                            new WccUnitSidebarCachedSummary(new(pair.Key.Path, pair.Key.Hash, pair.Key.Start, pair.Key.Length),
+                                pair.Value is not null, pair.Value?.EffectiveRace, pair.Value?.PreviewPath,
+                                pair.Value?.RequiresCapturedImages ?? false)).ToArray();
+                        bool saved;
+                        using (WccResolverPerformance.Measure("library.sidebar.cache-save"))
+                            saved = await cache.TrySaveAsync(cacheRequest, entries, token).ConfigureAwait(false);
+                        WccResolverPerformance.Count(saved ? "library.sidebar.cache-saves" : "library.sidebar.cache-save-refusals");
+                    }
                 }
                 catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException)
                 {
-                    continue;
-                }
-                finally { _unitDisplayCaptureGate.Release(); }
-                var cache = new WccUnitSidebarSummaryCache(Path.Combine(
-                    Path.GetDirectoryName(Path.GetFullPath(_unitCatalogLibraryRoot))!, "Cache", "unit-sidebar-v1"));
-                var firstBinding = pending[0].Binding;
-                var cacheRequest = WccUnitSidebarSummaryCache.CreateRequest(capture,
-                    pending.SelectMany(file => file.Lookups).Distinct().Select(lookup =>
-                        new WccUnitSidebarLookup(lookup.Path, lookup.Hash, lookup.Start, lookup.Length)).ToArray(),
-                    firstBinding.Context.TargetCompatibility ?? "unspecified", work.ProfileIdentity,
-                    firstBinding.Revision.Value + "\u001f" + firstBinding.Context.SemanticKey + "\u001fcore=" + firstBinding.Core,
-                    typeof(AppShellViewModel).Module.ModuleVersionId + "\u001f" + typeof(WccStaticSourceCapture).Module.ModuleVersionId, token);
-                if (cacheRequest is not null && await cache.TryLoadAsync(cacheRequest, token).ConfigureAwait(false) is { } cached)
-                {
-                    var entries = cached.ToDictionary(entry => new UnitDisplayLookup(entry.Lookup.Path,
-                        entry.Lookup.ContentHash, entry.Lookup.Start, entry.Lookup.Length));
-                    var groups = new Dictionary<string, UnitDisplayGrouping>(StringComparer.Ordinal);
-                    foreach (var filesByKey in pending.GroupBy(file => file.Binding.Key))
-                    {
-                        var binding = filesByKey.First().Binding;
-                        groups.Add(binding.Key, new(binding, filesByKey.SelectMany(file => file.Lookups).Distinct().ToDictionary(
-                            lookup => lookup, lookup => entries[lookup] is { Available: true } entry
-                                ? new UnitDisplaySummary(entry.EffectiveRace, null, entry.PreviewPath, entry.RequiresCapturedImages) : null)));
-                    }
-                    // Cache reuse can cover a large add-on. Keep owner-thread
-                    // publications as small as the ordinary preparation batches.
-                    foreach (var chunk in groups.Chunk(WccLibraryUnitPreviewPlan.MaximumBatchFiles))
-                        await PublishAsync(chunk.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal)).ConfigureAwait(false);
-                    continue;
-                }
-                var summaries = new Dictionary<string, UnitDisplayGrouping>(StringComparer.Ordinal);
-                var packageSummaries = new Dictionary<string, UnitDisplayGrouping>(StringComparer.Ordinal);
-                var paths = capture.Sources.ToLookup(source => source.Path,
-                    OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
-                bool HasLocalDirectives(LibraryUnitSidebarFile file) =>
-                    paths[file.Binding.EntryPath].Any(source => LibraryUnitLocalDirective.IsMatch(source.Text));
-                // Prepare independent files first. Definitions local to a unit
-                // need an isolated environment, but share this same capture.
-                var batches = pending[0].Binding.Core ? new[] { pending } : pending.Where(file => !HasLocalDirectives(file))
-                    .Chunk(WccLibraryUnitPreviewPlan.MaximumBatchFiles)
-                    .Concat(pending.Where(HasLocalDirectives).Select(file => new[] { file }));
-                foreach (var batch in batches)
-                {
-                    await PrepareBatchAsync(capture, batch, summaries).ConfigureAwait(false);
-                    foreach (var (key, grouping) in summaries) packageSummaries[key] = grouping;
-                    await PublishAsync(summaries).ConfigureAwait(false);
-                    summaries.Clear();
-                }
-                if (cacheRequest is not null)
-                {
-                    lock (_unitDisplaySync) if (!IsCurrentLibraryUnitSidebarPreparation(work)) return;
-                    var entries = packageSummaries.Values.SelectMany(grouping => grouping.Values).Select(pair =>
-                        new WccUnitSidebarCachedSummary(new(pair.Key.Path, pair.Key.Hash, pair.Key.Start, pair.Key.Length),
-                            pair.Value is not null, pair.Value?.EffectiveRace, pair.Value?.PreviewPath,
-                            pair.Value?.RequiresCapturedImages ?? false)).ToArray();
-                    await cache.TrySaveAsync(cacheRequest, entries, token).ConfigureAwait(false);
+                    timingOutcome = "completed with unavailable packages";
+                    WccResolverPerformance.Count("library.sidebar.package-failures");
+                    // A failed package must not prevent later independent
+                    // packages from receiving their ordinary summaries.
                 }
             }
         }
-        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        { timingOutcome = "cancelled"; WccResolverPerformance.Count("library.sidebar.cancellations"); }
         catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException)
         {
+            timingOutcome = "incomplete";
+            WccResolverPerformance.Count("library.sidebar.preparation-failures");
             // Unsupported/unavailable Library content remains inspectable. This
             // job never turns a failed display preparation into edit authority.
         }
-        finally { work.Lifetime.Complete(); }
+        catch { timingOutcome = "failed"; throw; }
+        finally
+        {
+            work.Lifetime.Complete();
+            PublishLibrarySidebarElapsed(work, timingStarted, timingOutcome);
+        }
+
+        bool HasCompletePrimarySummary(LibraryUnitSidebarFile[] packageFiles)
+        {
+            lock (_unitDisplaySync)
+            {
+                var file = packageFiles[0];
+                var binding = CreateUnitDisplayBinding(work.Snapshot, file.Binding.Revision, file.Source.StoragePath!, false);
+                return binding?.LibraryPlan is not null && _unitDisplaySummaries.TryGetValue(binding.Key, out var grouping) &&
+                    ReferenceEquals(grouping.Binding.Snapshot, work.Snapshot) && packageFiles.SelectMany(item => item.Lookups)
+                        .All(grouping.Values.ContainsKey);
+            }
+        }
 
         bool NeedsPreparation(LibraryUnitSidebarFile file)
         {
@@ -201,9 +321,44 @@ public partial class AppShellViewModel
         async Task PrepareBatchAsync(WccStaticSourceCaptureResult capture, LibraryUnitSidebarFile[] batch,
             Dictionary<string, UnitDisplayGrouping> results)
         {
+            var batchKind = batch[0].Binding.Core ? "core" : batch.Length == 1 ? "single-file" : "multi-file";
+            using var batchMeasurement = WccResolverPerformance.Measure("library.sidebar.batch", batchKind);
+            var ancestry = fallbackBranchIdentity;
+            var currentRequest = originalFallbackBatchRequest is null || fallbackIndexIdentity is null ||
+                fallbackBranchDepth > 0 && ancestry is null ? null :
+                fallbackBranchDepth == 0 ? originalFallbackBatchRequest : CreateLibraryFallbackBatchCacheRequestCore(
+                    capture, batch, work.ProfileIdentity, fallbackIndexIdentity, null, token);
+            WccUnitSidebarCacheRequest? terminalRequest = null;
+            if (ancestry is not null && currentRequest is not null && originalFallbackBatchRequest is not null)
+            {
+                using (WccResolverPerformance.Measure("library.sidebar.terminal-cache-request"))
+                    terminalRequest = CreateLibraryFallbackTerminalCacheRequestCore(capture, currentRequest,
+                        batch[0].Binding.Context.TargetCompatibility ?? "unspecified", work.ProfileIdentity,
+                        originalFallbackBatchRequest.Key, ancestry, null, token);
+                Dictionary<string, UnitDisplayGrouping>? cachedGroups = null;
+                if (terminalRequest is not null && fallbackTerminalCache is not null)
+                {
+                    using var lookupMeasurement = WccResolverPerformance.Measure("library.sidebar.terminal-cache-load");
+                    if (await fallbackTerminalCache.TryLoadAsync(terminalRequest, token).ConfigureAwait(false) is { } cachedEntries)
+                        cachedGroups = RebindLibraryFallbackBatchSummaries(batch, cachedEntries);
+                }
+                WccResolverPerformance.Count(cachedGroups is null ? "library.sidebar.terminal-cache-misses" : "library.sidebar.terminal-cache-hits");
+                if (cachedGroups is not null)
+                {
+                    foreach (var (key, grouping) in cachedGroups) results[key] = grouping;
+                    return;
+                }
+            }
+            WccResolverPerformance.Count("library.sidebar.batch-attempts", detail: batchKind);
+            WccResolverPerformance.Count("library.sidebar.batch-file-attempts", batch.Length);
             token.ThrowIfCancellationRequested();
             UnitDisplayScope? scope = null;
-            await _unitDisplayCaptureGate.WaitAsync(token).ConfigureAwait(false);
+            LibraryUnitSidebarFile[] retry = batch;
+            var retryRoute = "inheritance-retry";
+            Dictionary<string, UnitDisplayGrouping>? terminalGroups = null;
+            var terminalCacheEligible = true;
+            using (WccResolverPerformance.Measure("library.sidebar.batch-gate-wait"))
+                await _unitDisplayCaptureGate.WaitAsync(token).ConfigureAwait(false);
             try
             {
                 try
@@ -215,17 +370,22 @@ public partial class AppShellViewModel
                 }
                 catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException)
                 {
+                    WccResolverPerformance.Count("library.sidebar.batch-scope-failures");
                     scope = null;
                 }
                 if (batch[0].Binding.Core && (scope?.Evaluation.IsComplete != true ||
                     !scope.UnitRegistry.HasCompleteDeclaredInventory))
                 {
+                    WccResolverPerformance.Count("library.sidebar.batch-rejections", detail: "core-incomplete");
                     scope?.Retire();
                     scope = null;
                 }
                 if (!batch[0].Binding.Core && batch.Length > 1 && (scope?.Evaluation.IsComplete != true ||
                     !scope.UnitRegistry.HasCompleteDeclaredInventory || !CanShareLibraryUnitBatch(scope, batch)))
                 {
+                    retryRoute = scope is null ? "scope-unavailable" : !scope.Evaluation.IsComplete ? "evaluation-incomplete" :
+                        !scope.UnitRegistry.HasCompleteDeclaredInventory ? "inventory-incomplete" : "sharing-veto";
+                    WccResolverPerformance.Count("library.sidebar.batch-rejections", detail: retryRoute);
                     scope?.Retire();
                     scope = null;
                 }
@@ -233,21 +393,34 @@ public partial class AppShellViewModel
                 {
                     var grouped = new Dictionary<string, (UnitDisplayBinding Binding,
                         Dictionary<UnitDisplayLookup, UnitDisplaySummary?> Values)>(StringComparer.Ordinal);
+                    var incomplete = new List<LibraryUnitSidebarFile>();
                     foreach (var file in batch)
                     {
-                        if (!grouped.TryGetValue(file.Binding.Key, out var grouping))
-                        {
-                            grouping = (file.Binding, new());
-                            grouped.Add(file.Binding.Key, grouping);
-                        }
-                        var values = grouping.Values;
+                        var values = new Dictionary<UnitDisplayLookup, UnitDisplaySummary?>();
+                        var needsIsolatedPreview = false;
+                        var fileCacheable = scope is not null && scope.Evaluation.IsComplete &&
+                            scope.Projection.Diagnostics.Count == 0 && scope.UnitRegistry.HasCompleteDeclaredInventory &&
+                            scope.LibraryBaseClosureUnavailableReason is null;
                         foreach (var lookup in file.Lookups)
                         {
+                            using var summaryMeasurement = WccResolverPerformance.Measure("library.sidebar.summary");
                             token.ThrowIfCancellationRequested();
                             var display = scope?.FindScalarPreview(lookup.Path, lookup.Hash, lookup.Start, lookup.Length, token);
+                            // A complete batch evaluation can still omit a
+                            // selected unit's base: adding that base may exceed
+                            // the registration limit or another sibling may
+                            // refuse the shared closure. Retry that file through
+                            // the same smaller/single-file plan used on opening.
+                            if (!file.Binding.Core && batch.Length > 1 && display?.HasResolvedInheritance == false)
+                            {
+                                WccResolverPerformance.Count("library.sidebar.inheritance-retries");
+                                needsIsolatedPreview = true;
+                                break;
+                            }
                             var preview = display?.PreviewDocument;
                             string? path = null;
                             var capturedImages = file.Binding.Core || scope?.RequiresCapturedImages == true;
+                            fileCacheable &= preview is not null && capturedImages && display?.HasResolvedInheritance == true;
                             if (preview is not null && capturedImages)
                             {
                                 foreach (var kind in new[] { WccAssetReferenceKind.Image, WccAssetReferenceKind.Portrait })
@@ -261,11 +434,30 @@ public partial class AppShellViewModel
                             }
                             values[lookup] = preview is null ? null : new(display!.EffectiveRace,
                                 capturedImages ? null : preview, path, capturedImages);
+                            WccResolverPerformance.Count(preview is null ? "library.sidebar.summaries-unavailable" : "library.sidebar.summaries-available");
                         }
+                        if (needsIsolatedPreview)
+                        {
+                            incomplete.Add(file);
+                            continue;
+                        }
+                        // Only emitted terminal results certify the original
+                        // aggregate. Rejected parents still retry unchanged.
+                        originalFallbackBatchCacheEligible &= fileCacheable;
+                        terminalCacheEligible &= fileCacheable;
+                        if (!grouped.TryGetValue(file.Binding.Key, out var grouping))
+                        {
+                            grouping = (file.Binding, new());
+                            grouped.Add(file.Binding.Key, grouping);
+                        }
+                        foreach (var (lookup, value) in values) grouping.Values[lookup] = value;
                     }
                     foreach (var (key, grouping) in grouped)
                         results[key] = new(grouping.Binding, grouping.Values);
-                    return;
+                    if (incomplete.Count == 0)
+                        terminalGroups = grouped.ToDictionary(pair => pair.Key,
+                            pair => new UnitDisplayGrouping(pair.Value.Binding, pair.Value.Values), StringComparer.Ordinal);
+                    else retry = incomplete.ToArray();
                 }
             }
             finally
@@ -273,15 +465,58 @@ public partial class AppShellViewModel
                 scope?.Retire();
                 _unitDisplayCaptureGate.Release();
             }
-            // A broken sibling must not hide valid units. There are at most
-            // 2*N-1 attempts, all using the same immutable package capture.
-            var middle = batch.Length / 2;
-            await PrepareBatchAsync(capture, batch[..middle], results).ConfigureAwait(false);
-            await PrepareBatchAsync(capture, batch[middle..], results).ConfigureAwait(false);
+            if (terminalGroups is not null)
+            {
+                // This call emitted every requested occurrence and will not
+                // recurse. Only its positive result may be checkpointed here.
+                var entries = terminalCacheEligible ? CollectLibraryFallbackBatchSummaries(batch, terminalGroups) : null;
+                if (terminalRequest is not null && fallbackTerminalCache is not null)
+                {
+                    var saved = false;
+                    if (entries is not null)
+                    {
+                        lock (_unitDisplaySync) if (!IsCurrentLibraryUnitSidebarPreparation(work)) return;
+                        using var saveMeasurement = WccResolverPerformance.Measure("library.sidebar.terminal-cache-save");
+                        saved = await fallbackTerminalCache.TrySaveAsync(terminalRequest, entries, token).ConfigureAwait(false);
+                    }
+                    WccResolverPerformance.Count(saved ? "library.sidebar.terminal-cache-saves" : "library.sidebar.terminal-cache-refusals");
+                }
+                return;
+            }
+            // Successful summaries stay retained. Unresolved inherited members
+            // alone use smaller plans, with bounded single-file attempts and the
+            // same immutable capture. Truly unavailable bases stay unknown.
+            if (retry.Length == 1)
+            {
+                WccResolverPerformance.Count("library.sidebar.singleton-retries");
+                await PrepareChildAsync(retry, "single-retry").ConfigureAwait(false);
+            }
+            else
+            {
+                WccResolverPerformance.Count("library.sidebar.batch-splits");
+                var middle = retry.Length / 2;
+                await PrepareChildAsync(retry[..middle], "first-half").ConfigureAwait(false);
+                await PrepareChildAsync(retry[middle..], "second-half").ConfigureAwait(false);
+            }
+
+            async Task PrepareChildAsync(LibraryUnitSidebarFile[] child, string role)
+            {
+                var retryRequest = currentRequest is null || fallbackIndexIdentity is null ? null :
+                    CreateLibraryFallbackBatchCacheRequestCore(capture, retry, work.ProfileIdentity, fallbackIndexIdentity, null, token);
+                var previous = fallbackBranchIdentity;
+                fallbackBranchIdentity = currentRequest is not null && retryRequest is not null
+                    ? CreateLibraryFallbackBranchIdentity(ancestry, currentRequest.Key, retryRequest.Key, retryRoute, role) : null;
+                fallbackBranchDepth++;
+                try { await PrepareBatchAsync(capture, child, results).ConfigureAwait(false); }
+                finally { fallbackBranchDepth--; fallbackBranchIdentity = previous; }
+            }
         }
 
-        Task PublishAsync(Dictionary<string, UnitDisplayGrouping> summaries)
+        async Task PublishAsync(Dictionary<string, UnitDisplayGrouping> summaries)
         {
+            using var publicationMeasurement = WccResolverPerformance.Measure("library.sidebar.publication");
+            WccResolverPerformance.Count("library.sidebar.publication-attempts");
+            var publishedGroups = 0;
             var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             void Publish()
             {
@@ -295,14 +530,20 @@ public partial class AppShellViewModel
                         {
                             if (!_activeLibraryRevisionIds.Contains(grouping.Binding.Revision) ||
                                 CreateUnitDisplayBinding(work.Snapshot, grouping.Binding.Revision,
-                                    grouping.Binding.EntryPath, false)?.Key != key || _unitDisplaySummaries.ContainsKey(key)) continue;
-                            _unitDisplaySummaries.Add(key, grouping);
+                                    grouping.Binding.EntryPath, false)?.Key != key ||
+                                _unitDisplaySummaries.TryGetValue(key, out var existing) && grouping.Values.Keys.All(existing.Values.ContainsKey)) continue;
+                            _unitDisplaySummaries[key] = grouping;
                             _unitDisplayGroupingRequests.Add(key);
                             _unitDisplayPublications.Add(key);
+                            publishedGroups++;
                             changed = true;
                         }
                         if (changed) ApplyLibraryUnitSidebarSummaries(summaries.Values.SelectMany(grouping => grouping.Values.Keys)
                             .Select(lookup => lookup.Path));
+                        if (changed && GetUnitDisplayBinding(LibraryUnitEditor) is { } current &&
+                            _unitEditorDisplayLeases.TryGetValue(LibraryUnitEditor, out var previous) &&
+                            previous.Work.Binding.Key != current.Key)
+                            TrackUnitDisplayWorker(RefreshUnitInheritanceDisplayAsync(LibraryUnitEditor));
                     }
                 }
                 catch (Exception failure) { completion.TrySetException(failure); }
@@ -310,7 +551,8 @@ public partial class AppShellViewModel
             }
             if (work.Owner is null || ReferenceEquals(work.Owner, SynchronizationContext.Current)) Publish();
             else work.Owner.Post(_ => Publish(), null);
-            return completion.Task.WaitAsync(token);
+            await completion.Task.WaitAsync(token).ConfigureAwait(false);
+            WccResolverPerformance.Count("library.sidebar.published-groups", publishedGroups);
         }
     }
 

@@ -1,4 +1,5 @@
 using System.Text;
+using Wcc.Core.Instrumentation;
 using Wcc.Core.Projects;
 using Wcc.Core.Wml;
 
@@ -40,6 +41,16 @@ public sealed class WccStaticSourceCaptureResult
     /// <summary>Exact version of the unique, unambiguous pinned Core revision, when available.</summary>
     public string? CoreVersion { get; }
     public bool IsCaptureComplete => EntrySource is not null && Diagnostics.Count == 0;
+    // A display request can check which live snapshot actually created this namespace.
+    // A retained capture must never keep the Library graph alive through this receipt.
+    internal WeakReference<WccLibrarySnapshot>? CaptureSnapshot { get; init; }
+    internal WccPackageRevisionId CaptureRootRevision { get; init; }
+    internal System.Collections.Concurrent.ConcurrentDictionary<WccPackageRevisionId, IReadOnlyDictionary<string, string>>? UnitImportResourceCandidates;
+    internal string? CaptureAddonsPath { get; init; }
+    internal bool CaptureIncludesUnitData { get; init; }
+    // Campaign and Scenario can share the default gameplay read. The capture alone
+    // must not keep a campaign's full expansion alive after the preview closes.
+    internal WeakReference<WmlStaticEvaluationResult>? DefaultGameplayPreview;
 }
 
 /// <summary>
@@ -57,6 +68,34 @@ public static partial class WccStaticSourceCapture
     private const long MaxTextBytes = 64 * 1024 * 1024;
     private static readonly StringComparer DiskComparer = OperatingSystem.IsWindows()
         ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
+    /// <summary>After reading the current files, selects the campaign editor's
+    /// existing source objects if both ordinary previews captured the same inputs.</summary>
+    public static WccStaticSourceCaptureResult PreferMatchingCampaignCapture(
+        WccStaticSourceCaptureResult fresh, WccStaticSourceCaptureResult? campaign)
+    {
+        if (campaign is null || !fresh.IsCaptureComplete || !campaign.IsCaptureComplete ||
+            fresh.CaptureIncludesUnitData || campaign.CaptureIncludesUnitData ||
+            fresh.CaptureSnapshot?.TryGetTarget(out var snapshot) != true ||
+            campaign.CaptureSnapshot?.TryGetTarget(out var other) != true || !ReferenceEquals(snapshot, other) ||
+            fresh.CaptureRootRevision != campaign.CaptureRootRevision || fresh.CaptureAddonsPath != campaign.CaptureAddonsPath ||
+            fresh.CoreVersion != campaign.CoreVersion || !SameInput(fresh.EntrySource!, campaign.EntrySource!) ||
+            fresh.IncludeResolver is not CapturedResolver { SourceResolver: null } left ||
+            campaign.IncludeResolver is not CapturedResolver { SourceResolver: null } right ||
+            left.CapturedContentIdentity != right.CapturedContentIdentity ||
+            fresh.PreludeSources.Count != campaign.PreludeSources.Count ||
+            fresh.Sources.Count != campaign.Sources.Count) return fresh;
+        for (var i = 0; i < fresh.PreludeSources.Count; i++)
+            if (!SameInput(fresh.PreludeSources[i], campaign.PreludeSources[i])) return fresh;
+        // An overlay can use a different spelling from its indexed directory
+        // entry on Windows. Origins retain that spelling for subsequent routing.
+        for (var i = 0; i < fresh.Sources.Count; i++)
+            if (!SameInput(fresh.Sources[i], campaign.Sources[i])) return fresh;
+        return campaign;
+
+        static bool SameInput(WmlStaticSource a, WmlStaticSource b) => ReferenceEquals(a, b) ||
+            a.IsAuthored == b.IsAuthored && a.Path == b.Path && a.ContentHash == b.ContentHash;
+    }
 
     public static Task<WccStaticSourceCaptureResult> CaptureAsync(
         WccLibrarySnapshot snapshot,
@@ -84,9 +123,14 @@ public static partial class WccStaticSourceCapture
     {
         var stages = ownedStages.ToArray();
         var entryPath = Path.GetFullPath(entrySourcePath);
-        return Task.Run(() => Capture(snapshot, rootRevisionId, entryPath, [], configuredAddonsPath,
-            cancellationToken, stages), cancellationToken);
+        return Task.Run(() => CaptureForStagedCommit(snapshot, rootRevisionId, entryPath, stages, cancellationToken,
+            configuredAddonsPath), cancellationToken);
     }
+
+    internal static WccStaticSourceCaptureResult CaptureForStagedCommit(WccLibrarySnapshot snapshot,
+        WccPackageRevisionId rootRevisionId, string entryPath, WccTextDiskRevision[] ownedStages,
+        CancellationToken token, string? configuredAddonsPath) =>
+        Capture(snapshot, rootRevisionId, entryPath, [], configuredAddonsPath, token, ownedStages);
 
     private static WccStaticSourceCaptureResult Capture(WccLibrarySnapshot snapshot,
         WccPackageRevisionId rootRevisionId, string entryPath, WmlStaticSource[] overlays,
@@ -100,11 +144,15 @@ public static partial class WccStaticSourceCapture
         WccTextDiskRevision[] ownedStages, bool includeCoreUnits, WccBinaryDiskRevision[] ownedBinaryStages,
         bool allowManagedMacroStages = false)
     {
+        using var measurement = WccResolverPerformance.Measure("capture.total");
         var diagnostics = new List<string>();
         // The explicitly selected host supplies physical namespace evidence.
         // Literal optional conditions can gain metadata-only existence receipts
         // below; this inventory never loads unpinned add-on contents.
-        var addonNamespace = CaptureAddonNamespace(configuredAddonsPath, diagnostics, cancellationToken);
+        var loadedDependencies = GetOpenDependencies(snapshot, rootRevisionId, configuredAddonsPath);
+        var addonNamespace = loadedDependencies is null
+            ? CaptureAddonNamespace(configuredAddonsPath, diagnostics, cancellationToken)
+            : loadedDependencies.CapturedAddonNamespace;
         // An opened working project without a configured host uses the exact
         // selected session mounts as its virtual add-on namespace. Unselected
         // siblings are neither inspected nor made active. Detached Library
@@ -167,6 +215,10 @@ public static partial class WccStaticSourceCapture
                 core, pins)
             {
                 IsManagedLibrary = package.SourceKind == WccPackageSourceKinds.WccManagedLibrary,
+                HasInstalledResourceLayout = core && package.StorageMode == WccPackageStorageMode.ExternalReadOnly &&
+                    Compatibility.WesnothVersion.TryParse(revision.Version, out _),
+                IsHistoricalAddon = package.SourceKind == WccPackageSourceKinds.WesnothAddon &&
+                    package.CurrentRevisionId is { } installed && installed != revisionId,
                 IsResourceOnly = package.SourceKind == WccPackageSourceKinds.WesnothMainline &&
                     package.ContentKind == WccPackageContentKinds.ResourcePack && package.ParentPackageId is not null &&
                     WmlResourceLookupPaths.IsInstallationResourceMount(mount),
@@ -181,7 +233,15 @@ public static partial class WccStaticSourceCapture
             });
         }
 
-        AddInstalledResourceRoots(snapshot, roots, rootRevisionId, cancellationToken);
+        if (loadedDependencies is not null && roots.Any(core => core.IsCore &&
+            loadedDependencies.CapturedRoots.Any(old => old.IsCore && core.Revision == old.Revision && DiskComparer.Equals(core.Path, old.Path))))
+        {
+            foreach (var resource in loadedDependencies.CapturedRoots.Where(old => old.IsOptionalInstallationResource))
+                if (!roots.Any(root => root.IsResourceOnly && root.Mount == resource.Mount && DiskComparer.Equals(root.Path, resource.Path)))
+                    roots.Add(new(resource.Path, resource.Mount, resource.Revision, false, false, [])
+                    { IsResourceOnly = true, IsOptionalInstallationResource = true });
+        }
+        else AddInstalledResourceRoots(snapshot, roots, rootRevisionId, cancellationToken);
 
         if (ownedStages.Length != 0)
         {
@@ -274,6 +334,7 @@ public static partial class WccStaticSourceCapture
             var previousCount = count;
             try
             {
+                if (LoadDependency(root, rootRevisionId, loadedDependencies, ref count, ref textBytes)) continue;
                 CaptureRoot(root, overlayMap, conflictingOverlays, diagnostics, ref count, ref textBytes,
                     cancellationToken);
             }
@@ -295,12 +356,14 @@ public static partial class WccStaticSourceCapture
         // established text sources, so a package's extensionless assets cannot take
         // the bounded budget away from its pinned Core or dependency definitions.
         var optionalReadBytes = MaxTextBytes - textBytes;
+        CaptureExplicitLiteralText(roots, addonNamespace, usesSessionAddonNamespace && !hasUnidentifiedPinnedRoot,
+            ref optionalReadBytes, ref count, diagnostics, cancellationToken);
         foreach (var root in roots.Where(root => root.IsComplete && !root.IsAmbiguous))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            CaptureExtensionlessText(root, ref optionalReadBytes, diagnostics, cancellationToken);
+            CaptureExtensionlessText(root, ref optionalReadBytes, ref count, diagnostics, cancellationToken);
         }
-        if (addonNamespace is not null)
+        if (addonNamespace is not null && loadedDependencies is null)
         {
             // Literal condition paths in the frozen sources may ask about an
             // optional, unpinned add-on. Capture metadata only: this cannot load
@@ -327,7 +390,13 @@ public static partial class WccStaticSourceCapture
                 addonNamespace = null;
             }
         }
-        var resolver = new CapturedResolver(roots, addonNamespace, usesSessionAddonNamespace && !hasUnidentifiedPinnedRoot);
+        // After a macro miss Wesnoth also tries the literal name below game/data.
+        // The directory listing proves absence without loading any unpinned providers.
+        var dataNames = !hasUnidentifiedPinnedRoot && roots.Where(root => root.IsCore).ToArray() is
+            [{ IsComplete: true, IsAmbiguous: false, HasInstalledResourceLayout: true } installedCore] &&
+            WccInstalledResourceRootDiscovery.GetInstallationRoot(installedCore.Path) is not null
+                ? CaptureInstallationDataNames(Path.GetDirectoryName(installedCore.Path)!, cancellationToken) : null;
+        var resolver = new CapturedResolver(roots, addonNamespace, usesSessionAddonNamespace && !hasUnidentifiedPinnedRoot, dataNames);
         var entryOwners = roots.Where(root => Contains(root.Path, entryPath)).ToArray();
         WmlStaticSource? entry = null;
         if (entryOwners.Length == 1 && !entryOwners[0].IsAmbiguous &&
@@ -401,7 +470,12 @@ public static partial class WccStaticSourceCapture
         foreach (var stage in ownedStages) RequireUnchangedOwnedStage(stage);
         return new(entry, preludes, roots.SelectMany(root => root.Entries.Values)
             .Select(record => record.Source).OfType<WmlStaticSource>(), resolver, diagnostics, coreVersion,
-            coreUnitPreludes, hasCompleteCoreUnitPrelude);
+            coreUnitPreludes, hasCompleteCoreUnitPrelude)
+        {
+            CaptureSnapshot = ownedStages.Length == 0 && ownedBinaryStages.Length == 0 && roots.All(root => root.OverlaysMatchPins)
+                ? new(snapshot) : null,
+            CaptureRootRevision = rootRevisionId, CaptureAddonsPath = configuredAddonsPath, CaptureIncludesUnitData = includeCoreUnits
+        };
     }
 
     private static void RequireUnchangedOwnedStage(WccTextDiskRevision expected)
@@ -418,27 +492,8 @@ public static partial class WccStaticSourceCapture
         try
         {
             var path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(configuredPath));
-            var directory = new DirectoryInfo(path);
-            if (!directory.Exists) throw new DirectoryNotFoundException(path);
-            for (var ancestor = directory; ancestor is not null; ancestor = ancestor.Parent)
-                if ((ancestor.Attributes & FileAttributes.ReparsePoint) != 0 || ancestor.LinkTarget is not null)
-                    throw new IOException("A linked add-on namespace ancestor cannot establish existence or absence.");
-            var stamp = directory.CreationTimeUtc.Ticks;
-            var names = new List<string>();
-            foreach (var child in directory.EnumerateFileSystemInfos())
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (names.Count >= MaxEntries) throw new IOException("The add-on namespace inventory limit was reached.");
-                names.Add(child.Name);
-            }
-            names.Sort(StringComparer.Ordinal);
-            if (names.Distinct(StringComparer.OrdinalIgnoreCase).Count() != names.Count)
-                throw new IOException("The add-on namespace contains ambiguous casing.");
-            directory.Refresh();
-            if (!directory.Exists || (directory.Attributes & FileAttributes.ReparsePoint) != 0 ||
-                directory.CreationTimeUtc.Ticks != stamp)
-                throw new IOException("The add-on namespace root changed during capture.");
-            return new(path, stamp, names.ToArray());
+            var (stamp, names) = ReadNamespaceNames(path, cancellationToken);
+            return new(path, stamp, names);
         }
         catch (Exception ex) when (IsReadFailure(ex))
         {
@@ -447,7 +502,50 @@ public static partial class WccStaticSourceCapture
         }
     }
 
-    private static WccPackageRevisionId? FindVerifiedWorkingShadowAlias(
+    private sealed record InstallationDataNames(string Path, string[] Names, string Identity);
+
+    private static InstallationDataNames? CaptureInstallationDataNames(string path, CancellationToken token)
+    {
+        try
+        {
+            var (stamp, names) = ReadNamespaceNames(path, token);
+            var identity = WccContentHash.ComputeText(string.Join('\0', names.Prepend(stamp.ToString(
+                System.Globalization.CultureInfo.InvariantCulture)).Prepend(path)));
+            return new(path, names, identity);
+        }
+        catch (Exception error) when (IsReadFailure(error) || error is System.Security.SecurityException)
+        {
+            return null;
+        }
+    }
+
+    private static (long Stamp, string[] Names) ReadNamespaceNames(string path, CancellationToken cancellationToken)
+    {
+        var directory = new DirectoryInfo(path);
+        if (!directory.Exists) throw new DirectoryNotFoundException(path);
+        for (var ancestor = directory; ancestor is not null; ancestor = ancestor.Parent)
+            if ((ancestor.Attributes & FileAttributes.ReparsePoint) != 0 || ancestor.LinkTarget is not null)
+                throw new IOException("A linked namespace ancestor cannot establish existence or absence.");
+        var stamp = directory.CreationTimeUtc.Ticks;
+        var modified = directory.LastWriteTimeUtc;
+        var names = new List<string>();
+        foreach (var child in directory.EnumerateFileSystemInfos())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (names.Count >= MaxEntries) throw new IOException("The namespace inventory limit was reached.");
+            names.Add(child.Name);
+        }
+        names.Sort(StringComparer.Ordinal);
+        if (names.Distinct(StringComparer.OrdinalIgnoreCase).Count() != names.Count)
+            throw new IOException("The namespace contains ambiguous casing.");
+        directory.Refresh();
+        if (!directory.Exists || (directory.Attributes & FileAttributes.ReparsePoint) != 0 ||
+            directory.CreationTimeUtc.Ticks != stamp || directory.LastWriteTimeUtc != modified)
+            throw new IOException("The namespace root changed during capture.");
+        return (stamp, names.ToArray());
+    }
+
+    internal static WccPackageRevisionId? FindVerifiedWorkingShadowAlias(
         WccLibrarySnapshot snapshot, WccPackageRevisionId rootRevisionId)
     {
         if (!snapshot.RevisionsById.TryGetValue(rootRevisionId, out var rootRevision))
@@ -473,7 +571,7 @@ public static partial class WccStaticSourceCapture
             throw new IOException("A linked source root cannot be captured by this host.");
         var pins = root.Pins.GroupBy(pin => pin.RelativePath, StringComparer.Ordinal)
             .ToDictionary(group => group.Key, group => group.ToArray(), StringComparer.Ordinal);
-        var initial = Enumerate(root.Path, ref count, cancellationToken, root.OwnedStagePaths);
+        var initial = ReadCaptureInventory(root, ref count, cancellationToken);
         foreach (var item in initial)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -498,6 +596,11 @@ public static partial class WccStaticSourceCapture
                 {
                     record.Source = overlay;
                     textBytes += overlayBytes;
+                    // The open document still controls its ordinary preview. Only an
+                    // overlay matching the exact published pin can reuse a checked save.
+                    root.OverlaysMatchPins &= pins.TryGetValue(item.RelativePath, out var overlayPins) && overlayPins.Length == 1 &&
+                        DiskComparer.Equals(overlayPins[0].StoragePath, path) &&
+                        string.Equals(overlayPins[0].ContentHash, overlay.ContentHash, StringComparison.OrdinalIgnoreCase);
                 }
                 continue;
             }
@@ -524,7 +627,9 @@ public static partial class WccStaticSourceCapture
                     if (string.IsNullOrWhiteSpace(pin.StoragePath) ||
                         !DiskComparer.Equals(Path.GetFullPath(pin.StoragePath), path) ||
                         !string.Equals(pin.ContentHash, source.ContentHash, StringComparison.OrdinalIgnoreCase))
-                        throw new IOException("The cfg file no longer matches its indexed revision.");
+                        throw new IOException(root.IsHistoricalAddon
+                            ? $"Pinned {root.Mount} revision {root.Revision} is unavailable from the installed files."
+                            : "The cfg file no longer matches its indexed revision.");
                 }
                 record.Source = source;
             }
@@ -537,21 +642,15 @@ public static partial class WccStaticSourceCapture
         root.Entries.TryAdd("", new Entry(true, "root"));
         foreach (var pin in root.Pins)
         {
-            if (root.Entries.ContainsKey(pin.RelativePath)) continue;
+            if (root.Entries.ContainsKey(pin.RelativePath) || WccPackageMedia.IsMediaPath(pin.RelativePath)) continue;
             diagnostics.Add($"Indexed source '{root.Path}/{pin.RelativePath}' is missing from the capture.");
         }
-        var finalCount = 0;
-        var final = Enumerate(root.Path, ref finalCount, cancellationToken, root.OwnedStagePaths);
-        if (!initial.SequenceEqual(final))
-        {
-            root.Entries.Clear();
-            throw new IOException("The source directory changed during capture.");
-        }
         root.Inventory = initial;
+        RefreshCaptureInventory(root, ref count, cancellationToken);
         root.IsComplete = true;
     }
 
-    private static void CaptureExtensionlessText(Root root, ref long remainingReadBytes,
+    private static void CaptureExtensionlessText(Root root, ref long remainingReadBytes, ref int entryCount,
         List<string> diagnostics, CancellationToken cancellationToken)
     {
         if (root.IsResourceOnly || root.ExtensionlessFiles.Count == 0) return;
@@ -559,6 +658,7 @@ public static partial class WccStaticSourceCapture
         {
             cancellationToken.ThrowIfCancellationRequested();
             var record = root.Entries[item.RelativePath];
+            if (record.Source is not null || record.Diagnostic is not null) continue;
             var path = Path.Combine(root.Path, item.RelativePath.Replace('/', Path.DirectorySeparatorChar));
             try
             {
@@ -583,10 +683,7 @@ public static partial class WccStaticSourceCapture
         }
         try
         {
-            var finalCount = 0;
-            var final = Enumerate(root.Path, ref finalCount, cancellationToken, root.OwnedStagePaths);
-            if (!root.Inventory.SequenceEqual(final))
-                throw new IOException("The source directory changed during optional text capture.");
+            RefreshCaptureInventory(root, ref entryCount, cancellationToken);
         }
         catch (Exception ex) when (IsReadFailure(ex))
         {
@@ -594,6 +691,42 @@ public static partial class WccStaticSourceCapture
             root.IsComplete = false;
             diagnostics.Add($"Could not completely capture '{root.Path}': {ex.Message}");
         }
+    }
+
+    private static List<InventoryItem> ReadCaptureInventory(Root root, ref int count, CancellationToken token)
+    {
+        var before = count;
+        try { return Enumerate(root.Path, ref count, token, root.OwnedStagePaths); }
+        catch (IOException error) when (error is FileNotFoundException or DirectoryNotFoundException && Directory.Exists(root.Path))
+        {
+            // A child can disappear between directory enumeration and its metadata read.
+            count = before;
+            return Enumerate(root.Path, ref count, token, root.OwnedStagePaths);
+        }
+    }
+
+    private static void RefreshCaptureInventory(Root root, ref int entryCount, CancellationToken token)
+    {
+        var scanned = 0;
+        var current = ReadCaptureInventory(root, ref scanned, token);
+        if (root.Inventory.SequenceEqual(current)) return;
+
+        var old = root.Inventory.Except(current).ToArray();
+        var added = current.Except(root.Inventory).ToArray();
+        if (old.Concat(added).Any(item => (!item.IsDirectory && !WccPackageMedia.IsMediaPath(item.RelativePath)) ||
+                root.ExplicitMediaIncludes.Contains(item.RelativePath) ||
+                root.Entries.TryGetValue(item.RelativePath, out var entry) && (entry.Source is not null || entry.Diagnostic is not null)))
+        {
+            root.Entries.Clear();
+            throw new IOException("The source directory changed during capture.");
+        }
+        entryCount += current.Count - root.Inventory.Count;
+        if (entryCount > MaxEntries) throw new IOException("The source inventory limit was reached.");
+        // Optional media has no source bytes in this capture. Use the last observed
+        // names and stamps for previews, includes, and #ifhave in the frozen resolver.
+        foreach (var item in old) root.Entries.Remove(item.RelativePath);
+        foreach (var item in added) root.Entries[item.RelativePath] = new(item.IsDirectory, item.Stamp);
+        root.Inventory = current;
     }
 
     private static List<InventoryItem> Enumerate(string root, ref int count, CancellationToken cancellationToken)
@@ -633,7 +766,10 @@ public static partial class WccStaticSourceCapture
 
     private static string ReadText(string path, long remainingBytes, out int actualBytes)
     {
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        // Preview readers own the open file version. Let a writer atomically
+        // replace the directory entry while the reader finishes that version.
+        // Capture still checks the pinned content and final package inventory.
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
         var length = stream.Length;
         if (length > MaxFileBytes || length > remainingBytes)
             throw new IOException("The bounded text capture limit was reached.");
@@ -663,8 +799,8 @@ public static partial class WccStaticSourceCapture
         DecoderFallbackException or ArgumentException or NotSupportedException;
     private static string Relative(string root, string path) => Path.GetRelativePath(root, path).Replace('\\', '/');
     private static bool Contains(string root, string path) => DiskComparer.Equals(root, path) ||
-        path.StartsWith(root + Path.DirectorySeparatorChar, OperatingSystem.IsWindows()
-            ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+        path.Length > root.Length && path[root.Length] == Path.DirectorySeparatorChar &&
+        path.StartsWith(root, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 
     private sealed record Pin(string RelativePath, string? StoragePath, string ContentHash);
     private sealed record AddonCondition(string Path, WmlStaticTruth Exists, string Identity);
@@ -737,6 +873,7 @@ public static partial class WccStaticSourceCapture
     {
         public bool IsDirectory { get; } = isDirectory;
         public string Stamp { get; } = stamp;
+        public bool IsPlannedBinary { get; init; }
         public WmlStaticSource? Source { get; set; }
         public string? Diagnostic { get; set; }
     }
@@ -752,14 +889,19 @@ public static partial class WccStaticSourceCapture
         public bool IsWorkingCopy { get; } = isWorkingCopy;
         public bool IsCore { get; } = isCore;
         public bool IsManagedLibrary { get; init; }
+        public bool IsHistoricalAddon { get; init; }
         public bool IsResourceOnly { get; init; }
         public bool IsOptionalInstallationResource { get; init; }
+        public bool HasInstalledResourceLayout { get; init; }
         public Pin[] Pins { get; } = pins;
         public HashSet<string> OwnedStagePaths { get; } = new(DiskComparer);
         public bool IsComplete { get; set; }
+        public bool IsLoadedDependency { get; set; }
+        public bool OverlaysMatchPins { get; set; } = true;
         public bool IsAmbiguous { get; set; }
         public IReadOnlyList<InventoryItem> Inventory { get; set; } = [];
         public List<InventoryItem> ExtensionlessFiles { get; } = [];
+        public HashSet<string> ExplicitMediaIncludes { get; } = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, Entry> Entries { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, string[]> CaseAliases { get; private set; } = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, KeyValuePair<string, Entry>[]> Children { get; private set; } = new(StringComparer.Ordinal);
@@ -777,21 +919,37 @@ public static partial class WccStaticSourceCapture
     private sealed class CapturedResolver : IWmlStaticExistenceResolver, IWmlStaticResourceResolver
     {
         private readonly Root[] _roots;
+        private readonly Dictionary<string, Root?> _rootsByMount = new(StringComparer.Ordinal);
         private readonly AddonNamespace? _addonNamespace;
+        private readonly string? _installationRoot;
+        private readonly IReadOnlyList<string> _capturedInstallationFolders;
+        private readonly IReadOnlyList<string> _transferInstallationFolders;
         private readonly string _identity;
         public string CapturedContentIdentity => _identity;
         public IReadOnlyList<Root> CapturedRoots => _roots;
         public AddonNamespace? CapturedAddonNamespace => _addonNamespace;
+        public InstallationDataNames? DataNames { get; }
         public bool UsesSessionAddonNamespace { get; }
+        // Optional display resources never change ordinary WML include/condition evidence.
+        public IWmlStaticIncludeResolver? SourceResolver { get; init; }
 
-        public CapturedResolver(IEnumerable<Root> roots, AddonNamespace? addonNamespace, bool usesSessionAddonNamespace)
+        public CapturedResolver(IEnumerable<Root> roots, AddonNamespace? addonNamespace, bool usesSessionAddonNamespace,
+            InstallationDataNames? dataNames = null)
         {
             _roots = roots.ToArray();
             _addonNamespace = addonNamespace;
+            DataNames = dataNames;
             UsesSessionAddonNamespace = usesSessionAddonNamespace;
-            InstallationResourceFolders = Array.AsReadOnly(_roots.Where(root => root.IsResourceOnly)
+            _installationRoot = _roots.Where(root => root.IsCore).ToArray() is
+                [{ IsComplete: true, IsAmbiguous: false, HasInstalledResourceLayout: true } core]
+                ? WccInstalledResourceRootDiscovery.GetInstallationRoot(core.Path) : null;
+            _capturedInstallationFolders = Array.AsReadOnly(_roots.Where(root => root.IsResourceOnly &&
+                    root.Mount.StartsWith(WmlResourceLookupPaths.InstallationResourceMountPrefix, StringComparison.Ordinal))
                 .Select(root => root.Mount[WmlResourceLookupPaths.InstallationResourceMountPrefix.Length..])
                 .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray());
+            _transferInstallationFolders = _installationRoot is null ? _capturedInstallationFolders :
+                Array.AsReadOnly(_capturedInstallationFolders.Concat(WmlResourceLookupPaths.SupportedInstallationResourceFolders)
+                    .Distinct(StringComparer.Ordinal).ToArray());
             var identity = new StringBuilder("wcc-static-capture-v2;");
             Append(identity, usesSessionAddonNamespace ? "session-addon-namespace" : "host-addon-namespace");
             if (addonNamespace is not null)
@@ -805,12 +963,17 @@ public static partial class WccStaticSourceCapture
                 }
             }
             Append(identity, "end-addon-namespace");
+            if (DataNames is not null) Append(identity, DataNames.Identity);
             foreach (var root in _roots.OrderBy(root => root.Mount, StringComparer.Ordinal)
                          .ThenBy(root => root.Revision.ToString(), StringComparer.Ordinal))
             {
                 root.BuildIndexes();
                 Append(identity, root.Path);
-                foreach (var mount in root.Mounts.OrderBy(value => value, StringComparer.Ordinal)) Append(identity, mount);
+                foreach (var mount in root.Mounts.OrderBy(value => value, StringComparer.Ordinal))
+                {
+                    if (!_rootsByMount.TryAdd(mount, root)) _rootsByMount[mount] = null;
+                    Append(identity, mount);
+                }
                 Append(identity, root.Revision.ToString());
                 Append(identity, root.IsResourceOnly.ToString());
                 Append(identity, root.IsComplete.ToString()); Append(identity, root.IsAmbiguous.ToString());
@@ -825,14 +988,46 @@ public static partial class WccStaticSourceCapture
         }
 
         public WmlStaticIncludeResolution Resolve(string includePath, WmlStaticSource includingSource) =>
-            ResolveCore(includePath, includingSource, existenceOnly: false);
+            SourceResolver?.Resolve(includePath, includingSource) ?? ResolveCore(includePath, includingSource, existenceOnly: false);
         public WmlStaticIncludeResolution ResolveExistence(string includePath, WmlStaticSource includingSource) =>
-            ResolveCore(includePath, includingSource, existenceOnly: true);
+            SourceResolver is IWmlStaticExistenceResolver source
+                ? source.ResolveExistence(includePath, includingSource) : ResolveCore(includePath, includingSource, existenceOnly: true);
 
-        public WmlStaticIncludeResolution ResolveResource(string virtualPath, WmlStaticSource includingSource) =>
-            ResolveCore(virtualPath, includingSource, existenceOnly: true, requireFile: true);
+        internal WmlStaticTruth ResourceExistence(string path, WmlStaticSource caller) =>
+            ResolveCore(path, caller, existenceOnly: true, requireFile: true).Exists;
 
-        public IReadOnlyList<string> InstallationResourceFolders { get; }
+        public WmlStaticIncludeResolution ResolveResource(string virtualPath, WmlStaticSource includingSource)
+        {
+            var result = ResolveCore(virtualPath, includingSource, existenceOnly: true, requireFile: true);
+            if (WccTransferResourceReads.Active is not { } reads ||
+                !TryNormalizePath(virtualPath, out var path, allowResourceParentheses: true)) return result;
+            var routed = TryRoute(path, includingSource, out var root, out var relative);
+            if (routed) reads.Add(root!.Path, relative);
+            if (_installationRoot is not null && path.StartsWith(WmlResourceLookupPaths.InstallationResourceMountPrefix, StringComparison.Ordinal)
+                && (root?.IsOptionalInstallationResource == true || !routed && root is null))
+            {
+                var member = path[WmlResourceLookupPaths.InstallationResourceMountPrefix.Length..];
+                if (member.StartsWith("campaigns/", StringComparison.Ordinal)) member = "data/" + member;
+                // A missing optional installation folder supplies no bytes. A later
+                // folder matters only if it changes this particular lookup result.
+                reads.InstallationPaths.Add(new(_installationRoot, member, routed ? result.Exists : WmlStaticTruth.False));
+            }
+            return result;
+        }
+
+        internal bool TryGetExplicitTextEntry(string path, WmlStaticSource caller,
+            out Root? root, out string relative, out Entry? entry)
+        {
+            root = null; relative = ""; entry = null;
+            return TryNormalizePath(path, out var normalized) && !normalized.EndsWith('/') &&
+                TryRoute(normalized, caller, out root, out relative) && root is
+                    { IsComplete: true, IsAmbiguous: false, IsResourceOnly: false } &&
+                !HasCaseAmbiguity(root, relative) && root.Entries.TryGetValue(relative, out entry) &&
+                !entry.IsDirectory && entry.Source is null && entry.Diagnostic is null;
+        }
+
+        public IReadOnlyList<string> InstallationResourceFolders => WccTransferResourceReads.Active is null
+            ? _capturedInstallationFolders : _transferInstallationFolders;
 
         private WmlStaticIncludeResolution ResolveCore(string path, WmlStaticSource caller, bool existenceOnly,
             bool requireFile = false)
@@ -842,7 +1037,12 @@ public static partial class WccStaticSourceCapture
                 return Result(path, WmlStaticTruth.Unknown, [], "The include path is unsupported or dynamic.");
             if (!TryRoute(normalized, caller, out var root, out var relative))
             {
-                if (IsAbsentAddon(normalized)) return Result(path, WmlStaticTruth.False, [], null);
+                if (!requireFile && DataNames is { } data && IsOrdinaryBareName(normalized) &&
+                    !_rootsByMount.Keys.Contains(normalized, StringComparer.OrdinalIgnoreCase) &&
+                    !data.Names.Contains(normalized, StringComparer.OrdinalIgnoreCase))
+                    return Result(path, WmlStaticTruth.False, [], null);
+                if (IsAbsentAddon(normalized)) return Result(path, WmlStaticTruth.False, [], null) with
+                    { IsSessionOnlyAbsence = UsesSessionAddonNamespace };
                 if (existenceOnly && !requireFile && _addonNamespace is { } host &&
                     host.Conditions.FirstOrDefault(condition => condition.Path == normalized) is { } condition &&
                     !_roots.SelectMany(candidate => candidate.Mounts).Any(mount =>
@@ -936,30 +1136,40 @@ public static partial class WccStaticSourceCapture
             return true;
         }
 
-        private bool TryRoute(string path, WmlStaticSource caller, out Root? root, out string relative)
+        internal bool TryRoute(string path, WmlStaticSource caller, out Root? root, out string relative)
         {
             root = null; relative = "";
             var trimmed = path.TrimEnd('/');
             if (trimmed.StartsWith("./", StringComparison.Ordinal))
             {
-                var owners = _roots.Where(candidate => Contains(candidate.Path, caller.Path)).ToArray();
-                if (owners.Length != 1) return false;
-                root = owners[0];
+                foreach (var candidate in _roots)
+                {
+                    if (!Contains(candidate.Path, caller.Path)) continue;
+                    if (root is not null) return false;
+                    root = candidate;
+                }
+                if (root is null) return false;
                 var callerDirectory = Path.GetDirectoryName(caller.Path)!;
                 relative = Relative(root.Path, Path.Combine(callerDirectory, trimmed[2..].Replace('/', Path.DirectorySeparatorChar)));
             }
             else
             {
-                var candidates = _roots.SelectMany(candidate => candidate.Mounts
-                    .Where(mount => trimmed.Equals(mount, StringComparison.Ordinal) ||
-                        trimmed.StartsWith(mount + "/", StringComparison.Ordinal))
-                    .Select(mount => (Root: candidate, Mount: mount))).ToArray();
-                if (candidates.Length != 1) return false;
-                root = candidates[0].Root;
-                var mount = candidates[0].Mount;
-                relative = trimmed.Length == mount.Length ? "" : trimmed[(mount.Length + 1)..];
+                // Match whole path components. More than one matching mount, even a
+                // shorter prefix of another mount, makes the requested route ambiguous.
+                var mounts = _rootsByMount.GetAlternateLookup<ReadOnlySpan<char>>();
+                var mountLength = 0;
+                for (var end = 0; end <= trimmed.Length; end++)
+                {
+                    if (end < trimmed.Length && trimmed[end] != '/') continue;
+                    if (!mounts.TryGetValue(trimmed.AsSpan(0, end), out var candidate)) continue;
+                    if (candidate is null || root is not null) return false;
+                    root = candidate;
+                    mountLength = end;
+                }
+                if (root is null) return false;
+                relative = trimmed.Length == mountLength ? "" : trimmed[(mountLength + 1)..];
             }
-            return relative.Length == 0 || relative.Split('/').All(part => part.Length > 0 && part != "." && !part.Contains('~'));
+            return relative.Length == 0 || HasLiteralPathComponents(relative);
         }
 
         internal static bool TryNormalizePath(string path, out string normalized, bool allowResourceParentheses = false)
@@ -971,11 +1181,35 @@ public static partial class WccStaticSourceCapture
                 path.Contains("..", StringComparison.Ordinal)) return false;
             // Wesnoth accepts repeated separators. Reject traversal and dynamic
             // syntax before collapsing them, retaining the caller-relative prefix.
-            normalized = string.Join('/', path.Split('/', StringSplitOptions.RemoveEmptyEntries));
-            if (path.EndsWith('/')) normalized += "/";
-            var remainder = normalized.StartsWith("./", StringComparison.Ordinal) ? normalized[2..] : normalized;
+            normalized = path;
+            if (path.Contains("//", StringComparison.Ordinal))
+            {
+                normalized = string.Join('/', path.Split('/', StringSplitOptions.RemoveEmptyEntries));
+                if (path.EndsWith('/')) normalized += "/";
+            }
+            var remainder = normalized.AsSpan();
+            if (remainder.StartsWith("./", StringComparison.Ordinal)) remainder = remainder[2..];
             if (remainder.StartsWith("~add-ons/", StringComparison.Ordinal)) remainder = remainder[9..];
-            return remainder.TrimEnd('/').Split('/').All(part => part.Length > 0 && part != "." && !part.Contains('~'));
+            return HasLiteralPathComponents(remainder.TrimEnd('/'));
+        }
+
+        private static bool IsOrdinaryBareName(string name)
+        {
+            if (!name.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-')) return false;
+            if (!OperatingSystem.IsWindows()) return true;
+            // Reserved device names can resolve outside ordinary directory membership.
+            return !(name.Equals("CON", StringComparison.OrdinalIgnoreCase) || name.Equals("PRN", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("AUX", StringComparison.OrdinalIgnoreCase) || name.Equals("NUL", StringComparison.OrdinalIgnoreCase) ||
+                name.Length == 4 && name[3] is >= '1' and <= '9' && (name.StartsWith("COM", StringComparison.OrdinalIgnoreCase) ||
+                    name.StartsWith("LPT", StringComparison.OrdinalIgnoreCase)));
+        }
+
+        private static bool HasLiteralPathComponents(ReadOnlySpan<char> path)
+        {
+            if (path.IsEmpty || path.Contains('~')) return false;
+            foreach (var component in path.Split('/'))
+                if (path[component].IsEmpty || path[component].SequenceEqual(".")) return false;
+            return true;
         }
 
         private bool IsAbsentAddon(string path)

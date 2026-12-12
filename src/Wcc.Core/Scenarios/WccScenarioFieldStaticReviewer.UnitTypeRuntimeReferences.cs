@@ -5,6 +5,28 @@ namespace Wcc.Core.Scenarios;
 
 internal static partial class WccScenarioFieldStaticReviewer
 {
+    // As in the engine, only the first active [base_unit] contributes to inheritance.
+    // Unknown or ambiguous targets cannot prove a cycle.
+    private static IReadOnlyList<string>? UnitBaseCycle(WmlUnitReferenceProjection registry, string id, CancellationToken token)
+    {
+        if (!registry.HasCompleteDeclaredInventory) return null;
+        var selected = registry.Declarations.FirstOrDefault(row => row.Id == id);
+        if (selected is null || selected.Owner.DirectChildren.All(child => child.TagName != "base_unit")) return null;
+        var declarations = registry.Declarations.ToLookup(row => row.Id, StringComparer.Ordinal);
+        var visited = new HashSet<string>(StringComparer.Ordinal);
+        var chain = new List<string>();
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            var definitions = declarations[id].Take(2).ToArray();
+            if (definitions.Length != 1) return null;
+            chain.Add(id);
+            if (!visited.Add(id)) return chain;
+            var basis = definitions[0].Owner.DirectChildren.FirstOrDefault(child => child.TagName == "base_unit");
+            if (!WmlUnitReferenceProjection.TryLiteral(basis?.GetKnownValue("id"), out id)) return null;
+        }
+    }
+
     // An ordinary image/scalar update must not force an existing runnable campaign
     // to deduplicate registrations. This is preservation evidence, not a choice of
     // a winning race/movetype and never permission to introduce an ambiguous link.

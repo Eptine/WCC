@@ -43,12 +43,12 @@ public sealed class WccManagedMacroCopyTicket
         IReadOnlyList<WccTextAtomicBatchCreationCandidate> creations,
         IReadOnlyList<WccBinaryAtomicBatchCreationCandidate> binaries,
         IReadOnlyList<WccTextDiskRevision> textRevisions, IReadOnlyList<WccBinaryDiskRevision> binaryRevisions,
-        IReadOnlyList<WmlStaticSource> actualDefinitions, string sourceInventoryIdentity, string destinationInventoryIdentity)
+        IReadOnlyList<WmlStaticSource> actualDefinitions, string sourceInventoryIdentity, WccTransferResourceReads destinationReads)
     {
         Snapshot = snapshot; Plan = plan; SourceCapture = sourceCapture; DestinationCapture = destinationCapture;
         Creations = creations; BinaryCreations = binaries; TextRevisions = textRevisions; BinaryRevisions = binaryRevisions;
         ActualDefinitions = actualDefinitions; SourceInventoryIdentity = sourceInventoryIdentity;
-        DestinationInventoryIdentity = destinationInventoryIdentity;
+        DestinationReads = destinationReads;
     }
     internal WccLibrarySnapshot Snapshot { get; }
     internal WccManagedMacroCopyPlan Plan { get; }
@@ -60,7 +60,7 @@ public sealed class WccManagedMacroCopyTicket
     internal IReadOnlyList<WccBinaryDiskRevision> BinaryRevisions { get; }
     internal IReadOnlyList<WmlStaticSource> ActualDefinitions { get; }
     internal string SourceInventoryIdentity { get; }
-    internal string DestinationInventoryIdentity { get; }
+    internal WccTransferResourceReads DestinationReads { get; }
     internal int Consumed;
     public string PrimarySourcePath => Plan.PrimarySource.Path;
     public bool AuthorizesPersistence => false;
@@ -78,7 +78,7 @@ public sealed class WccManagedMacroCopyCoordinator
             if (!bindingIsCurrent()) return Refused("The selected macro or Library destination changed. Reopen Clone.");
             if (!plan.IsComplete) return Refused(string.Join("\n", plan.Issues));
             WccManagedMacroCopyPlanner.ValidateDestination(snapshot, plan);
-            if (WccStaticSourceCapture.VerifyCapturedRootInventory(plan.Capture, plan.OriginalSource.RevisionId) is { } oldInventory)
+            if (WccStaticSourceCapture.VerifyCapturedMacroClosure(plan.Capture, plan.ResourceReads, [plan.OriginalSource.RevisionId]) is { } oldInventory)
                 return Refused(oldInventory);
             var sourceCapture = await WccStaticSourceCapture.CaptureAsync(snapshot, plan.OriginalSource.RevisionId,
                 plan.OriginalSource.Source.Path, cancellationToken: cancellationToken, includeCoreUnits: true);
@@ -115,6 +115,7 @@ public sealed class WccManagedMacroCopyCoordinator
                 if (!absent.IsCaptured || absent.Absence is null) return Refused("Cannot create macro CFG '" + expected.Path + "': " + absent.ErrorMessage);
                 creations.Add(new(absent.Absence, expected.Text, expected.ContentHash)); definitions.Add(expected);
             }
+            using var destinationReads = new WccTransferResourceReads();
             foreach (var binary in plan.Binaries)
             {
                 var member = WccStaticSourceCapture.FindCapturedResourceMember(destinationCapture, plan.DestinationRevisionId,
@@ -136,8 +137,7 @@ public sealed class WccManagedMacroCopyCoordinator
             var ticket = new WccManagedMacroCopyTicket(snapshot, plan, sourceCapture, destinationCapture,
                 Array.AsReadOnly(creations.ToArray()), Array.AsReadOnly(binaryCreations.ToArray()), textRevisions,
                 Array.AsReadOnly(binaryRevisions.ToArray()), Array.AsReadOnly(definitions.ToArray()),
-                WccStaticSourceCapture.CapturedMacroClosureIdentity(sourceCapture),
-                WccStaticSourceCapture.CapturedMacroClosureIdentity(destinationCapture));
+                WccStaticSourceCapture.CapturedMacroClosureIdentity(sourceCapture, plan.ResourceReads), destinationReads);
             if (Proof(ticket, destinationCapture) is { } proof) return Refused(proof);
             if (!bindingIsCurrent() || Freshness(ticket) is { }) return Refused("The source, resources, namespace or selected context changed during review. Reopen Clone.");
             return new(WccManagedMacroCopyStatus.Prepared, "The macro and its exact helper/resource closure are ready to copy.", plan.PrimarySource.Path, ticket);
@@ -167,22 +167,23 @@ public sealed class WccManagedMacroCopyCoordinator
                     stagedDestination = await WccStaticSourceCapture.CaptureForStagedManagedMacroCopyAsync(ticket.Snapshot, ticket.Plan,
                         ticket.DestinationCapture.EntrySource!.Path, texts, binaries, token);
                     if (!stagedDestination.IsCaptureComplete) return string.Join("\n", stagedDestination.Diagnostics);
-                    if (WccStaticSourceCapture.CapturedMacroClosureIdentity(stagedDestination)
-                        != ticket.DestinationInventoryIdentity) return "The managed destination namespace changed while files were staged.";
+                    if (WccStaticSourceCapture.CapturedMacroClosureIdentity(stagedDestination, ticket.DestinationReads)
+                        != WccStaticSourceCapture.CapturedMacroClosureIdentity(ticket.DestinationCapture, ticket.DestinationReads))
+                        return "The managed destination namespace changed while files were staged.";
                     if (ticket.Plan.OriginalSource.RevisionId == ticket.Plan.DestinationRevisionId)
                         stagedSource = stagedDestination;
                     else
                         stagedSource = await WccStaticSourceCapture.CaptureAsync(ticket.Snapshot, ticket.Plan.OriginalSource.RevisionId,
                             ticket.Plan.OriginalSource.Source.Path, cancellationToken: token, includeCoreUnits: true);
-                    if (!stagedSource.IsCaptureComplete || WccStaticSourceCapture.CapturedMacroClosureIdentity(stagedSource) != ticket.SourceInventoryIdentity)
+                    if (!stagedSource.IsCaptureComplete || WccStaticSourceCapture.CapturedMacroClosureIdentity(stagedSource, ticket.Plan.ResourceReads) != ticket.SourceInventoryIdentity)
                         return "The source package namespace changed while files were staged.";
                     return Proof(ticket, stagedDestination);
                 }, commit =>
                 {
                     if (!bindingIsCurrent() || stagedDestination is null || stagedSource is null
                         || Freshness(ticket, ignoreDestinationInventory: true) is { } error
-                        || WccStaticSourceCapture.VerifyCapturedMacroClosure(stagedDestination) is { }
-                        || WccStaticSourceCapture.VerifyCapturedMacroClosure(stagedSource) is { })
+                        || WccStaticSourceCapture.VerifyCapturedMacroClosure(stagedDestination, ticket.DestinationReads) is { }
+                        || WccStaticSourceCapture.VerifyCapturedMacroClosure(stagedSource, ticket.Plan.ResourceReads) is { })
                         return new(WccTextAtomicBatchReplaceStatus.Refused, "The source or managed target changed at the final macro copy guard.");
                     return commit();
                 }, cancellationToken);
@@ -279,8 +280,8 @@ public sealed class WccManagedMacroCopyCoordinator
         WccManagedMacroCopyPlanner.ValidateDestination(ticket.Snapshot, ticket.Plan);
         if (!ignoreDestinationInventory)
         {
-            if (WccStaticSourceCapture.VerifyCapturedMacroClosure(ticket.SourceCapture) is { } sourceError) return sourceError;
-            if (WccStaticSourceCapture.VerifyCapturedMacroClosure(ticket.DestinationCapture) is { } destinationError) return destinationError;
+            if (WccStaticSourceCapture.VerifyCapturedMacroClosure(ticket.SourceCapture, ticket.Plan.ResourceReads) is { } sourceError) return sourceError;
+            if (WccStaticSourceCapture.VerifyCapturedMacroClosure(ticket.DestinationCapture, ticket.DestinationReads) is { } destinationError) return destinationError;
         }
         foreach (var expected in ticket.TextRevisions)
         {

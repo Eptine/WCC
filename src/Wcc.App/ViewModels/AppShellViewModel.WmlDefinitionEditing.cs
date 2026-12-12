@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
@@ -11,7 +12,6 @@ public partial class AppShellViewModel
 {
     private long _wmlDefinitionEditEpoch;
     private Task? _wmlDefinitionRefreshTask;
-    private WccRawMacroDefinitionEditResult? _wmlDefinitionRecovery;
 
     /// <summary>Navigation evidence is inspected independently from this physical write capability.</summary>
     public WmlEditorDocumentViewModel? CreateCampaignMacroSourceDocument(
@@ -23,9 +23,9 @@ public partial class AppShellViewModel
         WmlEditorDocumentViewModel ReadOnly(string reason) => new(target.Title, target.Text, isReadOnly: true,
             descriptionText: target.Description + "\nRead-only: " + reason);
         if (rootDocument.IsReadOnly) return ReadOnly("This editor window is in read mode.");
-        if (_wmlDefinitionRecovery is { } recovery) return ReadOnly(DescribeWmlDefinitionResult(recovery));
+        if (ProjectSourceRecovery is { } recovery) return ReadOnly(DescribeCollectedSaveResult(recovery));
         var project = CampaignEditor.CurrentProject;
-        var snapshot = LibrarySnapshot;
+        var snapshot = ProjectSourceSnapshot;
         var session = ProjectSession;
         if (project?.Kind != WccProjectKind.Campaign || snapshot is null ||
             session.Scope != WccEditorSessionScope.Project || !session.CanWrite || string.IsNullOrWhiteSpace(session.RootPath))
@@ -66,7 +66,7 @@ public partial class AppShellViewModel
         var epoch = _wmlDefinitionEditEpoch;
         var installation = _activeWesnothInstallation;
         var environmentIsCurrent = ScenarioEditor.CaptureRawEditorEnvironmentGuard();
-        System.Collections.Generic.IReadOnlyList<WmlDefinitionSourcePublication>? publications = null;
+        IReadOnlyList<WmlDefinitionSourcePublication>? publications = null;
         bool HostCurrent() => epoch == _wmlDefinitionEditEpoch && identity.IsCurrent(this) &&
             campaignVersion == CampaignEditor.EditVersion && scenarioVersion == ScenarioEditor.EditVersion &&
             unitVersion == UnitEditor.EditVersion && libraryUnitVersion == LibraryUnitEditor.EditVersion &&
@@ -78,12 +78,13 @@ public partial class AppShellViewModel
             ReferenceEquals(libraryUnitDocument, LibraryUnitEditor.SelectedUnit?.Document) &&
             libraryUnitBaseline == LibraryUnitEditor.CurrentUnitAsset?.RawTextSnapshot &&
             environmentIsCurrent() &&
-            ReferenceEquals(snapshot, LibrarySnapshot) && ReferenceEquals(installation, _activeWesnothInstallation) &&
+            ReferenceEquals(snapshot, ProjectSourceSnapshot) && ReferenceEquals(installation, _activeWesnothInstallation) &&
             session == ProjectSession && session.CanWrite &&
             FindCurrentWorkingProjectRevisionId(snapshot) == revision &&
             ResolveEditorAccess(sourcePath) == WccEditorAccessMode.Writable &&
             !IsShellBusy && !HasPendingEditorChanges && !rootDocument.IsModified &&
-            !rootDocument.IsApplying && !rootDocument.IsCancelled && _wmlDefinitionRecovery is null;
+            !rootDocument.IsApplying && !rootDocument.IsCancelled && ProjectSourceRecovery is null &&
+            _wmlDefinitionRefreshTask is not { IsCompleted: false };
         bool IsCurrent() => HostCurrent() && stamp == CapturePendingEditorStamp() &&
             (publications?.All(item => item.IsCurrent()) ?? true);
         if (!IsCurrent())
@@ -91,15 +92,37 @@ public partial class AppShellViewModel
         var edit = WccRawMacroDefinitionEditSession.TryCreate(snapshot, revision, session.RootPath,
             physical, IsCurrent, out var problem);
         if (edit is null) return ReadOnly(problem ?? "An exact writable physical declaration could not be captured.");
+        WccRawMacroDefinitionEditResult ApplyChecked(string text)
+        {
+            void Revoke() => _collectedSaveCoordinator.InvalidateSession();
+            CampaignEditor.CollectedSaveAuthorityChanging += Revoke;
+            ScenarioEditor.CollectedSaveAuthorityChanging += Revoke;
+            try
+            {
+                var saved = edit.Apply(text, _collectedSaveCoordinator);
+                if (saved.Status == WccRawMacroDefinitionEditStatus.RecoveryRequired)
+                {
+                    CampaignEditor.BlockCollectedSaveForRecovery();
+                    ScenarioEditor.BlockCollectedSaveForRecovery();
+                }
+                if (!saved.IsSuccess) throw new InvalidOperationException(DescribeWmlDefinitionResult(saved));
+                return saved;
+            }
+            finally
+            {
+                CampaignEditor.CollectedSaveAuthorityChanging -= Revoke;
+                ScenarioEditor.CollectedSaveAuthorityChanging -= Revoke;
+            }
+        }
         return new(target.Title, physical.Text, text =>
         {
             if (!IsCurrent()) throw new InvalidOperationException("The shared definition context changed. Reopen its source before applying.");
             if (text == physical.Text)
             {
-                var unchanged = edit.Apply(text);
-                if (!unchanged.IsSuccess) throw new InvalidOperationException(DescribeWmlDefinitionResult(unchanged));
+                ApplyChecked(text);
                 return;
             }
+            if (!CanWriteOpenPackageNow()) throw new InvalidOperationException(Status);
             IDisposable? deferral = ScenarioEditor.DeferPreviewRefresh();
             try
             {
@@ -112,25 +135,43 @@ public partial class AppShellViewModel
                     physical.Source.Text[(physical.StartOffset + physical.Length)..];
                 publications = PrepareWmlDefinitionPublications(sourcePath, physical.Source.Text, savedText, out var publicationProblem);
                 if (publications is null) throw new InvalidOperationException(publicationProblem);
-                var result = edit.Apply(text);
-                if (result.Status == WccRawMacroDefinitionEditStatus.RecoveryRequired) _wmlDefinitionRecovery = result;
-                if (!result.IsSuccess) throw new InvalidOperationException(DescribeWmlDefinitionResult(result));
-                if (result.Status == WccRawMacroDefinitionEditStatus.Unchanged) return;
-                _wmlDefinitionEditEpoch++;
-                var published = true;
-                try
-                {
-                    foreach (var publication in publications)
-                    {
-                        if (!identity.IsCurrent(this) || HasPendingEditorChanges || !publication.Publish())
-                        { published = false; break; }
-                    }
-                }
-                catch (Exception failure)
-                { published = false; Status = "The shared definition was saved, but the editor could not reload it: " + failure.Message; }
+                var result = ApplyChecked(text);
                 var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 _wmlDefinitionRefreshTask = completion.Task;
-                _ = RefreshAfterWmlDefinitionSaveAsync(completion, identity, result, deferral, published);
+                _wmlDefinitionEditEpoch++;
+                var changes = result.ProjectResult?.CommittedChanges;
+                var opening = _openPackageBaseline;
+                var package = opening.IsCompletedSuccessfully ? opening.Result : null;
+                var publicationProblems = new List<string>();
+                try
+                {
+                    if (changes is not null) package?.RecordCommitted(changes);
+                    else RecordOpenPackageTextWrite(sourcePath, savedText);
+                }
+                catch (Exception failure) { publicationProblems.Add(failure.Message); }
+                try
+                {
+                    if (File.ReadAllText(sourcePath) != savedText) publicationProblems.Add("The file changed before readback.");
+                    else foreach (var publication in publications)
+                    {
+                        try
+                        {
+                            if (!identity.IsCurrent(this) || HasPendingEditorChanges || !publication.Publish())
+                                publicationProblems.Add("An editor changed during reload. Its current edits remain open.");
+                        }
+                        catch (Exception failure) { publicationProblems.Add(failure.Message); }
+                    }
+                }
+                catch (Exception failure) { publicationProblems.Add(failure.Message); }
+                Task Refresh()
+                {
+                    if (changes is not null && ScenarioEditor.CommittedSourceLibraryRefreshAsync == RefreshCommittedProjectSourceIndexAsync)
+                        return StartCommittedProjectSourceRefreshAsync(changes, package);
+                    if (ScenarioEditor.CommittedSourceLibraryRefreshAsync is not null || ScenarioEditor.SourceLibraryRefreshAsync is not null)
+                        return ScenarioEditor.RefreshSourceLibraryAfterCommitAsync(changes);
+                    return StartCommittedProjectSourceRefreshAsync(changes, package);
+                }
+                _ = RefreshAfterWmlDefinitionSaveAsync(completion, identity, result, deferral, publicationProblems, Refresh);
                 deferral = null;
             }
             finally { deferral?.Dispose(); publications = null; }
@@ -144,20 +185,23 @@ public partial class AppShellViewModel
     public Task WaitForWmlDefinitionRefreshAsync() => _wmlDefinitionRefreshTask ?? Task.CompletedTask;
 
     private async Task RefreshAfterWmlDefinitionSaveAsync(TaskCompletionSource completion,
-        PendingEditorIdentity identity, WccRawMacroDefinitionEditResult result, IDisposable deferral, bool published)
+        PendingEditorIdentity identity, WccRawMacroDefinitionEditResult result, IDisposable deferral, List<string> publicationProblems, Func<Task> refresh)
     {
         var refreshed = false;
         try
         {
-            SetGlobalSaveError(false);
-            SetGlobalSaveActivity(true, "Refreshing the shared macro definition and campaign previews…");
+            try
+            {
+                SetGlobalSaveError(false);
+                SetGlobalSaveActivity(true, "Refreshing the shared macro definition and campaign previews…");
+            }
+            catch (Exception failure) { publicationProblems.Add(failure.Message); }
             await Task.Yield();
-            if (!published)
-            { Status = "The shared definition was saved, but the editor changed during its reload. Reload campaign previews before editing again."; return; }
-            if (!identity.IsCurrent(this) || HasPendingEditorChanges) return;
-            if (ScenarioEditor.SourceLibraryRefreshAsync is { } refresh) await refresh();
-            else await RefreshConfiguredLibraryIndexAsync();
+            if (!ReferenceEquals(identity.Project, CampaignEditor.CurrentProject) || identity.CampaignSession != ProjectSession) return;
+            await refresh();
             deferral.Dispose();
+            if (publicationProblems.Count > 0)
+            { Status = "The shared definition was saved. " + string.Join(" ", publicationProblems.Distinct()); return; }
             if (!identity.IsCurrent(this) || HasPendingEditorChanges) return;
             await CampaignEditor.WaitForCampaignFieldProjectionAsync();
             await ScenarioEditor.WaitForScenarioUiLoadingAsync();

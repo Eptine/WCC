@@ -143,6 +143,7 @@ public partial class ScenarioWindowViewModel
             {
                 _refreshingWccInitialLeaders = false;
             }
+            RefreshAuthoredRawLeaderSelection();
         }
     }
 
@@ -161,22 +162,6 @@ public partial class ScenarioWindowViewModel
     private static string WccInitialLeaderIdentity(WccInitialLeaderVm row) =>
         (row.IsLegacyInline ? "inline:" : "nested:") + BuildGeneratedSideSourceIdentity(row.Owner);
 
-    private void RememberWccInitialLeaderSelection(WccInitialLeaderVm? selected,
-        WccScenarioFieldBatchCandidate candidate)
-    {
-        lock (_wccInitialFieldRefreshGate)
-        {
-            ClearPendingWccInitialLeaderSelection();
-            if (selected is null)
-                return;
-            _pendingWccInitialLeaderSelection = owner => SameMappedOwner(selected.Owner, owner, candidate);
-            _pendingWccInitialLeaderPath = candidate.CandidateSource.Path;
-            _pendingWccInitialLeaderHash = candidate.CandidateSource.ContentHash;
-            _pendingWccInitialLeaderAsset = _currentScenarioAsset;
-            _pendingWccInitialLeaderIsInline = selected.IsLegacyInline;
-        }
-    }
-
     private void ClearPendingWccInitialLeaderSelection()
     {
         lock (_wccInitialFieldRefreshGate)
@@ -190,6 +175,9 @@ public partial class ScenarioWindowViewModel
 
     private void SynchronizeWccAuthoredLeaderSelection()
     {
+        // The evaluated rows belong to the saved text. The applied RAW owns
+        // a newer working model whose authored selection can still be edited.
+        if (HasAppliedScenarioRawEdit && SelectedSide?.AuthoredDocument is not null) return;
         ScenarioLeaderVm? authored = null;
         if (SelectedWccInitialLeader is { } selected && SelectedSide?.AuthoredDocument is { } side &&
             SelectedScenario is { } scenario && _pristineLoadedSourceText is { } source &&
@@ -216,6 +204,23 @@ public partial class ScenarioWindowViewModel
 
         if (!ReferenceEquals(SelectedLeader, authored))
             RunUiSync(() => SelectedLeader = authored);
+    }
+
+    private void RememberAuthoredNestedLeaderSelection(ScenarioLeaderVm leader)
+    {
+        if (_sourceHostSession.Scope != WccEditorSessionScope.Project || _hasAuthoredSourceChanges ||
+            _currentScenarioAsset is not { SourcePath: { } path } asset || _pristineLoadedSourceText is not { } text ||
+            asset.RawTextSnapshot != text || SelectedSide?.AuthoredDocument is not { } side ||
+            SelectedScenario?.Document is not { } scenario || !side.NestedLeaderDocuments.Contains(leader.Document) ||
+            leader.Document.Span is not { } span || FindAuthoredSideOpeningOffset(text, scenario, side) is not { } sideOffset ||
+            WccNestedLeaderOpeningOffset(text, sideOffset, span.StartLineIndex) is not { } leaderOffset) return;
+        var hash = WccContentHash.ComputeText(text);
+        _pendingWccInitialLeaderSelection = owner => IsLiteralStaticOpening(owner) && owner.OpeningOrigin is { } opening &&
+            opening.StartOffset == leaderOffset && PathsEqual(opening.Source.Path, path) && opening.Source.ContentHash == hash;
+        _pendingWccInitialLeaderPath = path;
+        _pendingWccInitialLeaderHash = hash;
+        _pendingWccInitialLeaderAsset = asset;
+        _pendingWccInitialLeaderIsInline = false;
     }
 
     private static int? WccNestedLeaderOpeningOffset(string source, int sideOffset, int lineIndex)

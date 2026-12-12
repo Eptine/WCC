@@ -123,6 +123,7 @@ public abstract class AbilitySpecialPresetManagerAdapterBase :
         PresetManagerItemVm selected,
         string rawText)
     {
+        if (selected.ProjectDefinitionMutation is { } edit) { edit(shell, rawText); return; }
         if (selected.LibraryEntityId is not { } entityId)
         {
             shell.Status = "This projected definition has no independently editable source entity.";
@@ -137,6 +138,7 @@ public abstract class AbilitySpecialPresetManagerAdapterBase :
 
     public void Delete(AppShellViewModel shell, PresetManagerItemVm selected)
     {
+        if (selected.ProjectDefinitionMutation is { } edit) { edit(shell, null); return; }
         if (selected.LibraryEntityId is not { } entityId)
             return;
 
@@ -165,6 +167,8 @@ public abstract class AbilitySpecialPresetManagerAdapterBase :
         {
             InternalId = $"macro-{entity.Id}",
             LibraryEntityId = entity.Id,
+            ProjectDefinitionMutation = canEdit && package?.SourceKind == WccPackageSourceKinds.WccProject
+                ? shell.CaptureIndexedDefinitionMutation(entity.Id, ManagedMacroKind, $"macro {name}") : null,
             ValueId = name,
             DisplayName = name,
             SecondaryText = $"{package?.Name ?? "Unknown package"} - {Path.GetFileName(sourceFile?.RelativePath)}",
@@ -204,6 +208,8 @@ public abstract class AbilitySpecialPresetManagerAdapterBase :
         {
             InternalId = $"registry-{RegistryKind}-{definition.PackageRevisionId}-{definition.SourceFileId}-{definition.SourceLine}-{definition.RegistryId}",
             LibraryEntityId = definition.IsMacroGenerated ? null : definition.SourceEntityId,
+            ProjectDefinitionMutation = canEdit && definition.SourceEntityId is { } id
+                ? shell.CaptureIndexedDefinitionMutation(id, ManagedRegistryKind, $"registry definition {definition.RegistryId}") : null,
             ValueId = definition.RegistryId,
             DisplayName = title,
             SecondaryText = $"{definition.PackageName} - {Path.GetFileName(definition.SourcePath)}",

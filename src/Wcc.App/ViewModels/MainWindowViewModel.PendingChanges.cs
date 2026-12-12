@@ -18,7 +18,13 @@ public partial class MainWindowViewModel
         var document = SelectedUnit?.Document;
         var index = SelectedUnit is null ? 0 : Units.IndexOf(SelectedUnit);
         var version = EditVersion;
-        var restored = UnitTypeImporter.ImportAllFromText(baseline);
+        var originalOwners = asset.Documents.Where(item => item.OriginalText == baseline)
+            .ToLookup(item => (item.BlockSpan.StartIndex, item.BlockSpan.EndIndexExclusive));
+        var restored = UnitTypeImporter.ImportAllFromText(baseline).Select(parsed =>
+        {
+            var matches = originalOwners[(parsed.BlockSpan.StartIndex, parsed.BlockSpan.EndIndexExclusive)].Take(2).ToArray();
+            return matches is [var previous] ? RetainUnitIdentity(parsed, previous) : parsed;
+        }).ToArray();
         return () =>
         {
             if (!ReferenceEquals(asset, _currentUnitAsset) || !ReferenceEquals(document, SelectedUnit?.Document) ||

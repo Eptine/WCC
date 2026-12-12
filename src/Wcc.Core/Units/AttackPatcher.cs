@@ -20,6 +20,14 @@ public static class AttackPatcher
         SetInt(b, a.FieldStates, "max_range", a.MaxRange);
         SetInt(b, a.FieldStates, "damage", a.Damage);
         SetInt(b, a.FieldStates, "number", a.Number);
+        foreach (var (key, value) in a.CombatParameterEdits)
+        {
+            if (!AttackSchema.CombatParameters.Contains(key) || !WmlFieldSafetyWriteGuard.CanWrite(a.FieldStates, key))
+                throw new InvalidOperationException($"The attack's {key} value has no writable literal owner.");
+            if (value.Length == 0) WmlNumericFieldSource.Clear(b, key);
+            else if (AttackSchema.IsValidParameter(key, value)) b.SetKnownValue(key, value);
+            else throw new InvalidOperationException($"Enter a number for {key}.");
+        }
         WesnothRegistryIdList.Apply(b, a.FieldStates, "specials_list", a.SpecialIds);
 
         // Container macros stay as-is for now; container-level safety is a later pass.

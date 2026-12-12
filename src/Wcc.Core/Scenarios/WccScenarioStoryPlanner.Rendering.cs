@@ -359,7 +359,7 @@ public static partial class WccScenarioStoryPlanner
         (before == after || WccScenarioFieldValueCodec.IsSupportedLiteralWml(before) && WccScenarioFieldValueCodec.IsSupportedLiteralWml(after) &&
             WccScenarioFieldValueCodec.DecodeLiteral(before.TrimStart()[1..].TrimStart()) == WccScenarioFieldValueCodec.DecodeLiteral(after.TrimStart()[1..].TrimStart()));
     private static bool SupportedStoryLiteral(string key, string? raw) => raw is not null &&
-        (key is "story" or "title" ? WccWmlPlainTextCodec.TryReadLiteral(raw, out _, out _)
+        (key is "story" or "title" ? WccWmlPlainTextCodec.TryReadAuthoringLiteral(raw, out _, out _)
             : WccScenarioFieldValueCodec.IsSupportedLiteralWml(raw));
     private static void ValidateField(string key, string? value)
     {

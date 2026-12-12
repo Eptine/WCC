@@ -18,7 +18,7 @@ public partial class AppShellViewModel
         !_isCurrentProjectMetadataLoadPending && _currentProjectMetadata is not null &&
         CampaignEditor.CurrentProject is { Kind: WccProjectKind.Campaign } &&
         !string.IsNullOrWhiteSpace(_currentProjectMetadataRoot) && ProjectSession.CanWrite &&
-        PathsEqual(ProjectSession.RootPath, _currentProjectMetadataRoot!) && LibrarySnapshot is not null;
+        PathsEqual(ProjectSession.RootPath, _currentProjectMetadataRoot!) && ProjectSourceSnapshot is not null;
 
     public bool CanUnpinCurrentProjectCore => CanChangeProjectCorePin &&
         _currentProjectMetadata?.Compatibility?.CoreRevision is not null;
@@ -37,7 +37,7 @@ public partial class AppShellViewModel
         pin = null;
         if (_activeWesnothInstallation is not { } installation ||
             !WccCompatibilityPolicy.CanCreateFor(installation.CompatibilityTarget) ||
-            LibrarySnapshot is not { } snapshot ||
+            ProjectSourceSnapshot is not { } snapshot ||
             !TryFindActiveCoreRevision(snapshot, out var package, out var revision) || !package.IsAvailable ||
             package.CurrentRevisionId != revision.Id || revision.ContentFingerprint is not { Length: 64 } fingerprint ||
             !fingerprint.All(char.IsAsciiHexDigit)) return false;
@@ -103,13 +103,13 @@ public partial class AppShellViewModel
             return;
         }
         var metadata = _currentProjectMetadata!;
-        var snapshot = LibrarySnapshot;
+        var snapshot = ProjectSourceSnapshot;
         var session = ProjectSession;
         var mainText = CampaignEditor.GetCurrentMainSourceRawWml();
         bool Current() => ReferenceEquals(project, CampaignEditor.CurrentProject) &&
             requestedMainPath == CampaignEditor.CurrentProject?.SourcePath &&
             PathsEqual(_currentProjectMetadataRoot, root) && ReferenceEquals(metadata, _currentProjectMetadata) &&
-            ProjectSession == session && ProjectSession.CanWrite && ReferenceEquals(snapshot, LibrarySnapshot) &&
+            ProjectSession == session && ProjectSession.CanWrite && ReferenceEquals(snapshot, ProjectSourceSnapshot) &&
             !_isCurrentProjectMetadataLoadPending && !HasPendingEditorChanges && !IsLibraryIndexRefreshing &&
             !IsCampaignEntryNavigationBusy && !IsGlobalSaveBusy && !IsPendingNavigationDecision &&
             !CampaignEditor.IsCampaignFieldSaveBusy && !CampaignEditor.IsCampaignSourceLoading &&
@@ -127,8 +127,11 @@ public partial class AppShellViewModel
             await _projectMetadataWriteLock.WaitAsync();
             try
             {
+                if (await CheckOpenPackageFreshnessAsync() is { } change)
+                { Status = change; return; }
                 if (!Current()) throw new InvalidOperationException("The project or editing context changed before its Core setting could be saved.");
-                var updated = await new JsonWccProjectMetadataStore(root).UpdateCoreRevisionPinAsync(
+                var store = await CreateOpenPackageMetadataStoreAsync(root);
+                var updated = await store.UpdateCoreRevisionPinAsync(
                     metadata.ProjectId, originalPin, desiredPin, Current);
                 saved = true;
                 if (!Current())
@@ -137,6 +140,7 @@ public partial class AppShellViewModel
                     return;
                 }
                 ApplyProjectMetadata(root, updated);
+                SavedCampaignProblemsChanged();
                 _readNoticeSession = new();
                 _readNoticeShown = false;
             }

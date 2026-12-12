@@ -235,6 +235,10 @@ public sealed class ScenarioEventProjectionBuilder(
         bool isWesnothPreprocessed)
     {
         if (document is null) throw new ArgumentNullException(nameof(document));
+        // The preview expander can retain definition bodies in its output.
+        // They own no event here and cannot consume a literal editor ordinal.
+        if (!isWesnothPreprocessed && expansion.ExpandedText.Contains("#define", StringComparison.OrdinalIgnoreCase))
+            tree = WmlProjectionTreeParser.ParseAuthored(expansion.ExpandedText);
         var scenario = tree.Roots.FirstOrDefault(x =>
             string.Equals(x.TagName, "scenario", StringComparison.OrdinalIgnoreCase));
         if (scenario is null)
@@ -258,8 +262,8 @@ public sealed class ScenarioEventProjectionBuilder(
         var literalDirectOrdinal = 0;
         foreach (var node in scenario.DescendantsAndSelf().Where(IsEventNode))
         {
-            var amendment = WmlInlineCommentSplitter.Split(node.SourceLines[node.StartLine]).Value.Trim()
-                .StartsWith("[+event", StringComparison.OrdinalIgnoreCase);
+            var opening = WmlInlineCommentSplitter.Split(node.SourceLines[node.StartLine]).Value;
+            var amendment = opening.StartsWith("[+event", StringComparison.OrdinalIgnoreCase);
             var provenance = FindProvenance(node, expansion);
             var sourceKind = isWesnothPreprocessed
                 ? ScenarioEventSourceKind.WesnothPreprocessed
@@ -270,8 +274,9 @@ public sealed class ScenarioEventProjectionBuilder(
             int? authoritativeOrdinal = null;
             WmlLineBlockSpan? authoritativeSpan = null;
             if (!isWesnothPreprocessed &&
-                !amendment &&
+                opening.Equals("[event]", StringComparison.OrdinalIgnoreCase) &&
                 isDirect &&
+                node.HasStandaloneClosingLine &&
                 sourceKind == ScenarioEventSourceKind.Literal)
             {
                 authoritativeOrdinal = literalDirectOrdinal++;

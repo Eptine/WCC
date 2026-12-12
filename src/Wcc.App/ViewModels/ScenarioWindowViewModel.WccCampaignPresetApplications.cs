@@ -43,8 +43,8 @@ public partial class ScenarioWindowViewModel
     private WccCampaignPresetSelectionBinding? CapturePresetSelection(WccCampaignLocalPresetRole role) => _campaignPresetHost?.CaptureCampaignPresetSelection(role);
     private bool HasSavedPreset(WccCampaignLocalPresetRole role) => _campaignPresetHost is { CampaignPresetApplicationProblem: null } host
         && host.AvailableCampaignPresets(role).Count != 0;
-    public bool CanAddWccLeaderFromPreset => !IsScenarioUiLoading && UsesCheckedLeaderAuthoring && CanStageWccLeaderAddition && HasSavedPreset(WccCampaignLocalPresetRole.Leader);
-    public bool CanAddWccSideFromPreset => !IsScenarioUiLoading && CanOpenWccSideManagement && HasSavedPreset(WccCampaignLocalPresetRole.Side);
+    public bool CanAddWccLeaderFromPreset => !IsScenarioUiLoading && UsesCheckedLeaderAuthoring && HasSavedPreset(WccCampaignLocalPresetRole.Leader) && CanStageWccLeaderAddition;
+    public bool CanAddWccSideFromPreset => !IsScenarioUiLoading && HasSavedPreset(WccCampaignLocalPresetRole.Side) && CanOpenWccSideManagement;
 
     public async Task<bool> PickWccLeaderPresetAsync(Func<WccCampaignPresetPickerVm, Task<WccCampaignPresetSelection?>> pick)
     {
@@ -140,16 +140,9 @@ public partial class ScenarioWindowViewModel
         var initialSides = _staticScenarioOwner?.DirectChildren.Where(owner => owner.TagName == "side"
             && !_sideTopologyRemovals.Any(removal => removal.SameOwner(owner))).ToArray() ?? [];
         var initialUnits = initialSides.SelectMany(side => side.DirectChildren.Where(owner => owner.TagName is "leader" or "unit"))
-            .Concat(initialSides.Where(side => WccScenarioFieldValueCodec.DecodeLiteral(side.GetKnownValue("no_leader")) is not ("yes" or "true")
-                && WccScenarioFieldValueCodec.DecodeLiteral(side.GetKnownValue("type")) is { Length: > 0 } type && type != "null"))
+            .Concat(initialSides.Where(HasLegacyInitialLeader))
             .Concat(_staticScenarioOwner?.DirectChildren.Where(owner => owner.TagName == "unit") ?? []);
-        // Pending ID changes are checked on the complete candidate. A pristine ID
-        // cannot give useful early collision feedback for an owner being edited.
-        bool HasPendingIdentity(WmlStaticScalarOwner owner) => _wccInlineDrafts.Any(draft => draft.Route.Key == "id"
-            && (ReferenceEquals(draft.Route.Owner, owner) || draft.Route.Owner.TagName == owner.TagName
-                && draft.Route.Owner.OpeningOrigin is { } left && owner.OpeningOrigin is { } right
-                && SameAuthoredFlagSource(left.Source, right.Source) && left.StartOffset == right.StartOffset && left.Length == right.Length));
-        var existing = initialUnits.Where(owner => !HasPendingIdentity(owner))
+        var existing = initialUnits.Where(owner => !HasPendingInitialIdentityEdit(owner))
             .Select(owner => WccScenarioFieldValueCodec.DecodeLiteral(owner.GetKnownValue("id"))).Where(value => !string.IsNullOrEmpty(value))
             .Concat(_pendingLeaders.Select(leader => leader.Fields.GetValueOrDefault("id")?.Text))
             .Concat(_sideTopologyAdditions.Where(addition => addition.Recipe.Preset?.Payload is not null)
@@ -157,4 +150,16 @@ public partial class ScenarioWindowViewModel
         var clash = ids.FirstOrDefault(id => !string.IsNullOrEmpty(id) && existing.Contains(id));
         return clash is null ? null : "Unit ID '" + clash + "' already exists in this scenario. Choose a distinct Instance unit ID; a Side preset with repeated nested IDs needs another preset or RAW.";
     }
+
+    private static bool HasLegacyInitialLeader(WmlStaticScalarOwner side) =>
+        WccScenarioFieldValueCodec.DecodeLiteral(side.GetKnownValue("no_leader")) is not ("yes" or "true") &&
+        WccScenarioFieldValueCodec.DecodeLiteral(side.GetKnownValue("type")) is { Length: > 0 } type && type != "null";
+
+    // A pending id, or a change that creates or suppresses a legacy leader,
+    // needs the complete candidate to determine which initial unit owns that id.
+    private bool HasPendingInitialIdentityEdit(WmlStaticScalarOwner owner) => _wccInlineDrafts.Any(draft =>
+        (draft.Route.Key == "id" || owner.TagName == "side" && draft.Route.Key is ("type" or "no_leader"))
+        && (ReferenceEquals(draft.Route.Owner, owner) || draft.Route.Owner.TagName == owner.TagName
+            && draft.Route.Owner.OpeningOrigin is { } left && owner.OpeningOrigin is { } right
+            && SameAuthoredFlagSource(left.Source, right.Source) && left.StartOffset == right.StartOffset && left.Length == right.Length));
 }

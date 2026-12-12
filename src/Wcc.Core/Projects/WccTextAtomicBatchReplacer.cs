@@ -12,18 +12,16 @@ internal sealed record WccTextAtomicBatchStagedFile(string SourcePath, WccTextDi
 
 internal sealed class WccBinaryAtomicBatchCreationCandidate
 {
-    private readonly byte[] _bytes;
     public WccBinaryAtomicBatchCreationCandidate(WccTextDiskFileAbsence expectedAbsence, WccBinaryDiskRevision expectedSource)
     {
         ExpectedAbsence = expectedAbsence ?? throw new ArgumentNullException(nameof(expectedAbsence));
         ExpectedSource = expectedSource ?? throw new ArgumentNullException(nameof(expectedSource));
-        _bytes = expectedSource.CopyBytes();
     }
     internal WccTextDiskFileAbsence ExpectedAbsence { get; }
     internal WccBinaryDiskRevision ExpectedSource { get; }
-    internal long CandidateByteLength => _bytes.LongLength;
+    internal long CandidateByteLength => ExpectedSource.RawByteLength;
     internal string CandidateByteSha256 => ExpectedSource.RawByteSha256;
-    internal byte[] CopyBytes() => (byte[])_bytes.Clone();
+    internal byte[] CopyBytes() => ExpectedSource.CopyBytes();
 }
 
 // Disjoint observations keep arbitrary bytes out of the text evaluator/capture path.

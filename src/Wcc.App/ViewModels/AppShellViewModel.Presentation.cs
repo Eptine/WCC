@@ -52,6 +52,7 @@ public partial class AppShellViewModel
         IsCampaignCreationBusy ? Status ?? "Creating campaign..." :
         IsScenarioCreationBusy && !IsGlobalSaveBusy ? Status ?? "Creating scenario..." :
         IsUnitTypeCreationBusy && !IsGlobalSaveBusy ? Status ?? "Creating unit type..." :
+        IsGlobalSaveBusy && _sourceReviewProgress?.CurrentMessage is { } review ? review :
         ScenarioEditor.IsWccInlineSaveProgressVisible ? ScenarioEditor.WccInlineSaveProgressStatus ?? "Saving scenario…" :
         CampaignEditor.IsCampaignFieldSaveBusy ? CampaignEditor.CampaignFieldSaveProgress ?? "Saving campaign…" :
         IsGlobalSaveBusy ? GlobalSaveStatus :
@@ -63,6 +64,7 @@ public partial class AppShellViewModel
         IsLibraryIndexRefreshing ? LibraryIndexStatus ?? "Refreshing library…" : Status ?? "Ready";
     public string ShellStatusDetail => ShellStatusText +
         (IsLibraryIndexRefreshing || string.IsNullOrWhiteSpace(LibraryIndexStatus) ? string.Empty : "\n" + LibraryIndexStatus) +
+        ElapsedTimingsDetail +
         (LastSavePerformance is null ? string.Empty : "\n\n" + LastSavePerformance.Summary);
 
     private void InitializeShellPresentation()
@@ -105,6 +107,8 @@ public partial class AppShellViewModel
         ScenarioEditor.WccStoryDraftChanged += (_, _) => RaiseShellPresentation(refreshPending: true);
         PropertyChanged += (_, args) =>
         {
+            if (Problems.CanViewSource && args.PropertyName is nameof(HasPendingEditorChanges) or nameof(IsShellBusy))
+                Problems.NotifyRawSourceAction();
             if (args.PropertyName == nameof(LibraryIndexStatus))
             {
                 // File progress changes display text, not source or editing eligibility.
@@ -170,6 +174,7 @@ public partial class AppShellViewModel
                 OnPropertyChanged(nameof(IsEditorSourceLoading));
                 OnPropertyChanged(nameof(IsShellBusy));
                 OnPropertyChanged(nameof(CanInteractWithEditors));
+                OnPropertyChanged(nameof(CanCloneProjectSidebarUnit));
                 OnPropertyChanged(nameof(CanPinCurrentProjectToActiveWesnoth));
                 OnPropertyChanged(nameof(CanUnpinCurrentProjectCore));
                 OnPropertyChanged(nameof(EditorContentOpacity));

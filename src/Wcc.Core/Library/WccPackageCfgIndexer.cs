@@ -38,6 +38,7 @@ public sealed class WccPackageCfgIndexer
 {
     private readonly IWccLibraryStore _store;
     private readonly WccCfgFileAnalyzer _analyzer;
+    private readonly WccPackageRevisionId? _rawAnalysisOrigin;
 
     public WccPackageCfgIndexer(
         IWccLibraryStore store,
@@ -47,12 +48,25 @@ public sealed class WccPackageCfgIndexer
         _analyzer = analyzer ?? new WccCfgFileAnalyzer();
     }
 
-    public async Task<WccPackageIndexResult> IndexAsync(
+    private WccPackageCfgIndexer(IWccLibraryStore store, WccCfgFileAnalyzer analyzer, WccPackageRevisionId origin)
+        : this(store, analyzer) => _rawAnalysisOrigin = origin;
+
+    // A per-request immutable wrapper avoids sharing mutable reuse options between
+    // concurrent users of the ordinary indexer. No prior file receives the normal
+    // timestamp shortcut: every new-head file is read/hashed before rebinding.
+    internal WccPackageCfgIndexer WithRawAnalysisReuseFrom(WccPackageRevisionId origin)
+        => new(_store, _analyzer, origin);
+
+    public Task<WccPackageIndexResult> IndexAsync(
         WccLibraryManifest manifest,
         WccPackageRevisionId packageRevisionId,
         string packageRoot,
         IProgress<WccPackageIndexProgress>? progress = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        IndexAsync(manifest, packageRevisionId, packageRoot, progress, cancellationToken, requireComplete: false);
+
+    internal async Task<WccPackageIndexResult> IndexAsync(WccLibraryManifest manifest, WccPackageRevisionId packageRevisionId,
+        string packageRoot, IProgress<WccPackageIndexProgress>? progress, CancellationToken cancellationToken, bool requireComplete)
     {
         if (manifest is null) throw new ArgumentNullException(nameof(manifest));
         if (string.IsNullOrWhiteSpace(packageRoot))
@@ -78,6 +92,15 @@ public sealed class WccPackageCfgIndexer
         var existingByRelativePath = manifest.SourceFiles
             .Where(x => x.PackageRevisionId == packageRevisionId)
             .ToDictionary(x => NormalizeRelativePath(x.RelativePath), StringComparer.Ordinal);
+        var reusableByRelativePath = _rawAnalysisOrigin is { } origin && origin != packageRevisionId &&
+            package.SourceKind == WccPackageSourceKinds.WesnothAddon &&
+            package.StorageMode == WccPackageStorageMode.ExternalReadOnly && package.IsAvailable &&
+            WccPackagePlanEditor.LocationsEqual(package.SourceLocation, fullRoot) &&
+            manifest.PackageRevisions.SingleOrDefault(revision => revision.Id == origin) is { } prior && prior.PackageId == package.Id
+                ? manifest.SourceFiles.Where(file => file.PackageRevisionId == origin)
+                    .GroupBy(file => NormalizeRelativePath(file.RelativePath), StringComparer.Ordinal)
+                    .Where(group => group.Count() == 1).ToDictionary(group => group.Key, group => group.Single(), StringComparer.Ordinal)
+                : new Dictionary<string, WccSourceFileRecord>(StringComparer.Ordinal);
 
         var indexedFiles = new List<WccSourceFileRecord>(discoveredFiles.Count);
         var analyses = new List<WccFileAnalysis>(discoveredFiles.Count);
@@ -114,7 +137,7 @@ public sealed class WccPackageCfgIndexer
                     existingFile.Length == info.Length &&
                     existingFile.LastWriteTimeUtc == lastWriteTimeUtc)
                 {
-                    analysis = await _store
+                    analysis ??= await _store
                         .LoadFileAnalysisAsync(existingFile.Id, cancellationToken)
                         .ConfigureAwait(false);
 
@@ -137,6 +160,7 @@ public sealed class WccPackageCfgIndexer
                 var text = isMusic ? null : await File.ReadAllTextAsync(path, cancellationToken).ConfigureAwait(false);
                 var contentHash = isMusic ? await WccContentHash.ComputeFileAsync(path, cancellationToken).ConfigureAwait(false)
                     : WccContentHash.ComputeText(text!);
+                reusableByRelativePath.TryGetValue(relativePath, out var previousFile);
 
                 sourceFile = new WccSourceFileRecord
                 {
@@ -150,24 +174,65 @@ public sealed class WccPackageCfgIndexer
                     Length = info.Length,
                     LastWriteTimeUtc = lastWriteTimeUtc,
                     StoragePath = path,
-                    LicenseOverride = existingFile?.LicenseOverride
+                    LicenseOverride = existingFile?.LicenseOverride ??
+                        (previousFile is not null && WccPackagePlanEditor.LocationsEqual(previousFile.StoragePath, path)
+                            ? CopySourceLicense(previousFile.LicenseOverride) : null)
                 };
 
                 if (existingFile is not null &&
                     string.Equals(existingFile.ContentHash, contentHash, StringComparison.OrdinalIgnoreCase))
                 {
-                    analysis = await _store
+                    analysis ??= await _store
                         .LoadFileAnalysisAsync(existingFile.Id, cancellationToken)
                         .ConfigureAwait(false);
+                }
+
+                if (analysis is null && existingFile is null && reusableByRelativePath.TryGetValue(relativePath, out var previous) &&
+                    WccPackagePlanEditor.LocationsEqual(previous.StoragePath, path) && previous.FileType == sourceFile.FileType &&
+                    string.Equals(previous.ContentHash, contentHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    // This optional cache path must never turn a healthy source
+                    // into an index failure. Missing/old/malformed prior shards
+                    // use the ordinary analyzer; cancellation remains observable.
+                    try
+                    {
+                        var raw = await _store.LoadFileAnalysisAsync(previous.Id, cancellationToken).ConfigureAwait(false);
+                        analysis = raw is null ? null : WccFileAnalysisRebinder.TryRebind(previous, raw, sourceFile);
+                    }
+                    catch (Exception failure) when (failure is not OperationCanceledException)
+                    {
+                        analysis = null;
+                    }
+                    if (analysis is not null)
+                    {
+                        await _store.SaveFileAnalysisAsync(analysis, cancellationToken).ConfigureAwait(false);
+                        Wcc.Core.Instrumentation.WccResolverPerformance.Count("library.index.raw-analysis-rebounds");
+                    }
                 }
 
                 if (analysis is null ||
                     analysis.FormatVersion != WccLibraryFormat.CurrentFileAnalysisVersion ||
                     !string.Equals(analysis.ContentHash, contentHash, StringComparison.OrdinalIgnoreCase))
                 {
-                    analysis = isMusic ? new WccFileAnalysis { SourceFileId = sourceFile.Id, ContentHash = contentHash }
+                    var disk = _store as JsonWccLibraryStore;
+                    var active = analysis;
+                    if (active is null && existingFile is not null && disk is not null)
+                        active = await disk.LoadFileAnalysisAsync(existingFile.Id, cancellationToken).ConfigureAwait(false);
+                    var previousAnalysis = active;
+                    if (previousAnalysis is null && existingFile is not null && disk is not null)
+                        previousAnalysis = await disk.FindRelocatedAnalysisAsync(sourceFile, cancellationToken).ConfigureAwait(false);
+                    var fresh = isMusic ? new WccFileAnalysis { SourceFileId = sourceFile.Id, ContentHash = contentHash }
                         : _analyzer.Analyze(sourceFile, text!);
-                    await _store.SaveFileAnalysisAsync(analysis, cancellationToken).ConfigureAwait(false);
+                    analysis = WccLibraryAnalysisUpgrade.PreserveIdentities(previousAnalysis, fresh);
+                    if (disk is not null && previousAnalysis is not null &&
+                        (active is null || active.FormatVersion < WccLibraryFormat.CurrentFileAnalysisVersion))
+                    {
+                        var published = await disk.PublishUpgradeAsync(analysis, active, cancellationToken).ConfigureAwait(false);
+                        if (published?.FormatVersion != WccLibraryFormat.CurrentFileAnalysisVersion || published.ContentHash != contentHash)
+                            throw new IOException($"The Library analysis changed during the upgrade of '{relativePath}'.");
+                        analysis = published;
+                    }
+                    else await _store.SaveFileAnalysisAsync(analysis, cancellationToken).ConfigureAwait(false);
                     analyzedFiles++;
                 }
                 else
@@ -218,6 +283,9 @@ public sealed class WccPackageCfgIndexer
             changeSet.RemovedSourceFileIds.Add(removed.Id);
         }
 
+        if (requireComplete && diagnostics.Count != 0)
+            throw new IOException(diagnostics[0].Message);
+
         // Do not publish a fingerprint for a partial/failed refresh. In that case the
         // revision continues to describe its last completely indexed state.
         var packageFingerprint = diagnostics.Count == 0
@@ -264,6 +332,13 @@ public sealed class WccPackageCfgIndexer
 
     private static string NormalizeRelativePath(string path)
         => path.Replace('\\', '/').TrimStart('/');
+
+    private static WccLicenseInfo? CopySourceLicense(WccLicenseInfo? license) => license is null ? null : new()
+    {
+        Status = license.Status, CodeLicense = license.CodeLicense, DefaultAssetLicense = license.DefaultAssetLicense,
+        SourceUrl = license.SourceUrl, Author = license.Author, Attribution = license.Attribution,
+        NoticeFilePaths = license.NoticeFilePaths.ToList()
+    };
 
     internal static bool IsIndexedSourceFile(string root, string path) =>
         string.Equals(Path.GetExtension(path), ".cfg", StringComparison.OrdinalIgnoreCase) || IsMusicResource(root, path);

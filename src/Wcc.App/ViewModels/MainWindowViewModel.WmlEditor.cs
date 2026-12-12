@@ -60,9 +60,9 @@ public partial class MainWindowViewModel
         ArgumentNullException.ThrowIfNull(apply);
         return edited =>
         {
+            if (string.Equals(initialText, edited, StringComparison.Ordinal)) return;
             if (!isCurrent())
             {
-                if (string.Equals(initialText, edited, StringComparison.Ordinal)) return;
                 throw new InvalidOperationException(
                     "The unit source or editing context changed. Reopen its RAW editor.");
             }

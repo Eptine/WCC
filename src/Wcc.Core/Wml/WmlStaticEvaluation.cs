@@ -1,3 +1,4 @@
+using Wcc.Core.Instrumentation;
 using Wcc.Core.Library;
 
 namespace Wcc.Core.Wml;
@@ -47,7 +48,11 @@ public sealed record WmlStaticOutputSegment(
     int OutputOffset,
     string Text,
     WmlStaticSourceRange Origin,
-    IReadOnlyList<WmlStaticExpansionFrame> ExpansionStack);
+    IReadOnlyList<WmlStaticExpansionFrame> ExpansionStack)
+{
+    // Exact residual bytes of a failed expansion whose body never ran.
+    internal WmlStaticSourceRange? LocalInvocationResidual { get; init; }
+}
 
 public enum WmlStaticTruth { Unknown, False, True }
 
@@ -59,7 +64,11 @@ public sealed record WmlStaticIncludeResolution(
     WmlStaticTruth Exists,
     IReadOnlyList<WmlStaticSource> Sources,
     string MembershipIdentity,
-    string? Diagnostic = null);
+    string? Diagnostic = null)
+{
+    /// <summary>An unmounted add-on is absent in the editor session. The user's installed namespace was not captured.</summary>
+    internal bool IsSessionOnlyAbsence { get; init; }
+}
 
 public interface IWmlStaticIncludeResolver
 {
@@ -69,7 +78,14 @@ public interface IWmlStaticIncludeResolver
 public sealed record WmlStaticIncludeTrace(
     string IncludePath,
     IReadOnlyList<WmlStaticSourceRange> InvocationOrigins,
-    WmlStaticIncludeResolution Resolution);
+    WmlStaticIncludeResolution Resolution)
+{
+    // Only evaluator-originated calls distinguish existence from content lookup.
+    internal bool? ExistenceOnly { get; init; }
+    // Sizes of the fully expanded members of a directory invoked directly by
+    // the entry source. A zero size is a real member that emitted no text.
+    internal IReadOnlyList<int>? DirectMemberOutputLengths { get; init; }
+}
 
 public enum WmlStaticInvocationOutcome
 {
@@ -107,16 +123,24 @@ public sealed record WmlStaticInvocationTrace(
     WmlStaticSourceRange? Definition,
     WmlStaticInvocationOutcome Outcome)
 {
+    // Only requested physical uses retain their completed, contextual expansion in a binding query.
+    internal string? SelectedExpansion { get; init; }
     /// <summary>Exact caller frames also retain the ancestry of nested silent invocations.</summary>
     public IReadOnlyList<WmlStaticExpansionFrame> ExpansionStack { get; init; } = [];
     /// <summary>Null without a supported active declaration; ComputedExtra retains counts without proving the expanded name.</summary>
     public WmlStaticArgumentBindingFailure? ArgumentBindingFailure { get; init; }
+    /// <summary>The active literal macro name and its file fallback were both absent from a closed captured environment.</summary>
+    public bool HasProvenMissingProvider { get; init; }
+    /// <summary>A previously known definition was lost at this earlier diagnostic in the same evaluation.</summary>
+    public int? DefinitionFailureDiagnosticIndex { get; init; }
 }
 
-public enum WmlStaticDiagnosticKind { General, Deprecation }
+public enum WmlStaticDiagnosticKind { General, Deprecation, InvocationFailure, UnresolvedOwnership }
 
 public sealed record WmlStaticDiagnostic(string Message, WmlStaticSourceRange? Origin = null)
 {
+    /// <summary>Reached a rejected invocation without changing the subsequent captured definition environment.</summary>
+    public bool IsLocalInvocationFailure { get; internal init; }
     /// <summary>
     /// True for unresolved evaluation or a fatal directive. Supported warning
     /// and deprecation messages remain visible without making output incomplete.
@@ -124,6 +148,10 @@ public sealed record WmlStaticDiagnostic(string Message, WmlStaticSourceRange? O
     /// </summary>
     public bool IsBlocking { get; init; } = true;
     public WmlStaticDiagnosticKind Kind { get; init; }
+    /// <summary>This finding caused known definition/symbol facts to become unavailable; diagnostic evidence only.</summary>
+    public bool InvalidatesDefinitionEnvironment { get; init; }
+    /// <summary>Only set when this finding uses a named fact lost at an earlier diagnostic in this evaluation.</summary>
+    public int? DefinitionFailureDiagnosticIndex { get; init; }
     /// <summary>The exact reached macro chain for supported directives; no inferred lexical callers.</summary>
     public IReadOnlyList<WmlStaticExpansionFrame> ExpansionStack { get; init; } = [];
 }
@@ -155,7 +183,10 @@ public sealed record WmlStaticEvaluationRequest(
     IReadOnlyList<string>? KnownUndefinedSymbols = null,
     bool IsInitialEnvironmentComplete = false,
     IWmlStaticIncludeResolver? IncludeResolver = null,
-    WmlStaticEvaluationLimits? Limits = null);
+    WmlStaticEvaluationLimits? Limits = null)
+{
+    internal WmlStaticDefinitionSiteQuery? DefinitionSiteQuery { get; init; }
+}
 
 /// <summary>Immutable run inputs for compatible read-only reuse. The resolver is
 /// weak so retaining an evaluation cannot retain its captured namespace/resource graph.</summary>
@@ -169,17 +200,84 @@ internal sealed class WmlStaticSourceInputs
         PreludeSources = Array.AsReadOnly((request.PreludeSources ?? []).ToArray());
         KnownUndefinedSymbols = Array.AsReadOnly((request.KnownUndefinedSymbols ?? []).ToArray());
         IsInitialEnvironmentComplete = request.IsInitialEnvironmentComplete;
+        Limits = request.Limits;
     }
 
     internal IReadOnlyList<WmlStaticSource> PreludeSources { get; }
     internal IReadOnlyList<string> KnownUndefinedSymbols { get; }
     internal bool IsInitialEnvironmentComplete { get; }
+    internal WmlStaticEvaluationLimits? Limits { get; }
     internal bool UsesResolver(IWmlStaticIncludeResolver resolver) =>
         _resolver is not null && _resolver.TryGetTarget(out var actual) && ReferenceEquals(actual, resolver);
 }
 
 public sealed class WmlStaticEvaluationResult
 {
+    /// <summary>Every blocking preprocessor diagnostic is confined to an identified failed call. Expanded
+    /// structure and the affected field still require their own checks. Never authorizes persistence.</summary>
+    public bool HasOnlyLocalInvocationFailures { get; internal init; }
+    private object? _segmentOrderGate;
+    private int _segmentEndOrder;
+    private object? _textDomainGate;
+    private WmlTextDomainIndex? _textDomains;
+
+    /// <summary>Finds the lexical translation domain in this exact expanded output.
+    /// Retains only changes of domain. Each masked or re-evaluated result has its own offsets.</summary>
+    public string? GetTextDomainBeforeOffset(int offset, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (offset < 0 || offset > Text.Length) return null;
+        var index = Volatile.Read(ref _textDomains);
+        if (index is null)
+        {
+            lock (LazyInitializer.EnsureInitialized(ref _textDomainGate))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (_textDomains is null)
+                {
+                    var structure = WmlAuthoredStructureScanner.Scan(Text, cancellationToken);
+                    index = WmlTextDomainIndex.Create(Text, structure, Text.Length, cancellationToken);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    Volatile.Write(ref _textDomains, index);
+                    WccResolverPerformance.Count("evaluation.text-domain-index");
+                }
+                else index = _textDomains;
+            }
+        }
+        return index.BeforeOffset(offset);
+    }
+
+    // FirstSegment is a binary search on segment ends. A cursor can give the
+    // same answer for overlapping or empty mappings as long as those ends
+    // are ordered. Publicly constructed results need not have this property.
+    internal bool HasOrderedSegmentEnds(CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var known = Volatile.Read(ref _segmentEndOrder);
+        if (known != 0) return known > 0;
+        lock (LazyInitializer.EnsureInitialized(ref _segmentOrderGate))
+        {
+            if (_segmentEndOrder != 0) return _segmentEndOrder > 0;
+            var previous = 0;
+            var order = 1;
+            for (var index = 0; index < Segments.Count; index++)
+            {
+                if ((index & 1023) == 0) token.ThrowIfCancellationRequested();
+                var segment = Segments[index];
+                if (segment.Text is null || segment.OutputOffset < 0 ||
+                    segment.OutputOffset > int.MaxValue - segment.Text.Length)
+                { order = -1; break; }
+                var end = segment.OutputOffset + segment.Text.Length;
+                if (end < previous) { order = -1; break; }
+                previous = end;
+            }
+            token.ThrowIfCancellationRequested();
+            Volatile.Write(ref _segmentEndOrder, order);
+            WccResolverPerformance.Count("projection.mapping-order-check", detail: order > 0 ? "ordered" : "fallback");
+            return order > 0;
+        }
+    }
+
     public WmlStaticEvaluationResult(
         string text,
         IEnumerable<WmlStaticOutputSegment> segments,
@@ -237,6 +335,7 @@ public sealed class WmlStaticEvaluationResult
         SourceContext = original.SourceContext;
         SourceEntry = original.SourceEntry;
         SourceInputs = original.SourceInputs;
+        InitialSymbolsUntouched = original.InitialSymbolsUntouched;
         // The previous masked-result constructor supplied no invocation traces.
         Invocations = Array.AsReadOnly(Array.Empty<WmlStaticInvocationTrace>());
     }
@@ -245,6 +344,42 @@ public sealed class WmlStaticEvaluationResult
         WmlStaticEvaluationResult original, bool retainInvocationEvidence) : this(text, frozenSegments, original)
     {
         if (retainInvocationEvidence) Invocations = original.Invocations;
+    }
+
+    // Only the writer's unchanged-input proof can use existing frozen output.
+    // The candidate resolver supplies new include receipts even on an untouched branch.
+    internal WmlStaticEvaluationResult(WmlStaticEvaluationResult unchanged, WmlStaticEvaluationRequest candidate,
+        IReadOnlyList<WmlStaticIncludeTrace> candidateIncludes, WmlStaticEvaluationResult? candidateOriginal)
+    {
+        Text = unchanged.Text;
+        Segments = unchanged.Segments;
+        Sources = unchanged.Sources;
+        Diagnostics = unchanged.Diagnostics;
+        Invocations = unchanged.Invocations;
+        IsComplete = unchanged.IsComplete;
+        OutputLimitExceeded = unchanged.OutputLimitExceeded;
+        Includes = candidateIncludes;
+        SourceEntry = candidate.EntrySource;
+        SourceContext = candidate.Context;
+        SourceInputs = candidateOriginal?.SourceInputs ?? new(candidate);
+        InitialSymbolsUntouched = unchanged.InitialSymbolsUntouched;
+        MaskedOriginalEvaluation = candidateOriginal;
+    }
+
+    internal WmlStaticEvaluationResult(string text, WmlStaticEvaluationRequest fresh,
+        WmlStaticOutputSegment[] segments, WmlStaticSource[] sources, WmlStaticIncludeTrace[] includes,
+        WmlStaticInvocationTrace[] invocations, WmlStaticDiagnostic[] diagnostics)
+    {
+        Text = text;
+        Segments = Array.AsReadOnly(segments);
+        Sources = Array.AsReadOnly(sources);
+        Includes = Array.AsReadOnly(includes);
+        Invocations = Array.AsReadOnly(invocations);
+        Diagnostics = Array.AsReadOnly(diagnostics);
+        SourceEntry = fresh.EntrySource;
+        SourceContext = fresh.Context;
+        SourceInputs = new(fresh);
+        IsComplete = true;
     }
 
     /// <summary>Reviewer-only selected-menu view. Unlike a final authorized-footprint
@@ -270,10 +405,20 @@ public sealed class WmlStaticEvaluationResult
         for (var index = 0; index < segments.Length; index++)
         {
             var original = Segments[index];
-            segments[index] = original with
+            var start = original.OutputOffset;
+            var length = original.Text.Length;
+            // Preserve the legacy Substring exception for malformed public
+            // input mappings. Only an in-bounds equal slice can share a record.
+            if ((uint)start > (uint)maskedText.Length || length > maskedText.Length - start)
             {
-                Text = maskedText.Substring(original.OutputOffset, original.Text.Length)
-            };
+                segments[index] = original with { Text = maskedText.Substring(start, length) };
+                continue;
+            }
+            // These records and their nested mapping/frame evidence were frozen
+            // by this exact result. Changed slices still get dedicated records;
+            // an unchanged result.Text alone cannot certify segment consistency.
+            segments[index] = maskedText.AsSpan(start, length).SequenceEqual(original.Text)
+                ? original : original with { Text = maskedText.Substring(start, length) };
         }
         return new(maskedText, Array.AsReadOnly(segments), this);
     }
@@ -292,6 +437,12 @@ public sealed class WmlStaticEvaluationResult
     internal WmlStaticSource? SourceEntry { get; init; }
     /// <summary>Immutable prelude/environment inputs with only a weak resolver receipt.</summary>
     internal WmlStaticSourceInputs? SourceInputs { get; init; }
+    // Only an actual evaluation can attest that no active #define or #undef touched
+    // a symbol from its initial context, including its known-undefined difficulties.
+    internal bool InitialSymbolsUntouched { get; init; }
+    internal WmlStaticDefinitionSites? DefinitionSites { get; init; }
+    internal bool HasActiveDefinitionAt(WmlStaticSourceRange site, string name, WmlStaticSourceRange expectedDefinition) =>
+        IsComplete && site.Source.IsAuthored && DefinitionSites?.Matches(site, name, expectedDefinition) == true;
     /// <summary>A retained-output buffer reached its limit. Other evaluation failures do not set this flag.</summary>
     public bool OutputLimitExceeded { get; internal init; }
     /// <summary>Direct provenance for an internal equal-length mapping-preserving view; never a Save ticket.</summary>

@@ -123,6 +123,7 @@ public sealed record WmlCheckInvocationAnalysis(WmlCheckDiagnostic? MalformedInv
 
     private static string? DirectiveName(string text, WmlEditorToken token)
     {
+        if (token.CanonicalDirectiveName is { } canonical) return canonical;
         var start = token.StartOffset + 1;
         var end = start;
         while (end < token.StartOffset + token.Length && char.IsAsciiLetter(text[end])) end++;

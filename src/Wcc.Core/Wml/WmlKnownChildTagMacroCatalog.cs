@@ -24,10 +24,8 @@ public static class WmlKnownChildTagMacroCatalog
     public static bool IsKnownChildTagOnlyInvocation(WmlTopLevelUnsafeLine line)
     {
         if (line.Kind != WmlTopLevelCodeKind.MacroInvocation ||
-            !WmlMacroInvocationParser.TryParseLeadingInvocation(
-                line.RawLine,
-                out var invocation,
-                out _))
+            !WmlMacroInvocationParser.TryParseWholeInvocation(
+                WmlInlineCommentSplitter.Split(line.RawLine).Value, out var invocation))
         {
             return false;
         }

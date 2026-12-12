@@ -19,7 +19,7 @@ public sealed record UnitAnimationDisplayLabel(
 /// </summary>
 public static class UnitAnimationDisplayLabelBuilder
 {
-    private static readonly string[] AllDirections = ["n", "ne", "se", "s", "sw", "nw"];
+    public static IReadOnlyList<string> AllDirections { get; } = Array.AsReadOnly<string>(["n", "ne", "se", "s", "sw", "nw"]);
 
     public static string Build(
         UnitAnimationDocument document,
@@ -35,14 +35,15 @@ public static class UnitAnimationDisplayLabelBuilder
 
         var animation = ReadPreviewDocument(document, macroExpansion);
         var prefix = ReadTypePrefix(animation.TagName);
-        var name = BuildName(animation);
-        var directions = ReadRestrictedDirections(animation.EditableBlock);
+        var displayName = UnitAnimationGeneralSettings.ReadLabel(document.EditableBlock);
+        var name = displayName.Length > 0 ? displayName : BuildName(animation);
+        var directions = GetPreviewDirections(animation);
         var directionSuffix = string.Empty;
         if (directions.Count is > 0 and < 6)
         {
             directionSuffix = string.Join(
                 ",",
-                AllDirections.Where(directions.Contains).Select(x => x.ToUpperInvariant()));
+                directions.Select(x => x.ToUpperInvariant()));
         }
 
         return new UnitAnimationDisplayLabel(prefix, name, directionSuffix);
@@ -148,6 +149,12 @@ public static class UnitAnimationDisplayLabelBuilder
         return name ?? range;
     }
 
+    public static IReadOnlyList<string> GetPreviewDirections(UnitAnimationDocument document)
+    {
+        var covered = ReadRestrictedDirections(document.EditableBlock);
+        return covered.Count is > 0 and < 6 ? AllDirections.Where(covered.Contains).ToArray() : AllDirections;
+    }
+
     private static HashSet<string> ReadRestrictedDirections(WmlEditableBlock animation)
     {
         var direct = ReadDirectScalar(animation, "direction");
@@ -155,7 +162,10 @@ public static class UnitAnimationDisplayLabelBuilder
             return ParseDirections(direct);
 
         var directions = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var foundDirectionalBranch = false;
+        // A common frame still plays when a directional supplement is absent.
+        if (UnitAnimationPreviewTimelineBuilder.ReadDirectChildTagNames(animation).Any(tag =>
+                tag.Equals("frame", StringComparison.OrdinalIgnoreCase) || tag.EndsWith("_frame", StringComparison.OrdinalIgnoreCase)))
+            return directions;
         foreach (var branch in ReadDirectChildren(animation, "if", "else"))
         {
             var branchBlock = WmlEditableBlockParser.Parse(
@@ -164,13 +174,13 @@ public static class UnitAnimationDisplayLabelBuilder
             var rawDirection = branchBlock.Known.GetValueOrDefault("direction")?.Value;
             if (!string.IsNullOrWhiteSpace(rawDirection))
             {
-                foundDirectionalBranch = true;
-                directions.UnionWith(ParseDirections(rawDirection));
+                var branchDirections = ParseDirections(rawDirection);
+                if (branchDirections.Count == 0) return new(StringComparer.OrdinalIgnoreCase);
+                directions.UnionWith(branchDirections);
                 continue;
             }
 
-            if (foundDirectionalBranch && string.Equals(branch.TagName, "else", StringComparison.OrdinalIgnoreCase))
-                return new HashSet<string>(AllDirections, StringComparer.OrdinalIgnoreCase);
+            return new(StringComparer.OrdinalIgnoreCase);
         }
 
         return directions;
@@ -187,8 +197,9 @@ public static class UnitAnimationDisplayLabelBuilder
                      ',',
                      StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
-            if (AllDirections.Contains(value, StringComparer.OrdinalIgnoreCase))
-                result.Add(value);
+            if (!AllDirections.Contains(value, StringComparer.OrdinalIgnoreCase))
+                return new(StringComparer.OrdinalIgnoreCase);
+            result.Add(value);
         }
 
         return result;

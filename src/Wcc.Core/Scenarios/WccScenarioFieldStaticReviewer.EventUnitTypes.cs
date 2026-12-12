@@ -29,7 +29,8 @@ internal static partial class WccScenarioFieldStaticReviewer
     }
     private static void ValidateRequestedEventUnitTypes(IReadOnlyList<WccProjectSourceEditRequest> requests,
         WmlEvaluationContext context, WccScenarioFieldSourceChange change, WccStaticSourceCaptureResult capture,
-        WmlStaticSingleplayerEnvironment environment, WmlCampaignEvaluationPlan? plan, CancellationToken cancellationToken)
+        WmlStaticSingleplayerEnvironment environment, WmlCampaignEvaluationPlan? plan, CancellationToken cancellationToken,
+        WccSourceSaveDiagnosticCollector? diagnostics, bool requiresFullRegistryProjection)
     {
         if (context.CampaignDefine is null) return;
         var graphs = RequestedEventGraphs(requests, preset => BindProposedPreset(preset, change).Payload).Where(graph => graph.Actions.Any(action => action.Kind == WccScenarioEventActionKind.SpawnUnit)).ToArray();
@@ -41,10 +42,10 @@ internal static partial class WccScenarioFieldStaticReviewer
             .Select(action => action.Unit ?? throw new InvalidOperationException("A Spawn Unit action lost its requested unit payload."))
             .ToArray();
         if (units.Length == 0) return;
-        var types = units.Select(unit => ProposedUnitValue(unit, "type", change)
-                ?? throw new InvalidOperationException("A Spawn Unit action needs one literal registered unit type."))
-            .Distinct(StringComparer.Ordinal).ToArray();
-        ValidateRequestedUnitTypes(types, context, change, capture, environment, cancellationToken, plan,
-            units.Select(unit => (Spec: unit, Entry: (WccScenarioUnitInstanceEntry?)null)).ToArray());
+        var types = units.Select(unit => (ProposedUnitValue(unit, "type", change)
+            ?? throw new InvalidOperationException("A Spawn Unit action needs one literal registered unit type."),
+            ProposedUnitValue(unit, "gender", change))).ToArray();
+        using var registryTiming = diagnostics?.Measure(WccSourceSavePhase.UnitRegistryValidation);
+        ValidateRequestedUnitTypes(types, context, change, capture, environment, cancellationToken, plan, diagnostics, requiresFullRegistryProjection);
     }
 }

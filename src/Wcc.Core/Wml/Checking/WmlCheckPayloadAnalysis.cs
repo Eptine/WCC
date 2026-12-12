@@ -126,11 +126,15 @@ public sealed record WmlCheckPayloadAnalysis(bool HasOpenQuotedPayload, bool Has
                 var token = document.Analysis.Tokens[tokenIndex++];
                 if (token.Kind != WmlEditorTokenKind.Directive &&
                     !(token.Kind == WmlEditorTokenKind.Comment && argumentDepth > 0)) continue;
-                var payload = text.AsSpan(token.StartOffset + 1, Math.Max(0, token.Length - 1));
-                var end = 0;
-                while (end < payload.Length && char.IsAsciiLetter(payload[end])) end++;
-                if (end < payload.Length && !char.IsWhiteSpace(payload[end])) continue;
-                var name = payload[..end].ToString();
+                var name = token.CanonicalDirectiveName;
+                if (name is null)
+                {
+                    var payload = text.AsSpan(token.StartOffset + 1, Math.Max(0, token.Length - 1));
+                    var end = 0;
+                    while (end < payload.Length && char.IsAsciiLetter(payload[end])) end++;
+                    if (end < payload.Length && !char.IsWhiteSpace(payload[end])) continue;
+                    name = payload[..end].ToString();
+                }
                 if (name == "define") definitionDepth++;
                 else if (name == "enddef") { definitionDepth = Math.Max(0, definitionDepth - 1); argumentDepth = 0; }
                 else if (name == "arg") argumentDepth++;

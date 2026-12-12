@@ -22,9 +22,18 @@ public sealed record CampaignDifficultyVm(string Label, string Define, bool IsDe
 public sealed class CampaignMainRawEditDraft
 {
     internal CampaignMainRawEditDraft(WccProject project, CampaignDocument document, string sourcePath,
-        string sourceText, long generation, int start, int length)
+        string sourceText, long generation, int start, int length, CampaignSourceEntry? entry = null,
+        WccCampaignLocalPresetEntry? preset = null)
     { Project = project; Document = document; SourcePath = sourcePath; SourceText = sourceText;
-        Generation = generation; Start = start; Length = length; }
+        Generation = generation; Start = start; Length = length; _entry = entry; _preset = preset; }
+    private readonly CampaignSourceEntry? _entry;
+    private readonly WccCampaignLocalPresetEntry? _preset;
+    internal WccAppliedCampaignRawEdit AppliedEdit(WmlStaticSource before, string replacement)
+    {
+        return _entry is not null ? WccAppliedCampaignRawEdit.ForEntry(before, _entry, replacement) :
+            _preset is not null ? WccAppliedCampaignRawEdit.ForPreset(before, _preset, replacement) :
+            WccAppliedCampaignRawEdit.ForWholeFile(before, replacement);
+    }
     internal WccProject Project { get; }
     internal CampaignDocument Document { get; }
     internal string SourceText { get; }
@@ -56,7 +65,7 @@ public partial class CampaignWindowViewModel
     public bool CanEditCampaignMainRaw => _project?.Campaign is not null && !RequiresSelectedCampaignAdapter && !IsReadOnly &&
         _campaignFieldConfiguration?.Session.CanWrite == true &&
         _campaignFieldConfiguration.Session.Scope == global::Wcc.App.ViewModels.Wcc.WccEditorSessionScope.Project &&
-        !HasCampaignSourceDrafts && !IsCampaignFieldSaveBusy && _campaignFieldSession.Recovery is null &&
+        !HasCampaignSourceDrafts && !IsCampaignFieldSaveBusy && !_collectedSaveRecoveryPending &&
         !string.IsNullOrWhiteSpace(_project?.SourcePath) && IsPathInsideCampaignRoot(_project.SourcePath);
     public string CampaignSourceGuidance => HasCampaignSourceDrafts || IsCampaignFieldSaveBusy
         ? "Save or discard campaign field drafts before changing source code. Source remains available for inspection."
@@ -170,13 +179,17 @@ public partial class CampaignWindowViewModel
                 entry.StartOffset < 0 || entry.EndOffsetExclusive > main.SourceText.Length || entry.EndOffsetExclusive < entry.StartOffset ||
                 main.SourceText[entry.StartOffset..entry.EndOffsetExclusive] != entry.Text) return null;
             return new(main.Project, main.Document, main.SourcePath, main.SourceText, main.Generation, entry.StartOffset,
-                entry.EndOffsetExclusive - entry.StartOffset);
+                entry.EndOffsetExclusive - entry.StartOffset, entry: entry);
         }
     }
-    public string? ValidateCampaignMainRawEdit(CampaignMainRawEditDraft draft, string text)
+    public string? ValidateCampaignMainRawEdit(CampaignMainRawEditDraft draft, string text) =>
+        ValidateCampaignMainRawEdit(draft, text, out _);
+
+    private string? ValidateCampaignMainRawEdit(CampaignMainRawEditDraft draft, string text, out CampaignDocument? document)
     {
         lock (_campaignFieldGate)
         {
+            document = null;
             if (!IsCurrentCampaignMainRawDraft(draft)) return "The source or editing context changed. Reopen Main file RAW.";
             var candidate = draft.Candidate(text);
             var validation = WmlSingleBlockValidator.ValidateSourceStructure(candidate);
@@ -186,7 +199,7 @@ public partial class CampaignWindowViewModel
                 var before = WmlBlockScanner.FindTopLevelBlockSpans(draft.SourceText).Count(span => span.TagName.Equals("campaign", StringComparison.OrdinalIgnoreCase));
                 var after = WmlBlockScanner.FindTopLevelBlockSpans(candidate).Count(span => span.TagName.Equals("campaign", StringComparison.OrdinalIgnoreCase));
                 if (before != after) return "The RAW change must preserve the main file's campaign blocks.";
-                CampaignImporter.ImportFromText(candidate, draft.SourcePath);
+                document = CampaignImporter.ImportFromText(candidate, draft.SourcePath);
             }
             catch (Exception exception) when (exception is InvalidOperationException or ArgumentException)
             { return "The edited main file could not be imported: " + exception.Message; }
@@ -197,12 +210,15 @@ public partial class CampaignWindowViewModel
     {
         lock (_campaignFieldGate)
         {
-            if (ValidateCampaignMainRawEdit(draft, text) is { } problem) { Status = problem; return false; }
+            if (ValidateCampaignMainRawEdit(draft, text, out var document) is { } problem) { Status = problem; return false; }
             if (text == draft.Text) return true;
-            var document = CampaignImporter.ImportFromText(draft.Candidate(text), draft.SourcePath);
             SourceChanging?.Invoke();
             if (!IsCurrentCampaignMainRawDraft(draft)) { Status = "The source or editing context changed before applying RAW code."; return false; }
             RevokeCampaignFieldAuthority();
+            if (_campaignFieldGeneration != draft.Generation + 1 || !CanEditCampaignMainRaw ||
+                !ReferenceEquals(draft.Project, _project) || !ReferenceEquals(draft.Document, _project?.Campaign))
+            { Status = "The main-file source changed before applying the RAW edit."; return false; }
+            if (!TryRecordAppliedCampaignRaw(draft, document!, text)) return false;
             _project!.Campaign = document;
             _campaignHasRawSourceChanges = true;
             _campaignProjection = null;

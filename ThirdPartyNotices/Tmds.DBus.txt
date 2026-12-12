@@ -1,7 +1,7 @@
-Tmds.DBus.Protocol 0.21.2
+Tmds.DBus.Protocol 0.21.3
 https://github.com/tmds/Tmds.DBus
 Upstream notice from the package source commit:
-https://github.com/tmds/Tmds.DBus/blob/f0b2c29f57bdc7efaeccaa61ca9f13e9a0eebff7/COPYING
+https://github.com/tmds/Tmds.DBus/blob/8cb04f66c330b64244e996ff68f685f27f7381a0/COPYING
 
 Copyright 2006 Alp Toker <alp@atoker.com>
 Copyright 2010 Other Contributors

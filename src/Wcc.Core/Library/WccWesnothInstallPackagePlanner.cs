@@ -74,12 +74,7 @@ public static class WccWesnothInstallPackagePlanner
         var requests = new List<WccPackageRefreshRequest>();
         var distributionDependencies = new List<WccPackageRevisionId>();
         var dataRoot = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(coreRoot));
-        foreach (var (identifier, name) in new[]
-                 {
-                     ("themes", "Wesnoth Themes"),
-                     ("internal", "Wesnoth Internal Resources"),
-                     ("ai", "Wesnoth AI Resources")
-                 })
+        foreach (var (identifier, name) in WccWesnothSharedWmlSourceRoots.Definitions)
         {
             var resourceRoot = dataRoot is null ? null : Path.Combine(dataRoot, identifier);
             if (resourceRoot is null || !Directory.Exists(resourceRoot)) continue;

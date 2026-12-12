@@ -1,0 +1,21 @@
+<Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="Wcc.App.Views.AnimationTrackPresetDialog" x:CompileBindings="False" Classes="wccShell"
+        Title="Add frame preset" Width="520" Height="450" MinWidth="360" MinHeight="300" WindowStartupLocation="CenterOwner">
+  <Grid Margin="18" RowDefinitions="Auto,*,Auto,Auto" RowSpacing="10">
+    <TextBox x:Name="Search" Watermark="Search frame presets" TextChanged="SearchChanged"/>
+    <TextBlock x:Name="PresetName" IsVisible="False" FontSize="16" FontWeight="SemiBold"/>
+    <Grid x:Name="PresetBody" Grid.Row="1" RowDefinitions="*,Auto,*" RowSpacing="6">
+      <ListBox x:Name="Names" SelectionChanged="PresetChanged">
+        <ListBox.ItemTemplate><DataTemplate><TextBlock Text="{Binding Name}"/></DataTemplate></ListBox.ItemTemplate>
+      </ListBox>
+      <TextBlock Grid.Row="1" x:Name="Source" TextWrapping="Wrap"/>
+      <ScrollViewer Grid.Row="2"><StackPanel x:Name="Arguments" Spacing="6"/></ScrollViewer>
+    </Grid>
+    <TextBlock Grid.Row="2" x:Name="Feedback" TextWrapping="Wrap" Foreground="#D9BF85"/>
+    <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
+      <Button x:Name="Delete" Content="Delete preset" IsVisible="False" Click="DeleteClicked"/>
+      <Button Content="Cancel" Click="CancelClicked"/>
+      <Button x:Name="Add" Content="Add preset" Click="AddClicked"/>
+    </StackPanel>
+  </Grid>
+</Window>

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using Wcc.App.ViewModels.Wcc;
@@ -13,29 +14,46 @@ public partial class MainWindowViewModel
     private int _unitSourcePublicationDepth;
     internal bool IsPublishingUnitSource => _unitSourcePublicationDepth != 0;
 
+    // Keep the last screen while the checked source and its new package binding
+    // are published. Getters, writers and edit guards continue using live models.
+    private SavedUnitPresentation? _savedUnitPresentation;
+    internal bool IsSavedUnitPresentationPending => _savedUnitPresentation?.IsCurrent == true;
+
+    internal IDisposable? DeferSavedUnitPresentation(Func<bool> currentWorkspace)
+    {
+        if (SelectedUnit is null || !HasCurrentCapturedImageResourceContext) return null;
+        return _savedUnitPresentation = new(this, SelectedUnit.Document.InternalId, currentWorkspace);
+    }
+
+    private sealed class SavedUnitPresentation(MainWindowViewModel editor, string unitId, Func<bool> workspaceCurrent) : IDisposable
+    {
+        private readonly UnitGenderVariantKind? _variant = editor.SelectedVisualVariant?.Document?.Kind;
+        public bool IsCurrent => workspaceCurrent() &&
+            (editor.IsPublishingUnitSource && editor.SelectedUnit is null || editor.SelectedUnit?.Document.InternalId == unitId &&
+            (editor.IsPublishingUnitSource || editor.SelectedVisualVariant?.Document?.Kind == _variant));
+
+        public void Dispose()
+        {
+            if (!ReferenceEquals(editor._savedUnitPresentation, this)) return;
+            editor._savedUnitPresentation = null;
+            if (IsCurrent && editor._artworkUnit?.Document.InternalId == unitId)
+                editor._artworkUnit = editor.SelectedUnit;
+            editor.RunUiSync(() =>
+            {
+                editor.NotifyEffectiveDisplayFields();
+                editor.RefreshUnitPreview();
+            });
+            editor.OnPropertyChanged(nameof(IsSavedUnitPresentationPending));
+        }
+    }
+
     // Called only after the existing writer accepted the exact rendered snapshot.
     internal bool RebaseSavedUnitSource()
     {
         if (_currentUnitAsset is not { RawTextSnapshot: { } savedText } asset) return false;
         var previous = asset.Documents.ToArray();
         var parsed = UnitTypeImporter.ImportAllFromText(savedText).ToArray();
-        var documents = parsed.Select((document, index) =>
-        {
-            if (index >= previous.Length) return document;
-            var retained = new UnitTypeDocument
-            {
-                InternalId = previous[index].InternalId, OriginalText = document.OriginalText,
-                BlockSpan = document.BlockSpan, EditableBlock = document.EditableBlock, Unit = document.Unit
-            };
-            retained.AttackDocuments.AddRange(document.AttackDocuments);
-            retained.AnimationDocuments.AddRange(document.AnimationDocuments);
-            retained.GenderVariantDocuments.AddRange(document.GenderVariantDocuments);
-            // The retained document keeps its stable identity after Save. Parsed
-            // references still point at the newly generated identity, so collect
-            // them again against the retained owner and its installed children.
-            retained.AssetReferences.AddRange(global::Wcc.Core.References.WccAssetReferenceCollector.Collect(retained));
-            return retained;
-        }).ToArray();
+        var documents = parsed.Select((document, index) => RetainUnitIdentity(document, previous.ElementAtOrDefault(index))).ToArray();
         var version = EditVersion;
         return ReloadSharedDefinitionUnitSource(asset, savedText, documents,
             WmlMacroDefinitionScanner.Scan(savedText).ToArray(), true,
@@ -44,6 +62,22 @@ public partial class MainWindowViewModel
             SelectedAnimation is null ? 0 : Animations.IndexOf(SelectedAnimation),
             SelectedVisualVariant is null ? 0 : VisualVariants.IndexOf(SelectedVisualVariant),
             () => ReferenceEquals(asset, _currentUnitAsset) && EditVersion == version);
+    }
+
+    private static UnitTypeDocument RetainUnitIdentity(UnitTypeDocument parsed, UnitTypeDocument? previous)
+    {
+        if (previous is null) return parsed;
+        var retained = new UnitTypeDocument
+        {
+            InternalId = previous.InternalId, OriginalText = parsed.OriginalText,
+            BlockSpan = parsed.BlockSpan, EditableBlock = parsed.EditableBlock, Unit = parsed.Unit
+        };
+        retained.AttackDocuments.AddRange(parsed.AttackDocuments);
+        retained.AnimationDocuments.AddRange(parsed.AnimationDocuments);
+        retained.GenderVariantDocuments.AddRange(parsed.GenderVariantDocuments);
+        // References from the reimport still point at its temporary owner identity.
+        retained.AssetReferences.AddRange(global::Wcc.Core.References.WccAssetReferenceCollector.Collect(retained));
+        return retained;
     }
 
     internal WmlDefinitionSourcePublication? PrepareSharedMacroSourcePublication(
@@ -111,6 +145,7 @@ public partial class MainWindowViewModel
         try
         {
         var unit = _selectedUnit;
+        var savedConditionScope = unit is null ? null : _conditionStates.GetValueOrDefault(unit.Document.InternalId)?.Scope;
         var attack = _selectedAttack;
         var animation = _selectedAnimation;
         var visual = _selectedVisualVariant;
@@ -172,6 +207,8 @@ public partial class MainWindowViewModel
                 if (!Current()) return;
             }
             unit = Units.ElementAtOrDefault(unitIndex) ?? Units.FirstOrDefault();
+            _conditionStates.Clear();
+            PrepareUnitConditions(unit, savedConditionScope);
             base.SetField(ref _selectedUnit, unit, nameof(SelectedUnit));
             if (!Current()) return;
             var model = unit?.Document.Unit;
@@ -266,6 +303,8 @@ public partial class MainWindowViewModel
                         projection.VariantKind, projection.VariantDocumentIndex, projection.VariantAnimationIndex));
                     if (!Current()) return;
                 }
+                AddUnitAppearance(unit.Document, effective: false, Current);
+                if (!Current()) return;
                 VisualVariants.Add(UnitVisualVariantVm.CreateDefault());
                 if (!Current()) return;
                 var ordinalVariant = 1;
@@ -307,7 +346,12 @@ public partial class MainWindowViewModel
         var accepted = succeeded && Current();
         // Child preview rows intentionally rebuild after source publication has
         // passed its guards. Their new VM identities are not source drift.
-        if (accepted) RefreshUnitEffectiveDisplay();
+        if (accepted)
+        {
+            RebuildResolvedUnitValues();
+            RefreshUnitEffectiveDisplay();
+            NotifyUnitConditions();
+        }
         return accepted && environmentCurrent() && ReferenceEquals(unit, _selectedUnit);
         }
         finally

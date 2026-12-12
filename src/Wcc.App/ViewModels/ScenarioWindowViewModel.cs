@@ -112,6 +112,9 @@ public partial class ScenarioWindowViewModel : ViewModelBase
             if (!IsMusicDraftUiHydration(propertyName)) InvalidateSourceEditingSession();
         }
 
+        if (!IsSynchronizingUi && !EqualityComparer<T>.Default.Equals(field, value) && propertyName is not null &&
+            AuthoredMutationPropertyNames.Contains(propertyName) && _sourceHostSession.Scope == WccEditorSessionScope.Project)
+            TrackProjectScenarioField(propertyName, field as string, value as string);
         return base.SetField(ref field, value, propertyName);
     }
 
@@ -126,6 +129,8 @@ public partial class ScenarioWindowViewModel : ViewModelBase
     // production UI setting that can restart it during the WCC-only slice.
     private ScenarioWindowViewModel(bool engineWmlEvaluationEnabled)
     {
+        _staticSourceCaptureCache = new(_staticInitialValuesPhysicalWork);
+        _staticEvaluationCache = new(_staticInitialValuesPhysicalWork);
         IsEngineWmlEvaluationEnabled = engineWmlEvaluationEnabled;
         InitializeSourceEditing();
         _effectiveDocumentProjector = new WmlEffectiveDocumentProjector(_macroExpansionService);
@@ -246,7 +251,7 @@ public partial class ScenarioWindowViewModel : ViewModelBase
 
     private void CancelBackgroundOperations(bool reuseStaticSources)
     {
-        CancelWccFieldImagePreviews();
+        CancelWccFieldImagePreviews(reuseStaticSources);
         CancelStaticInitialValues(reuseStaticSources);
         InvalidateSourceEditingSession();
         var cancellation = _exactPreviewCancellation;
@@ -281,7 +286,7 @@ public partial class ScenarioWindowViewModel : ViewModelBase
     private int _exactPreviewGeneration;
     private string? _projectMetadataRoot;
     private WccProjectMetadata? _projectMetadata;
-    private Bitmap? _sideLeaderPreviewBitmap;
+    private Lazy<Bitmap?>? _sideLeaderPreviewBitmap;
     private string? _sideLeaderPreviewPath;
     private string? _sideLeaderPreviewStatus;
     private bool _isReadOnly;
@@ -297,20 +302,42 @@ public partial class ScenarioWindowViewModel : ViewModelBase
         get => _selectedEvaluationContext;
         set
         {
-            // A ComboBox clears its selection as the context collection is rebuilt.
-            // That transient value is presentation, not a requested context change.
+            // A ComboBox can clear its selection during collection publication
+            // or later rebinding after scenario navigation. Null is presentation
+            // while the loaded context still has a current declared option.
             if (_publishingEvaluationContexts) return;
             if (!IsSynchronizingUi && IsWccInlineSaveBusy)
             {
                 OnPropertyChanged(nameof(SelectedEvaluationContext));
                 return;
             }
-
-            using var displayRefresh = DeferFieldDisplayRefresh();
-            if (!SetField(ref _selectedEvaluationContext, value))
+            if (value is null && FindDeclaredEvaluationContext(_evaluationContext) is { } current)
+            {
+                PublishEvaluationContextSelection(current, forceNotification: true);
                 return;
+            }
+            // A delayed value from an older plan may have the same semantics
+            // as a current option. Never bind its obsolete object into the list.
+            if (value is not null && EvaluationContexts.Count != 0 && FindDeclaredEvaluationContext(value) is null)
+            {
+                PublishEvaluationContextSelection(FindDeclaredEvaluationContext(_evaluationContext), forceNotification: true);
+                return;
+            }
             SetEvaluationContext(value);
         }
+    }
+
+    private WmlEvaluationContext? FindDeclaredEvaluationContext(WmlEvaluationContext context) =>
+        EvaluationContexts.FirstOrDefault(option => option.SemanticKey == context.SemanticKey);
+
+    private void PublishEvaluationContextSelection(WmlEvaluationContext? selected, bool forceNotification = false)
+    {
+        if (!forceNotification && ReferenceEquals(_selectedEvaluationContext, selected)) return;
+        _selectedEvaluationContext = selected;
+        var wasPublishing = _publishingEvaluationContexts;
+        _publishingEvaluationContexts = true;
+        try { OnPropertyChanged(nameof(SelectedEvaluationContext)); }
+        finally { _publishingEvaluationContexts = wasPublishing; }
     }
 
     public WmlEvaluationContext EvaluationContext => _evaluationContext;
@@ -420,15 +447,17 @@ public partial class ScenarioWindowViewModel : ViewModelBase
         _publishingEvaluationContexts = true;
         try
         {
-            EvaluationContexts.Clear();
-            foreach (var context in contexts) EvaluationContexts.Add(context);
+            if (!EvaluationContexts.SequenceEqual(contexts))
+            {
+                EvaluationContexts.Clear();
+                foreach (var context in contexts) EvaluationContexts.Add(context);
+            }
             // Source refresh during Save may replace every context object while keeping
             // the same semantic selection. Publish the exact current item even while
             // user-initiated difficulty changes remain blocked by the Save barrier.
-            _selectedEvaluationContext = selected;
             RunUiSync(() => SetEvaluationContext(selected));
             OnPropertyChanged(nameof(EvaluationContexts));
-            OnPropertyChanged(nameof(SelectedEvaluationContext));
+            PublishEvaluationContextSelection(selected, forceNotification: true);
         }
         finally { _publishingEvaluationContexts = wasPublishing; }
         OnPropertyChanged(nameof(HasDeclaredEvaluationContexts));
@@ -445,13 +474,19 @@ public partial class ScenarioWindowViewModel : ViewModelBase
             return;
         }
         context ??= new WmlEvaluationContext();
-        if (HasSameEvaluationSemantics(_evaluationContext, context))
+        var declared = FindDeclaredEvaluationContext(context);
+        context = declared ?? context;
+        if (_evaluationContext.SemanticKey == context.SemanticKey)
+        {
+            PublishEvaluationContextSelection(declared);
             return;
+        }
         using var displayRefresh = DeferFieldDisplayRefresh();
         _savedSourcePreviewNavigationGeneration++;
         ClearPendingWccFieldSelection();
         InvalidateSourceEditingSession();
         _evaluationContext = context;
+        PublishEvaluationContextSelection(declared);
         OnPropertyChanged(nameof(EvaluationContext));
         OnPropertyChanged(nameof(EvaluationContextLabel));
         OnPropertyChanged(nameof(EvaluationContextStatus));
@@ -628,11 +663,7 @@ public partial class ScenarioWindowViewModel : ViewModelBase
     public bool SideCanRecruitHasRawEditor => HasRawEditor(SelectedLeader?.Leader.FieldStates, "canrecruit");
     public bool SideRecruitHasRawEditor => HasRawEditor(SelectedSide?.AuthoredDocument?.Side.FieldStates, "recruit");
 
-    public Bitmap? SideLeaderPreviewBitmap
-    {
-        get => _sideLeaderPreviewBitmap;
-        private set => SetField(ref _sideLeaderPreviewBitmap, value);
-    }
+    public Bitmap? SideLeaderPreviewBitmap => _sideLeaderPreviewBitmap?.Value;
 
     public string? SideLeaderPreviewPath
     {
@@ -640,11 +671,8 @@ public partial class ScenarioWindowViewModel : ViewModelBase
         private set => SetField(ref _sideLeaderPreviewPath, value);
     }
 
-    public string? SideLeaderPreviewStatus
-    {
-        get => _sideLeaderPreviewStatus;
-        private set => SetField(ref _sideLeaderPreviewStatus, value);
-    }
+    public string? SideLeaderPreviewStatus => _sideLeaderPreviewBitmap is null ? _sideLeaderPreviewStatus :
+        SideLeaderPreviewBitmap is null ? "Leader preview path resolved, but the image could not be loaded." : "Leader preview loaded.";
 
     public ObservableCollection<ScenarioDocVm> Scenarios { get; } = new();
 
@@ -764,6 +792,8 @@ public partial class ScenarioWindowViewModel : ViewModelBase
                 return;
 
             using var displayRefresh = DeferFieldDisplayRefresh();
+            if (!IsSynchronizingUi && !_refreshingWccInitialLeaders && value is { IsLegacyInline: false })
+                RememberAuthoredNestedLeaderSelection(value);
             if (HasWccMusicScheduleDrafts || (HasWccSideFlagDrafts || HasWccEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft))
             {
                 RunMusicDraftUiViewingSelection(() =>
@@ -1227,7 +1257,7 @@ public partial class ScenarioWindowViewModel : ViewModelBase
     public bool CanAddRawEvent => CanStageWccEvents;
 
     public bool CanEditSelectedEventRaw =>
-        MapPreview?.SelectedEvent is { } entry && BeginWccEventDraft(entry)?.CanEdit == true;
+        MapPreview?.SelectedEvent is { } entry && BeginWccEventDraft(entry, captureHelpers: false)?.CanEdit == true;
 
     public string SelectedEventRawActionLabel =>
         CanEditSelectedEventRaw ? "Edit raw WML..." : "View raw WML...";
@@ -1367,6 +1397,9 @@ public partial class ScenarioWindowViewModel : ViewModelBase
                 return SelectedStaticSideOwner is { } owner ? RenderResolvedSideAttributes(owner) : null;
             if (HasWccMusicScheduleDrafts || (HasWccSideFlagDrafts || HasWccEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft))
                 return SelectedSide.Document.EditableBlock.ToRawText();
+            if (_sourceHostSession.Scope == WccEditorSessionScope.Project && ProjectModelViewText() is { } source)
+                return ProjectModelChildText(source, leader: false);
+            if (HasProjectScenarioModelFields) return null;
             InvalidateSourceEditingSession();
             PushCurrentLeaderFieldsIntoModel();
             PushCurrentSideFieldsIntoModel();
@@ -1385,17 +1418,28 @@ public partial class ScenarioWindowViewModel : ViewModelBase
 
     public void ApplySelectedSideRawWml(string rawWml)
     {
+        if (BeginSelectedSideRawEdit() is { } draft) ApplySelectedChildRawEdit(draft, rawWml);
+    }
+
+    private bool ReplaceSelectedSideModel(string rawWml, Action<ScenarioSideDocument>? afterReplace = null)
+    {
         if (!CanEditSelectedSideRaw || SelectedScenario is null || SelectedSide is null)
-            return;
+            return false;
+        var selected = SelectedSide;
+        var document = SelectedScenario.Document;
         var index = GetAuthoredSideIndex(SelectedSide);
         var displayIndex = Sides.IndexOf(SelectedSide);
         if (index < 0 || displayIndex < 0)
-            return;
+            return false;
+        var generation = _sourceHostGeneration;
         InvalidateSourceEditingSession();
+        if (_sourceHostGeneration != generation + 1 || !CanEditSelectedSideRaw ||
+            !ReferenceEquals(selected, SelectedSide) || !ReferenceEquals(document, SelectedScenario?.Document)) return false;
         var replacement = ScenarioSideEditor.ReplaceSideRaw(
-            SelectedScenario.Document,
+            document,
             index,
             rawWml);
+        afterReplace?.Invoke(replacement);
         var replacementVm = new ScenarioSideVm(replacement);
         RunUiSync(() =>
         {
@@ -1405,6 +1449,7 @@ public partial class ScenarioWindowViewModel : ViewModelBase
         Status = "Saved raw side WML.";
         NotifyDocumentChanged();
         RefreshMapPreview();
+        return true;
     }
 
     public bool CanEditSelectedLeaderRaw =>
@@ -1421,6 +1466,9 @@ public partial class ScenarioWindowViewModel : ViewModelBase
                 return null;
             if (HasWccMusicScheduleDrafts || (HasWccSideFlagDrafts || HasWccEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft))
                 return SelectedLeader.Document.EditableBlock.ToRawText();
+            if (_sourceHostSession.Scope == WccEditorSessionScope.Project && ProjectModelViewText() is { } source)
+                return ProjectModelChildText(source, leader: true);
+            if (HasProjectScenarioModelFields) return null;
             InvalidateSourceEditingSession();
             PushCurrentLeaderFieldsIntoModel();
             PushCurrentSideFieldsIntoModel();
@@ -1439,22 +1487,41 @@ public partial class ScenarioWindowViewModel : ViewModelBase
 
     public void ApplySelectedLeaderRawWml(string rawWml)
     {
+        if (BeginSelectedLeaderRawEdit() is { } draft) ApplySelectedChildRawEdit(draft, rawWml);
+    }
+
+    private bool ReplaceSelectedLeaderModel(string rawWml, Action? afterReplace = null)
+    {
         if (!CanEditSelectedLeaderRaw || SelectedSide is null || SelectedLeader is null)
-            return;
+            return false;
+        var selected = SelectedLeader;
+        var side = SelectedSide.Document;
         var nestedIndex = SelectedSide.Document.NestedLeaderDocuments
             .ToList()
             .IndexOf(SelectedLeader.Document);
         if (nestedIndex < 0)
-            return;
+            return false;
+        var generation = _sourceHostGeneration;
         InvalidateSourceEditingSession();
+        if (_sourceHostGeneration != generation + 1 || !CanEditSelectedLeaderRaw ||
+            !ReferenceEquals(selected, SelectedLeader) || !ReferenceEquals(side, SelectedSide?.AuthoredDocument)) return false;
         var replacement = ScenarioLeaderEditor.ReplaceLiteralLeader(
-            SelectedSide.Document,
+            side,
             nestedIndex,
             rawWml);
+        if (afterReplace is not null && SelectedScenario is { } scenario)
+        {
+            var sideIndex = scenario.Document.SideDocuments.IndexOf(side);
+            var span = ScenarioSideEditor.FindLiteralSideSpans(scenario.Document.EditableBlock)[sideIndex];
+            WmlEditableBlockLineEditor.ReplaceLines(scenario.Document.EditableBlock, span.StartLineIndex,
+                span.EndLineIndexExclusive, side.EditableBlock.Lines);
+        }
+        afterReplace?.Invoke();
         RebuildLeaderList(replacement.InternalId);
         Status = "Saved raw nested leader WML.";
         NotifyDocumentChanged();
         RefreshMapPreview();
+        return true;
     }
 
     private bool CanMoveSelectedLeader(int delta)
@@ -1478,17 +1545,20 @@ public partial class ScenarioWindowViewModel : ViewModelBase
             if (UsesCheckedLeaderAuthoring) { StageWccLeaderAddition(); return; }
             if (!CanAddLeader || SelectedSide is null)
                 return;
-            InvalidateSourceEditingSession();
-            PushCurrentLeaderFieldsIntoModel();
-            PushCurrentSideFieldsIntoModel();
-
             var nested = SelectedSide.Document.NestedLeaderDocuments;
             var insertIndex = SelectedLeader is { IsLegacyInline: false }
                 ? Math.Max(0, nested.ToList().IndexOf(SelectedLeader.Document) + 1)
                 : nested.Count;
-            var document = ScenarioLeaderEditor.InsertNewLeader(
-                SelectedSide.Document,
-                insertIndex);
+            ScenarioLeaderDocument document;
+            try
+            {
+                ScenarioLeaderEditor.ValidateInsertion(SelectedSide.Document, insertIndex);
+                InvalidateSourceEditingSession();
+                PushCurrentLeaderFieldsIntoModel();
+                PushCurrentSideFieldsIntoModel();
+                document = ScenarioLeaderEditor.InsertNewLeader(SelectedSide.Document, insertIndex);
+            }
+            catch (InvalidOperationException problem) { Status = problem.Message; return; }
             RebuildLeaderList(document.InternalId);
             Status = "Added a nested [leader].";
             NotifyDocumentChanged();
@@ -1506,8 +1576,13 @@ public partial class ScenarioWindowViewModel : ViewModelBase
         var nestedIndex = nested.ToList().IndexOf(SelectedLeader.Document);
         if (nestedIndex < 0)
             return;
-        InvalidateSourceEditingSession();
-        ScenarioLeaderEditor.RemoveLeaderAt(SelectedSide.Document, nestedIndex);
+        try
+        {
+            ScenarioLeaderEditor.ValidateRemoval(SelectedSide.Document, nestedIndex);
+            InvalidateSourceEditingSession();
+            ScenarioLeaderEditor.RemoveLeaderAt(SelectedSide.Document, nestedIndex);
+        }
+        catch (InvalidOperationException problem) { Status = problem.Message; return; }
         RebuildLeaderList(null, Math.Min(nestedIndex, Math.Max(0, Leaders.Count - 2)));
         Status = "Removed nested [leader].";
         NotifyDocumentChanged();
@@ -1518,13 +1593,18 @@ public partial class ScenarioWindowViewModel : ViewModelBase
     {
         if (SelectedSide is null || SelectedLeader is null || !CanMoveSelectedLeader(delta))
             return;
-        InvalidateSourceEditingSession();
-        PushCurrentLeaderFieldsIntoModel();
         var nested = SelectedSide.Document.NestedLeaderDocuments;
         var from = nested.ToList().IndexOf(SelectedLeader.Document);
         var to = from + delta;
         var id = SelectedLeader.Document.InternalId;
-        ScenarioLeaderEditor.MoveLeader(SelectedSide.Document, from, to);
+        try
+        {
+            ScenarioLeaderEditor.ValidateMove(SelectedSide.Document, from, to);
+            InvalidateSourceEditingSession();
+            PushCurrentLeaderFieldsIntoModel();
+            ScenarioLeaderEditor.MoveLeader(SelectedSide.Document, from, to);
+        }
+        catch (InvalidOperationException problem) { Status = problem.Message; return; }
         RebuildLeaderList(id);
         Status = "Reordered nested [leader].";
         NotifyDocumentChanged();
@@ -1559,6 +1639,8 @@ public partial class ScenarioWindowViewModel : ViewModelBase
     public void LoadFromText(string path, string text)
     {
         using var displayRefresh = DeferFieldDisplayRefresh();
+        _scenarioFieldLoadVersion++;
+        _projectModelDraft = null;
         InvalidateSourceEditingSession();
         ResetLoadedSourceTracking(text);
         _loadedAssetInternalId = null;
@@ -1587,16 +1669,30 @@ public partial class ScenarioWindowViewModel : ViewModelBase
         LoadFromExistingScenarioAsset(asset, null);
 
     /// <summary>Loads an exact authored owner before starting its display refresh.</summary>
-    public void LoadFromExistingScenarioAsset(ScenarioFileAsset asset, string? scenarioDocumentInternalId)
+    public void LoadFromExistingScenarioAsset(ScenarioFileAsset asset, string? scenarioDocumentInternalId) =>
+        LoadScenarioAsset(asset, scenarioDocumentInternalId, fromSave: false);
+
+    private void LoadScenarioAsset(ScenarioFileAsset asset, string? scenarioDocumentInternalId, bool fromSave)
     {
         // Static preview publication uses this same gate. A shared file reload
         // must install its owner and side rows before a preview can replace them.
         lock (_wccInitialFieldRefreshGate)
         {
             using var displayRefresh = DeferFieldDisplayRefresh();
+            if (!fromSave) _scenarioFieldLoadVersion++;
+            if (fromSave || _projectModelDraft is { } draft && (!ReferenceEquals(asset, draft.Asset) ||
+                !draft.Documents.SequenceEqual(asset.Documents))) _projectModelDraft = null;
             InvalidateSourceEditingSession();
             ResetLoadedSourceTracking(
                 asset.RawTextSnapshot ?? asset.Documents.FirstOrDefault()?.OriginalText);
+            if (_appliedScenarioRawSources.TryGetValue(asset, out var applied))
+            {
+                if (!fromSave && asset.RawTextSnapshot == applied.Edit.Source.Text && asset.Documents.Count != 0 &&
+                    (asset.Documents.Contains(applied.ChildDocument!) || asset.Documents.All(document => document.OriginalText == applied.WorkingText)))
+                    _hasAuthoredSourceChanges = true;
+                else
+                    _appliedScenarioRawSources.Remove(asset);
+            }
             _loadedAssetInternalId = asset.InternalId;
             _currentScenarioAsset = asset;
             _currentSourcePath = asset.SourcePath;
@@ -1611,7 +1707,10 @@ public partial class ScenarioWindowViewModel : ViewModelBase
             Sides.Clear();
 
             foreach (var d in asset.Documents)
+            {
+                RememberImportedRawOwners(d);
                 Scenarios.Add(new ScenarioDocVm(d));
+            }
 
             SelectedScenario = scenarioDocumentInternalId is null ? Scenarios.FirstOrDefault() :
                 Scenarios.FirstOrDefault(item => item.Document.InternalId == scenarioDocumentInternalId);
@@ -1625,6 +1724,14 @@ public partial class ScenarioWindowViewModel : ViewModelBase
     }
 
     public ScenarioFileAsset? CurrentScenarioAsset => _currentScenarioAsset;
+
+    internal bool HasCurrentAuthoredScenarioRows(ScenarioFileAsset asset)
+    {
+        lock (_wccInitialFieldRefreshGate)
+            return ReferenceEquals(_currentScenarioAsset, asset) && asset.RawTextSnapshot == _pristineLoadedSourceText &&
+                Scenarios.Select(row => row.Document).SequenceEqual(asset.Documents) &&
+                SelectedScenario is { } selected && asset.Documents.Contains(selected.Document);
+    }
 
     public string? RenderPatchedFile()
     {
@@ -1642,6 +1749,8 @@ public partial class ScenarioWindowViewModel : ViewModelBase
             if (Scenarios.Count == 0)
                 return null;
 
+            if (ProjectModelViewText() is { } projectSource) return projectSource;
+            if (HasProjectScenarioModelFields) return null;
             InvalidateSourceEditingSession();
             PushCurrentLeaderFieldsIntoModel();
             PushCurrentSideFieldsIntoModel();
@@ -1657,6 +1766,7 @@ public partial class ScenarioWindowViewModel : ViewModelBase
 
     public WccWorkingCopyTextSaveResult SaveCurrentWorkingCopyFile(string projectRoot)
     {
+        if (HasAppliedScenarioRawEdit) return SaveAppliedScenarioRawFile(projectRoot);
         if (!CanEditDocument || WccFieldEditSession.IsBusy)
         {
             return new WccWorkingCopyTextSaveResult(
@@ -1668,6 +1778,12 @@ public partial class ScenarioWindowViewModel : ViewModelBase
                         ? "This scenario is open for read-only inspection."
                         : "Finish the current field operation before saving other scenario changes.");
         }
+
+        if (_sourceHostSession.Scope == WccEditorSessionScope.Project) return SaveProjectScenarioModel(projectRoot);
+        if (_sourceHostSession.Scope == WccEditorSessionScope.None) return CheckUnhostedScenarioAsset(projectRoot);
+        if (_sourceHostSession.Scope != WccEditorSessionScope.LooseFile || !_sourceHostSession.CanWrite ||
+            !PathsEqual(projectRoot, _sourceHostSession.RootPath))
+            return new(WccWorkingCopyTextSaveStatus.InvalidSource, _currentSourcePath, "Open a writable loose-file session to save the scenario model.");
 
         InvalidateSourceEditingSession();
         if (_currentScenarioAsset is null)
@@ -1732,18 +1848,24 @@ public partial class ScenarioWindowViewModel : ViewModelBase
         if (!CanAddSide || SelectedScenario is null)
             return;
 
-        InvalidateSourceEditingSession();
-        PushCurrentLeaderFieldsIntoModel();
-        PushCurrentSideFieldsIntoModel();
-        PushCurrentScenarioFieldsIntoModel();
-
         var scenarioDoc = SelectedScenario.Document;
         int insertIndex = SelectedSide is null
             ? scenarioDoc.SideDocuments.Count
             : GetAuthoredSideIndex(SelectedSide) + 1;
         int displayIndex = SelectedSide is null ? Sides.Count : Sides.IndexOf(SelectedSide) + 1;
 
-        var newSideDoc = ScenarioSideEditor.InsertNewSide(scenarioDoc, insertIndex);
+        ScenarioSideDocument newSideDoc;
+        try
+        {
+            ScenarioSideEditor.ValidateInsertion(scenarioDoc, insertIndex);
+            InvalidateSourceEditingSession();
+            PushCurrentLeaderFieldsIntoModel();
+            PushCurrentSideFieldsIntoModel();
+            PushCurrentScenarioFieldsIntoModel();
+            newSideDoc = ScenarioSideEditor.InsertNewSide(scenarioDoc, insertIndex);
+            GetScenarioModelDraft()?.Operations.Add(new SideOperation(Scenarios.IndexOf(SelectedScenario), insertIndex, false, newSideDoc.EditableBlock.ToRawText()));
+        }
+        catch (InvalidOperationException problem) { Status = problem.Message; return; }
 
         var vm = new ScenarioSideVm(newSideDoc);
         Sides.Insert(displayIndex, vm);
@@ -1763,8 +1885,15 @@ public partial class ScenarioWindowViewModel : ViewModelBase
         if (index < 0 || displayIndex < 0)
             return;
 
-        InvalidateSourceEditingSession();
-        ScenarioSideEditor.RemoveSideAt(SelectedScenario.Document, index);
+        try
+        {
+            ScenarioSideEditor.ValidateRemoval(SelectedScenario.Document, index);
+            InvalidateSourceEditingSession();
+            var removedText = SelectedSide.Document.EditableBlock.ToRawText();
+            ScenarioSideEditor.RemoveSideAt(SelectedScenario.Document, index);
+            GetScenarioModelDraft()?.Operations.Add(new SideOperation(Scenarios.IndexOf(SelectedScenario), index, true, removedText));
+        }
+        catch (InvalidOperationException problem) { Status = problem.Message; return; }
         Sides.RemoveAt(displayIndex);
 
         SelectedSide = displayIndex < Sides.Count ? Sides[displayIndex] : Sides.LastOrDefault();
@@ -2417,6 +2546,7 @@ public partial class ScenarioWindowViewModel : ViewModelBase
 
     private void RaiseLeaderEditingStateChanged()
     {
+        RefreshAuthoredRawLeaderSelection();
         OnPropertyChanged(nameof(HasSelectedLeader));
         OnPropertyChanged(nameof(SelectedLeaderSourceInfo));
         OnPropertyChanged(nameof(LeaderConditionalInfo));
@@ -2546,13 +2676,13 @@ public partial class ScenarioWindowViewModel : ViewModelBase
 
     public string? ValidateSelectedEventRawWml(string rawWml)
     {
-        return MapPreview?.SelectedEvent is { } entry && BeginWccEventDraft(entry) is { } token
+        return MapPreview?.SelectedEvent is { } entry && BeginWccEventDraft(entry, captureHelpers: false) is { } token
             ? ValidateWccEventDraft(token, rawWml) : "The selected event cannot be edited here.";
     }
 
     public void ApplySelectedEventRawWml(string rawWml)
     {
-        if (MapPreview?.SelectedEvent is not { } entry || BeginWccEventDraft(entry) is not { } token) return;
+        if (MapPreview?.SelectedEvent is not { } entry || BeginWccEventDraft(entry, captureHelpers: false) is not { } token) return;
         if (!StageWccEventDraft(token, rawWml)) throw new InvalidOperationException(Status);
     }
 
@@ -2647,7 +2777,7 @@ public partial class ScenarioWindowViewModel : ViewModelBase
                 newText);
             if (selectedLeader.IsLegacyInline)
             {
-                ApplySelectedSideRawWml(sideDoc.EditableBlock.ToRawText());
+                ReplaceSelectedSideModel(sideDoc.EditableBlock.ToRawText());
                 Status = $"Saved raw code for leader field '{key}'.";
                 OnPropertyChanged(nameof(LeaderConditionalInfo));
                 return;
@@ -2677,7 +2807,7 @@ public partial class ScenarioWindowViewModel : ViewModelBase
 
         InvalidateSourceEditingSession();
         WmlFieldSafetyRawEditor.ApplyEditedRawText(sideDoc.EditableBlock, state, newText);
-        ApplySelectedSideRawWml(sideDoc.EditableBlock.ToRawText());
+        ReplaceSelectedSideModel(sideDoc.EditableBlock.ToRawText());
         Status = $"Saved raw code for side field '{key}'.";
         OnPropertyChanged(nameof(SideConditionalInfo));
     }
@@ -2718,6 +2848,8 @@ public partial class ScenarioWindowViewModel : ViewModelBase
                 var symbol = WccScenarioFieldValueCodec.DecodeLiteral(x.ExportSymbol!);
                 var package = snapshot.FindPackageForEntity(x.Id);
                 var displayName = WmlDisplayStringNormalizer.Normalize(x.DisplayName) ?? symbol;
+                var thumbnail = snapshot.SourceFilesById.TryGetValue(x.SourceFileId, out var sourceFile)
+                    ? global::Wcc.App.Preview.WccUnitCatalogPreview.CreateResolver(x, sourceFile, package, _wesnothInstallPath) : null;
                 return new CatalogPickerOptionVm
                 {
                     ValueId = symbol,
@@ -2725,12 +2857,12 @@ public partial class ScenarioWindowViewModel : ViewModelBase
                     LibraryEntityId = x.Id,
                     LibraryPackageId = package?.Id,
                     RaceId = x.Summary.GetValueOrDefault("race") ?? "",
-                    PreviewPathResolver = snapshot.SourceFilesById.TryGetValue(x.SourceFileId, out var sourceFile)
-                        ? global::Wcc.App.Preview.WccUnitCatalogPreview.CreateResolver(x, sourceFile, package, _wesnothInstallPath)
-                        : null
+                    PreviewPathResolver = thumbnail,
+                    PreviewPathResolverAsync = CreateCapturedUnitThumbnailResolver(snapshot, x.Id, thumbnail)
                 };
             });
 
+        foreach (var previous in _unitCatalogOptions) previous.RetirePreview();
         _unitCatalogOptions = libraryOptions.ToList();
         RefreshWccInitialUnitRows();
         OnPropertyChanged(nameof(CanPickSideType));
@@ -2753,8 +2885,11 @@ public partial class ScenarioWindowViewModel : ViewModelBase
         InvalidateSourceEditingSession();
         _projectMetadataRoot = projectRoot;
         _projectMetadata = metadata;
+        RefreshUnitThumbnailInputs();
         RaiseWccInlineDraftsChanged();
     }
+
+    internal void UpdateProjectBindings(WccProjectMetadata metadata) => _projectMetadata = metadata;
 
     public IReadOnlyCollection<WccEntityId> GetCurrentSideTypeBindingEntityIds()
         => GetCurrentSideBindingEntityIds(
@@ -2795,12 +2930,10 @@ public partial class ScenarioWindowViewModel : ViewModelBase
         }
 
         var ownerOrdinal = Scenarios.IndexOf(SelectedScenario);
-        var sideOrdinal = GetAuthoredSideIndex(SelectedSide);
-        if (ownerOrdinal < 0 || sideOrdinal < 0)
+        if (ownerOrdinal < 0)
             return Array.Empty<WccEntityId>();
 
         var fieldPath = BuildSelectedSideFieldPath(
-            sideOrdinal,
             fieldName,
             targetsSelectedLeader);
         if (fieldPath is null)
@@ -2866,12 +2999,10 @@ public partial class ScenarioWindowViewModel : ViewModelBase
         }
 
         var ownerOrdinal = Scenarios.IndexOf(SelectedScenario);
-        var sideOrdinal = GetAuthoredSideIndex(SelectedSide);
-        if (ownerOrdinal < 0 || sideOrdinal < 0)
+        if (ownerOrdinal < 0)
             return;
 
         var fieldPath = BuildSelectedSideFieldPath(
-            sideOrdinal,
             sideFieldName,
             targetsSelectedLeader);
         if (fieldPath is null)
@@ -2891,22 +3022,21 @@ public partial class ScenarioWindowViewModel : ViewModelBase
     }
 
     private string? BuildSelectedSideFieldPath(
-        int sideOrdinal,
         string fieldName,
         bool targetsSelectedLeader)
     {
+        if (SelectedScenario is null || SelectedSide?.AuthoredDocument is not { } side ||
+            ScenarioProjectBindingOrdinals.FindSide(SelectedScenario.Document, side) is not { } sideOrdinal)
+            return null;
         if (!targetsSelectedLeader)
             return $"sides/{sideOrdinal}/{fieldName}";
-        if (SelectedSide?.AuthoredDocument is null || SelectedLeader is null)
+        if (SelectedLeader is null || !side.LeaderDocuments.Contains(SelectedLeader.Document))
             return null;
         if (SelectedLeader.IsLegacyInline)
             return $"sides/{sideOrdinal}/{fieldName}";
-        var nestedIndex = SelectedSide.Document.NestedLeaderDocuments
-            .ToList()
-            .IndexOf(SelectedLeader.Document);
-        return nestedIndex < 0
-            ? null
-            : $"sides/{sideOrdinal}/leaders/{nestedIndex}/{fieldName}";
+        return ScenarioProjectBindingOrdinals.FindNestedLeader(side, SelectedLeader.Document) is { } nestedIndex
+            ? $"sides/{sideOrdinal}/leaders/{nestedIndex}/{fieldName}"
+            : null;
     }
 
     public void SetWesnothInstallPath(string? path)
@@ -3017,6 +3147,7 @@ public partial class ScenarioWindowViewModel : ViewModelBase
                 }
             }
 
+            using var preparationMeasurement = global::Wcc.Core.Instrumentation.WccResolverPerformance.Measure("scenario.preview.prepare");
             var localDefinitions = BuildCurrentSourceMacroExpansionDefinitions();
             var effectiveScenario = _effectiveDocumentProjector.Project(
                 SelectedScenario.Document.EditableBlock.ToRawText(),
@@ -3812,44 +3943,19 @@ public partial class ScenarioWindowViewModel : ViewModelBase
 
     private void RefreshSideLeaderPreview()
     {
-        SetSideLeaderPreviewBitmap(null);
-        SideLeaderPreviewPath = null;
-        SideLeaderPreviewStatus = "No leader preview available.";
-
-        if (string.IsNullOrWhiteSpace(SideType))
-            return;
-
-        var option = _unitCatalogOptions.FirstOrDefault(x =>
+        var option = string.IsNullOrWhiteSpace(SideType) ? null : _unitCatalogOptions.FirstOrDefault(x =>
             string.Equals(x.ValueId, SideType, StringComparison.OrdinalIgnoreCase));
-
-        if (option is null)
-        {
-            SideLeaderPreviewStatus = "No matching unit type found in the current catalog.";
-            return;
-        }
-
-        SideLeaderPreviewPath = option.PreviewPath;
-
-        if (string.IsNullOrWhiteSpace(option.PreviewPath))
-        {
-            SideLeaderPreviewStatus = "Leader type found, but no resolved image/portrait preview is available.";
-            return;
-        }
-
-        var bitmap = BitmapFileLoader.TryLoad(option.PreviewPath);
-        SetSideLeaderPreviewBitmap(bitmap);
-
-        SideLeaderPreviewStatus = bitmap is not null
-            ? "Leader preview loaded."
-            : "Leader preview path resolved, but the image could not be loaded.";
-    }
-
-    private void SetSideLeaderPreviewBitmap(Bitmap? bitmap)
-    {
-        if (!ReferenceEquals(_sideLeaderPreviewBitmap, bitmap))
-        {
-            _sideLeaderPreviewBitmap?.Dispose();
-            SideLeaderPreviewBitmap = bitmap;
-        }
+        var path = option?.PreviewPath;
+        var previous = _sideLeaderPreviewBitmap;
+        // The scenario fields and leader cards use captured previews. Decode the
+        // separate catalog thumbnail only if a consumer reads this older property.
+        _sideLeaderPreviewBitmap = string.IsNullOrWhiteSpace(path) ? null : new(() => BitmapFileLoader.TryLoad(path));
+        _sideLeaderPreviewStatus = string.IsNullOrWhiteSpace(SideType) ? "No leader preview available." :
+            option is null ? "No matching unit type found in the current catalog." :
+            "Leader type found, but no resolved image/portrait preview is available.";
+        if (previous is { IsValueCreated: true }) previous.Value?.Dispose();
+        SideLeaderPreviewPath = path;
+        OnPropertyChanged(nameof(SideLeaderPreviewBitmap));
+        OnPropertyChanged(nameof(SideLeaderPreviewStatus));
     }
 }

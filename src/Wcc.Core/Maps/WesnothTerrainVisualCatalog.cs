@@ -42,6 +42,8 @@ public sealed class WesnothTerrainVisualCatalog
 
     public string? Problem { get; }
     public int EntryCount => _entries.Count;
+    public IEnumerable<string> SampleCodes => _entries.Values.Select(entry =>
+        entry.Code.StartsWith('^') ? (entry.DefaultBase ?? "Gg") + entry.Code : entry.Code);
 
     public static WesnothTerrainVisualCatalog LoadCore(string? wesnothInstallPath)
     {

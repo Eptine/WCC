@@ -24,50 +24,63 @@ public static class WmlContainerMacroEditor
         if (string.IsNullOrWhiteSpace(containerTagName))
             throw new ArgumentException("Container tag name must be non-empty.", nameof(containerTagName));
 
-        var spans = WmlDirectChildBlockScanner.FindSpans(block, containerTagName);
+        var span = WmlMacroExtractor.FindFirstContainer(block, containerTagName, out var canAppendAtClose);
 
-        if (spans.Count == 0)
+        if (span is null)
         {
             if (macros.Count == 0)
                 return;
 
+            if (!canAppendAtClose)
+                throw new InvalidOperationException($"No exact closing boundary is available for [{containerTagName}].");
             InsertNewContainer(block, containerTagName, macros);
             return;
         }
 
-        var span = spans[0];
-
-        var macroLineIndices = FindTopLevelMacroLineIndices(
-            block.Lines,
-            span.StartLineIndex + 1,
-            span.EndLineIndexExclusive - 1);
-
-        // Rendering an unchanged model must not move macros across comments,
-        // nested tags or preprocessing branches. Preserve the exact source.
-        if (macroLineIndices.Select(index => block.Lines[index].Trim())
-            .SequenceEqual(macros.Select(NormalizeMacro), StringComparer.Ordinal))
+        var first = span.StartLineIndex + 1;
+        var end = span.EndLineIndexExclusive - 1;
+        var editable = WmlMacroExtractor.FindEditableMacroLines(block.Lines, first, end);
+        var wanted = macros.Select(NormalizeMacro).ToArray();
+        if (editable.Select(index => block.Lines[index].Trim()).SequenceEqual(wanted, StringComparer.Ordinal))
             return;
 
-        int insertionIndex = macroLineIndices.Count > 0
-            ? macroLineIndices[0]
-            : span.EndLineIndexExclusive - 1;
-
-        string macroIndent = macroLineIndices.Count > 0
-            ? TakeLeadingWhitespace(block.Lines[macroLineIndices[0]])
-            : GuessNestedIndent(block.Lines[span.StartLineIndex]);
-
-        // Remove existing macro lines bottom-up so indices remain valid
-        for (int i = macroLineIndices.Count - 1; i >= 0; i--)
+        // Keep surviving source lines in place relative to opaque WML and comments.
+        var positions = editable.GroupBy(line => block.Lines[line].Trim(), StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => new Queue<int>(group), StringComparer.Ordinal);
+        var anchors = new Dictionary<int, int>();
+        var last = first - 1;
+        for (int index = 0; index < wanted.Length; index++)
         {
-            RemoveLine(block, macroLineIndices[i]);
+            if (!positions.TryGetValue(wanted[index], out var matches)) continue;
+            while (matches.Count > 0 && matches.Peek() <= last) matches.Dequeue();
+            if (matches.Count == 0) continue;
+            last = matches.Dequeue();
+            anchors.Add(last, index);
         }
-
-        // Insert new macro lines at the first old macro position,
-        // or before the closing container tag if none existed.
-        for (int i = 0; i < macros.Count; i++)
+        var defaultIndent = editable.Count == 0 ? GuessNestedIndent(block.Lines[span.StartLineIndex]) :
+            TakeLeadingWhitespace(block.Lines[editable[0]]);
+        // Pair substitutions between surviving anchors with their original
+        // slots. Replacing a call in an #ifdef therefore keeps its branch.
+        var replacement = new List<string>();
+        var editableSet = editable.ToHashSet();
+        int nextLine = first, nextNew = 0;
+        foreach (var (line, index) in anchors.OrderBy(pair => pair.Key).Append(new(end, wanted.Length)))
         {
-            InsertLine(block, insertionIndex + i, macroIndent + NormalizeMacro(macros[i]));
+            while (nextLine < line)
+            {
+                var original = block.Lines[nextLine];
+                if (!editableSet.Contains(nextLine)) replacement.Add(original);
+                else if (nextNew < index) replacement.Add(TakeLeadingWhitespace(original) + wanted[nextNew++]);
+                nextLine++;
+            }
+            var indent = line == end ? defaultIndent : TakeLeadingWhitespace(block.Lines[line]);
+            if (line == end && nextNew < index && !canAppendAtClose)
+                throw new InvalidOperationException($"Appending a macro needs a separate [/{containerTagName}] line.");
+            while (nextNew < index) replacement.Add(indent + wanted[nextNew++]);
+            if (line != end) replacement.Add(block.Lines[nextLine++]);
+            nextNew = index + 1;
         }
+        WmlEditableBlockLineEditor.ReplaceLines(block, first, end, replacement);
     }
 
     private static void InsertNewContainer(
@@ -78,7 +91,7 @@ public static class WmlContainerMacroEditor
         string containerIndent = GuessNestedIndent(block.Lines[block.OpeningTagLineIndex]);
         string macroIndent = containerIndent + "    ";
 
-        int insertIndex = block.ClosingTagLineIndex;
+        int insertIndex = block.GetClosingLineInsertionIndex();
 
         var linesToInsert = new List<string>
         {
@@ -94,42 +107,6 @@ public static class WmlContainerMacroEditor
         }
     }
 
-    private static List<int> FindTopLevelMacroLineIndices(
-        IReadOnlyList<string> lines,
-        int startLineIndex,
-        int endLineIndexExclusive)
-    {
-        var result = new List<int>();
-        int depth = 0;
-
-        for (int i = startLineIndex; i < endLineIndexExclusive; i++)
-        {
-            var t = lines[i].Trim();
-            if (t.Length == 0)
-                continue;
-
-            if (IsAnyOpeningTagLine(t))
-            {
-                depth++;
-                continue;
-            }
-
-            if (IsAnyClosingTagLine(t))
-            {
-                depth = Math.Max(0, depth - 1);
-                continue;
-            }
-
-            if (depth > 0)
-                continue;
-
-            if (t.StartsWith('{') && t.EndsWith('}'))
-                result.Add(i);
-        }
-
-        return result;
-    }
-
     private static void InsertLine(WmlEditableBlock block, int index, string line)
     {
         block.Lines.Insert(index, line);
@@ -143,21 +120,6 @@ public static class WmlContainerMacroEditor
 
         if (block.ClosingTagLineIndex >= index)
             block.ClosingTagLineIndex++;
-    }
-
-    private static void RemoveLine(WmlEditableBlock block, int index)
-    {
-        block.Lines.RemoveAt(index);
-
-        foreach (var key in block.Known.Keys.ToList())
-        {
-            var e = block.Known[key];
-            if (e.LineIndex > index)
-                block.Known[key] = e with { LineIndex = e.LineIndex - 1 };
-        }
-
-        if (block.ClosingTagLineIndex > index)
-            block.ClosingTagLineIndex--;
     }
 
     private static string NormalizeMacro(string raw)
@@ -183,23 +145,5 @@ public static class WmlContainerMacroEditor
         int i = 0;
         while (i < s.Length && char.IsWhiteSpace(s[i])) i++;
         return s[..i];
-    }
-
-    private static bool IsAnyOpeningTagLine(string trimmedLine)
-    {
-        if (!trimmedLine.StartsWith('[') || !trimmedLine.EndsWith(']'))
-            return false;
-
-        var inner = trimmedLine[1..^1].Trim();
-        return inner.Length > 0 && !inner.StartsWith('/');
-    }
-
-    private static bool IsAnyClosingTagLine(string trimmedLine)
-    {
-        if (!trimmedLine.StartsWith('[') || !trimmedLine.EndsWith(']'))
-            return false;
-
-        var inner = trimmedLine[1..^1].Trim();
-        return inner.StartsWith('/');
     }
 }

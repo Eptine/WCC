@@ -1,0 +1,77 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:controls="using:Wcc.App.Views.Controls"
+        x:Class="Wcc.App.Views.AnimationEditorWindow" x:CompileBindings="False"
+        Width="1440" Height="1000" MinWidth="920" MinHeight="640" Title="{Binding Title}" Classes="wccShell">
+  <Window.Resources>
+    <ResourceDictionary>
+      <ResourceDictionary.MergedDictionaries><ResourceInclude Source="/Styles/WccControlThemes.axaml"/></ResourceDictionary.MergedDictionaries>
+      <controls:ImageEditorIconConverter x:Key="IconImage"/>
+    </ResourceDictionary>
+  </Window.Resources>
+  <Window.Styles>
+    <Style Selector="TextBlock.activeCondition"><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="#A7E9CC"/></Style>
+    <Style Selector="Button.headerAction">
+      <Setter Property="Height" Value="38"/><Setter Property="MinWidth" Value="38"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/><Setter Property="HorizontalContentAlignment" Value="Center"/>
+    </Style>
+    <Style Selector="Button.headerIcon"><Setter Property="Width" Value="38"/><Setter Property="Padding" Value="4"/></Style>
+  </Window.Styles>
+  <Grid Margin="10" RowDefinitions="Auto,5*,8,2*,Auto" ColumnDefinitions="*,300" ColumnSpacing="7" RowSpacing="3">
+    <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto,Auto" ColumnSpacing="7" Margin="2,0,2,5">
+      <Image Width="30" Height="30" Source="{Binding AnimationTypeIconUri, Converter={StaticResource IconImage}}"/>
+      <TextBlock Grid.Column="1" Text="{Binding AnimationDisplayName}" ToolTip.Tip="{Binding Title}"
+                 FontSize="21" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+      <Button Grid.Column="2" Classes="headerAction" Content="Preview with Wesnoth images" controls:WccButtonIcon.Action="Preview"
+              controls:WccButtonIcon.ShowLabel="True" Click="WesnothPreviewClicked" IsEnabled="{Binding CanOpenWesnothImagePreview}"/>
+      <Button Grid.Column="3" Classes="headerAction headerIcon" Content="Undo" controls:WccButtonIcon.Action="Undo" controls:WccButtonIcon.IsCompact="False" Click="UndoClicked" IsEnabled="{Binding CanUndo}"/>
+      <Button Grid.Column="4" Classes="headerAction headerIcon" Content="Redo" controls:WccButtonIcon.Action="Redo" controls:WccButtonIcon.IsCompact="False" Click="RedoClicked" IsEnabled="{Binding CanRedo}"/>
+      <Button x:Name="GeneralAnimationSettings" Classes="headerAction headerIcon" Grid.Column="5" Content="General animation settings" controls:WccButtonIcon.Action="Settings" controls:WccButtonIcon.IsCompact="False"
+              Click="GeneralSettingsClicked" ToolTip.Tip="General animation settings" IsEnabled="{Binding CanEdit}"/>
+    </Grid>
+      <controls:AnimationScenePreviewView Grid.Row="1" x:Name="ScenePreview" DataContext="{Binding Preview}" ShowTransport="False"/>
+      <Border Grid.Row="1" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="7" MaxWidth="280"
+              Classes="animationOverlay"
+              IsVisible="{Binding HasConditionStates}">
+        <Expander x:Name="ConditionOverview" Classes="fieldCategory" IsExpanded="False" MinHeight="0"
+                  AutomationProperties.Name="Animation conditions">
+          <Expander.Header>
+            <StackPanel>
+              <TextBlock Text="Animation conditions" FontSize="12" IsVisible="{Binding IsExpanded, ElementName=ConditionOverview}"/>
+              <TextBlock Text="{Binding ActiveConditionSummary}" FontSize="12" MaxWidth="200" TextTrimming="CharacterEllipsis"
+                         IsVisible="{Binding !IsExpanded, ElementName=ConditionOverview}" ToolTip.Tip="{Binding ConditionSummaryDetails}"/>
+            </StackPanel>
+          </Expander.Header>
+          <ScrollViewer MaxHeight="165" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+            <StackPanel>
+            <ItemsControl ItemsSource="{Binding ConditionStates}">
+              <ItemsControl.ItemTemplate><DataTemplate>
+                <Grid ColumnDefinitions="18,*" Margin="2,1" ToolTip.Tip="{Binding Description}" AutomationProperties.Name="{Binding Description}">
+                  <TextBlock Text="{Binding Indicator}" Classes.activeCondition="{Binding IsActive}" FontSize="12"/>
+                  <TextBlock Grid.Column="1" Text="{Binding Label}" Classes.activeCondition="{Binding IsActive}" TextWrapping="Wrap" FontSize="12"/>
+                </Grid>
+              </DataTemplate></ItemsControl.ItemTemplate>
+            </ItemsControl>
+            <TextBlock Text="{Binding ConditionExplanation}" IsVisible="{Binding HasConditionExplanation}"
+                       FontSize="12" TextWrapping="Wrap" Margin="2,4,2,0"/>
+            </StackPanel>
+          </ScrollViewer>
+        </Expander>
+      </Border>
+      <Border Grid.Column="1" Grid.RowSpan="2" Classes="panel" Padding="9" BorderThickness="1">
+        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+          <controls:AnimationSelectionInspector InspectRequested="InspectWmlClicked" EditImageRequested="ImageEditorClicked"/>
+        </ScrollViewer>
+      </Border>
+    <GridSplitter Grid.Row="2" Grid.ColumnSpan="2" ResizeDirection="Rows" HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
+                  ResizeBehavior="PreviousAndNext" Background="Transparent" ToolTip.Tip="Resize the preview and timeline"/>
+    <controls:AnimationTimelineView x:Name="TimelineView" Grid.Row="3" Grid.ColumnSpan="2" DragDrop.AllowDrop="True"/>
+    <Grid Grid.Row="4" Grid.ColumnSpan="2" ColumnDefinitions="*,Auto,Auto,Auto" ColumnSpacing="8" Margin="2,6,2,0">
+      <TextBlock Text="{Binding Status}" TextWrapping="Wrap" VerticalAlignment="Center"/>
+      <TextBlock Grid.Column="1" Text="{Binding Preview.AnimationPreviewPositionLabel}" VerticalAlignment="Center" FontSize="11"/>
+      <Button Grid.Column="2" Content="Cancel" controls:WccButtonIcon.Action="Close" controls:WccButtonIcon.ShowLabel="True" Click="CancelClicked"/>
+      <Button Grid.Column="3" Content="Apply" controls:WccButtonIcon.Action="Accept" controls:WccButtonIcon.ShowLabel="True"
+              ToolTip.Tip="Apply this draft to pending unit changes" IsEnabled="{Binding CanApply}" Click="ApplyClicked"/>
+    </Grid>
+  </Grid>
+</Window>

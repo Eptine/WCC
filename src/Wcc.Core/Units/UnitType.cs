@@ -25,6 +25,9 @@ public sealed class UnitType
     public string? Alignment { get; set; }
     public string? AdvancesTo { get; set; }
     public int? Cost { get; set; }
+    public int? RecallCost { get; init; }
+    // Keep the original assignment spelling until a new number or a reset is authored.
+    public string? EditedRecallCost { get; set; }
     public string? Usage { get; set; }
 
     public string? DescriptionWml { get; set; }
@@ -38,6 +41,14 @@ public sealed class UnitType
 
     public string? SingleBaseUnitId
         => BaseUnits.Count == 1 ? BaseUnits[0].Id : null;
+
+    // Null leaves the declaration untouched; an explicitly empty draft removes it.
+    public string? EditedBaseUnitId { get; set; }
+
+    // A row edit owns one physical terrain/damage setting. Keep other editor
+    // models and their source spans intact until the unit is rendered.
+    public Dictionary<(string Table, string Key), string?> MovementOverrides { get; } = new();
+    public Dictionary<string, bool?> GeneralFlagOverrides { get; } = new(StringComparer.Ordinal);
 
     public Dictionary<string, WmlFieldSafetyState> FieldStates { get; } =
         new(StringComparer.OrdinalIgnoreCase);

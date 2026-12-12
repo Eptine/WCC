@@ -1,3 +1,5 @@
+using Wcc.Core.Units;
+
 namespace Wcc.Core.Wml.Checking;
 
 /// <summary>
@@ -41,7 +43,7 @@ public static class WmlCheckUnitReferences
         foreach (var document in documents.Where(document => !selected.ContainsKey(Key(document.Source.Path))))
             Add("refs.unit-type.source-unmatched", WmlCheckSeverity.Information, WmlCheckConfidence.NeedsContext,
                 document.Locate(0), "Unit-type checks need a unique matching captured source.",
-                "The checked text does not uniquely match this immutable campaign capture. No unit-reference evidence was applied.", "", []);
+                "The checked text does not uniquely match this immutable campaign capture. No unit-reference evidence was applied.", null, []);
 
         foreach (var environment in environments)
         {
@@ -49,15 +51,15 @@ public static class WmlCheckUnitReferences
             var evaluation = environment.Evaluation;
             var reached = evaluation.Sources.Where(source => Matches(source) && selected.ContainsKey(Key(source.Path)))
                 .Select(source => Key(source.Path)).Distinct(PathComparer).ToArray();
-            if (!evaluation.IsComplete)
+            var scalar = evaluation.IsComplete || evaluation.HasOnlyLocalInvocationFailures ? project(evaluation, cancellationToken) : null;
+            if (scalar is null || (!evaluation.IsComplete && scalar.Diagnostics.Count != 0))
             {
                 foreach (var path in reached)
                     Add("refs.unit-type.evaluation-deferred", WmlCheckSeverity.Information, WmlCheckConfidence.NeedsContext,
                         selected[path].Locate(0), "Unit-type checks were deferred for an incomplete gameplay context.",
-                        "Missing macros, includes or preprocessing evidence can change the active unit declarations. No missing-unit finding was inferred from this partial environment.", environment.Label, []);
+                        "Missing macros, includes or preprocessing evidence can change the active unit declarations. No missing-unit finding was inferred from this partial environment.", environment, []);
                 continue;
             }
-            var scalar = project(evaluation, cancellationToken);
             var projection = WmlUnitReferenceProjection.Create(evaluation, scalar, cancellationToken);
             var branches = new WmlStaticActionBranchObservation(evaluation, scalar, cancellationToken);
             var actionValues = new WmlStaticActionValueObservation(evaluation, scalar, cancellationToken);
@@ -65,10 +67,17 @@ public static class WmlCheckUnitReferences
             var snapshotComplete = evaluation.Sources.Where(source => source.IsAuthored).All(Matches);
             var inventoryComplete = snapshotComplete && context.Problems.Count == 0 && projection.HasCompleteDeclaredInventory;
             var origins = new WmlCheckResourceValueOrigins(evaluation, cancellationToken);
+            WccUnitTypeEffectiveDisplay.ScalarQuerySession? genderQueries = null;
+            var genderOptions = new Dictionary<string, IReadOnlyList<string>?>(StringComparer.Ordinal);
             var present = projection.Declarations.Where(declaration => declaration.Field.Origins.All(origin => Valid(origin) &&
                     Matches(origin.Source) && evaluation.Sources.Contains(origin.Source)))
-                .Select(declaration => declaration.Id).ToHashSet(StringComparer.Ordinal);
+                .ToLookup(declaration => declaration.Id, StringComparer.Ordinal);
             if (present.Count != projection.DeclaredIds.Count) inventoryComplete = false;
+            var duplicateLocations = present.Where(group => group.Count() > 1)
+                .ToDictionary(group => group.Key, group => new Lazy<WmlCheckLocation[]>(() => group
+                    .SelectMany(declaration => declaration.Field.Origins
+                        .Concat(declaration.Owner.OpeningExpansionStack.SelectMany(frame => frame.InvocationOrigins)))
+                    .Where(origin => Valid(origin) && Matches(origin.Source)).Select(Locate).Distinct().ToArray()), StringComparer.Ordinal);
             foreach (var reference in projection.References)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -100,7 +109,7 @@ public static class WmlCheckUnitReferences
                     Add("refs.unit-type.value-unobserved", WmlCheckSeverity.Information, WmlCheckConfidence.NeedsContext,
                         location!, "This unit-type reference has no proven evaluated extent.",
                         "Field: " + site + "\nCaptured value: " + (field.ValueText ?? "(unavailable)") +
-                        "\nThe owner or value mapping is uncertain. No type name or missing declaration was guessed.", environment.Label, related);
+                        "\nThe owner or value mapping is uncertain. No type name or missing declaration was guessed.", environment, related);
                     continue;
                 }
                 var decoded = WmlResourceValueTextDecoder.Decode(field.ValueText, cancellationToken);
@@ -134,7 +143,18 @@ public static class WmlCheckUnitReferences
                         continue;
                     }
                     var literal = value;
-                    if (present.Contains(literal)) continue;
+                    if (present.Contains(literal))
+                    {
+                        if (!inventoryComplete || branch != WmlStaticActionBranchState.Unconditional) continue;
+                        if (duplicateLocations.TryGetValue(literal, out var declarations))
+                            Add("refs.unit-type.multiple-declarations", WmlCheckSeverity.Warning, WmlCheckConfidence.Proven,
+                                entryLocation, $"Unit type '{literal}' has multiple active declarations.",
+                                $"Field: {site}\nMore than one [units][unit_type] registration supplies this ID in the same gameplay context.",
+                                environment, related.Concat(declarations.Value));
+                        else if (observed is null && reference.Owner.TagName == "unit" && field.Key == "type")
+                            CheckGender(reference.Owner, present[literal].Single());
+                        continue;
+                    }
                     if (branch == WmlStaticActionBranchState.NeedsRuntimeContext)
                     {
                         var key = (Key(entryLocation.Path), site, literal);
@@ -145,7 +165,7 @@ public static class WmlCheckUnitReferences
                             "\nNo active declaration was observed, but this action is inside an unproven runtime conditional or loop. " +
                             "Only an adjacent literal [set_variable] followed by a single [if][variable] string comparison can prove a branch here. " +
                             "Other guards, arithmetic, Lua and variable history are not executed. Related locations retain other affected source sites.",
-                            environment.Label, related.Concat(first == entryLocation ? [] : new[] { entryLocation }));
+                            environment, related.Concat(first == entryLocation ? [] : new[] { entryLocation }));
                         continue;
                     }
                     Add(inventoryComplete ? "refs.unit-type.not-found" : "refs.unit-type.needs-context",
@@ -157,7 +177,8 @@ public static class WmlCheckUnitReferences
                         "\nCaptured active declarations: " + present.Count + "\n" +
                         (inventoryComplete ? "The complete captured gameplay environment includes the engine Core units. No matching direct [units][unit_type] declaration was observed."
                             : "The active declaration inventory, source snapshots or context completeness could not be proven. This is a coverage notice, not a missing-unit finding.") +
-                        "\nMatching is case-sensitive. Runtime Lua, inherited unit behavior, game validity and edit safety remain unvalidated.", environment.Label, related);
+                        "\nMatching is case-sensitive. Runtime Lua and inherited unit behavior remain unvalidated.", environment, related,
+                        inventoryComplete ? $"Correct the spelling of '{literal}' or include its [unit_type] definition in this difficulty." : null);
                 }
 
                 void Dynamic(WmlCheckLocation target, string? value, string reason)
@@ -166,17 +187,55 @@ public static class WmlCheckUnitReferences
                     if (!runtimeGroups.TryGetValue(key, out var group)) runtimeGroups.Add(key, group = new(target));
                     group.Sites.Add(target);
                     group.Examples.Add(site + " = " + (value ?? "(unavailable)") + "\n  " + reason);
-                    group.Labels.Add(environment.Label);
+                    group.Contexts.Add(environment);
                     group.Related.AddRange(related);
                 }
             }
+
+            void CheckGender(WmlStaticScalarOwner unit, WmlUnitTypeDeclaration declaration)
+            {
+                if (!unit.Fields.TryGetValue("gender", out var genderField) || unit.IsAmended ||
+                    unit.ResolveField("variation").State != WmlStaticScalarResolutionState.ProvenAbsent) return;
+                if (genderField.Contributions.LastOrDefault() is { CompositeAssignmentKeys.Count: > 0 })
+                {
+                    if (composites.Value.Observe(unit, "gender", cancellationToken) is not { } component) return;
+                    genderField = component;
+                }
+                if (!genderField.IsKnown || !WmlUnitReferenceProjection.TryLiteral(genderField.ValueText, out var gender) ||
+                    gender.Length == 0 || genderField.Contributions.LastOrDefault() is not { ValueMappingIsExact: true } source ||
+                    source.ValueOrigins.Count == 0 || !source.ValueOrigins.All(origin => Valid(origin) && Matches(origin.Source)) ||
+                    !TryLocation(source.ValueOrigins.Concat(origins.FindInvocationOrigins(source, genderField.ValueText,
+                        cancellationToken: cancellationToken)), out var location)) return;
+                if (!genderOptions.TryGetValue(declaration.Id, out var supported))
+                {
+                    genderQueries ??= new(evaluation, scalar, projection);
+                    try { supported = genderQueries.GetGenderOptions(declaration.Owner, cancellationToken); }
+                    catch (InvalidOperationException) { supported = null; } // The effective base chain exceeded the resolver's bounds.
+                    genderOptions.Add(declaration.Id, supported);
+                }
+                if (supported?.Contains(gender, StringComparer.Ordinal) == true) return;
+                var related = declaration.Field.Origins.Select(Locate);
+                if (supported is null)
+                    Add("refs.unit-gender.needs-context", WmlCheckSeverity.Information, WmlCheckConfidence.NeedsContext, location!,
+                        $"The available genders for unit type '{declaration.Id}' could not be established.",
+                        $"The captured [unit] requests '{gender}'. Its active type or base chain has unresolved gender information.",
+                        environment, related);
+                else
+                    Add("refs.unit-gender.unsupported", WmlCheckSeverity.Warning, WmlCheckConfidence.Proven, location!,
+                        $"Unit type '{declaration.Id}' does not declare gender '{gender}'.",
+                        "Available genders in this context: " + string.Join(", ", supported) + ".", environment, related);
+            }
         }
         foreach (var group in findings.Values)
+        {
+            var affected = WmlCheckDiagnosticContexts.From(group.Contexts);
             diagnostics.Add(group.Diagnostic with
             {
-                Details = group.Diagnostic.Details + (group.Labels.Count == 0 ? "" : "\nContexts: " + string.Join(", ", group.Labels.Order(StringComparer.Ordinal))),
+                Details = group.Diagnostic.Details + (affected.Labels.Count == 0 ? "" : "\nContexts: " + string.Join(", ", affected.Labels)),
+                AffectedContexts = affected.Labels.Count == 0 ? null : affected,
                 RelatedLocations = Array.AsReadOnly(group.Related.Distinct().ToArray())
             });
+        }
         foreach (var group in runtimeGroups.Values)
             diagnostics.Add(new("refs.unit-type.dynamic", WmlCheckModuleId.References,
                 WmlCheckSeverity.Information, WmlCheckConfidence.NeedsContext, group.Location,
@@ -187,9 +246,10 @@ public static class WmlCheckUnitReferences
                 "Only an immediately preceding, exactly captured literal scalar value or finite random-choice list is observed here.\n" +
                 "Expressions:\n" + string.Join("\n", group.Examples.Order(StringComparer.Ordinal)) +
                 "\nSource lines: " + string.Join(", ", group.Sites.Select(site => site.Line).Distinct().Order()) +
-                "\nContexts: " + string.Join(", ", group.Labels.Order(StringComparer.Ordinal)) +
+                "\nContexts: " + string.Join(", ", group.Contexts.Select(item => item.Label).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)) +
                 "\nIndependent literal entries are checked separately. No runtime value or missing unit was guessed.")
-            { RelatedLocations = Array.AsReadOnly(group.Related.Concat(group.Sites).Where(site => site != group.Location).Distinct().ToArray()) });
+            { AffectedContexts = WmlCheckDiagnosticContexts.From(group.Contexts),
+              RelatedLocations = Array.AsReadOnly(group.Related.Concat(group.Sites).Where(site => site != group.Location).Distinct().ToArray()) });
 
         bool Matches(WmlStaticSource source) => source.IsAuthored && captured.TryGetValue(Key(source.Path), out var copies) &&
             copies.Length == 1 && copies[0].Text == source.Text;
@@ -222,12 +282,14 @@ public static class WmlCheckUnitReferences
             return document.Locate(origin.StartOffset, origin.Length);
         }
         void Add(string code, WmlCheckSeverity severity, WmlCheckConfidence confidence,
-            WmlCheckLocation location, string message, string details, string label, IEnumerable<WmlCheckLocation> related)
+            WmlCheckLocation location, string message, string details, WmlCheckCampaignEvaluation? affectedContext,
+            IEnumerable<WmlCheckLocation> related, string? suggestedAction = null)
         {
             var key = new FindingKey(code, location, message);
             if (!findings.TryGetValue(key, out var group))
-                findings.Add(key, group = new(new(code, WmlCheckModuleId.References, severity, confidence, location, message, details)));
-            if (label.Length != 0) group.Labels.Add(label);
+                findings.Add(key, group = new(new WmlCheckDiagnostic(code, WmlCheckModuleId.References,
+                    severity, confidence, location, message, details) { SuggestedAction = suggestedAction }));
+            if (affectedContext is not null) group.Contexts.Add(affectedContext);
             group.Related.AddRange(related);
         }
     }
@@ -254,7 +316,7 @@ public static class WmlCheckUnitReferences
     private sealed class FindingGroup(WmlCheckDiagnostic diagnostic)
     {
         public WmlCheckDiagnostic Diagnostic { get; } = diagnostic;
-        public HashSet<string> Labels { get; } = new(StringComparer.Ordinal);
+        public HashSet<WmlCheckCampaignEvaluation> Contexts { get; } = [];
         public List<WmlCheckLocation> Related { get; } = [];
     }
     private sealed class RuntimeGroup(WmlCheckLocation location)
@@ -262,7 +324,7 @@ public static class WmlCheckUnitReferences
         public WmlCheckLocation Location { get; } = location;
         public HashSet<WmlCheckLocation> Sites { get; } = [];
         public HashSet<string> Examples { get; } = new(StringComparer.Ordinal);
-        public HashSet<string> Labels { get; } = new(StringComparer.Ordinal);
+        public HashSet<WmlCheckCampaignEvaluation> Contexts { get; } = [];
         public List<WmlCheckLocation> Related { get; } = [];
     }
 }

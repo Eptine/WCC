@@ -78,13 +78,20 @@ public static partial class WccStaticSourceCapture
                 throw new InvalidOperationException("A virtual directory needs one exact captured or reviewed parent directory.");
             target.Entries.Add(relative, new(true, "candidate-directory:" + relative));
         }
-        foreach (var source in changed)
+        for (var index = 0; index < changed.Length; index++)
         {
+            var source = changed[index];
             var relative = Target(source);
-            if (!target.Entries.TryGetValue(relative, out var entry) || entry.IsDirectory || entry.Source is null
+            if (!target.Entries.TryGetValue(relative, out var entry) || entry.IsDirectory || entry.Source is not { } existing
                 || target.Entries.Keys.Count(path => string.Equals(path, relative, StringComparison.OrdinalIgnoreCase)) != 1)
                 throw new InvalidOperationException("A replacement has no exact sole existing captured text file.");
-            entry.Source = source; entry.Diagnostic = null;
+            // Keep the canonical immutable source for exact no-op replacements
+            // in the inventory, entrypoint, ordered includes and preludes alike.
+            if (existing.IsAuthored && source.Path == existing.Path && source.Text == existing.Text)
+                changed[index] = existing;
+            else
+                entry.Source = source;
+            entry.Diagnostic = null;
         }
         foreach (var source in added)
         {
@@ -106,7 +113,7 @@ public static partial class WccStaticSourceCapture
             if (!target.Entries.TryGetValue(parent, out var directory) || !directory.IsDirectory
                 || target.Entries.Keys.Count(path => string.Equals(path, parent, StringComparison.OrdinalIgnoreCase)) != 1)
                 throw new InvalidOperationException("A binary candidate needs one exact already captured parent directory.");
-            target.Entries.Add(relative, new(false, "candidate-binary:" + binary.SourceRevision.RawByteSha256));
+            target.Entries.Add(relative, new(false, "candidate-binary:" + binary.SourceRevision.RawByteSha256) { IsPlannedBinary = true });
         }
         var removed = deletedPaths ?? [];
         if (removed.Count > 256 || removed.Distinct(StringComparer.OrdinalIgnoreCase).Count() != removed.Count
@@ -125,7 +132,7 @@ public static partial class WccStaticSourceCapture
         var sources = roots.SelectMany(root => root.Entries.Values).Select(entry => entry.Source).OfType<WmlStaticSource>().ToArray();
         if (roots.Sum(root => (long)root.Entries.Count) > MaxEntries || sources.Sum(source => (long)Encoding.UTF8.GetByteCount(source.Text)) > MaxTextBytes)
             throw new InvalidOperationException("The candidate source inventory exceeds its capture bounds.");
-        var candidateResolver = new CapturedResolver(roots, resolver.CapturedAddonNamespace, resolver.UsesSessionAddonNamespace);
+        var candidateResolver = new CapturedResolver(roots, resolver.CapturedAddonNamespace, resolver.UsesSessionAddonNamespace, resolver.DataNames);
         var entrySource = sources.Single(source => DiskComparer.Equals(source.Path, basis.EntrySource!.Path));
         WmlStaticSource Replace(WmlStaticSource source) => changed.FirstOrDefault(candidate => DiskComparer.Equals(candidate.Path, source.Path)) ?? source;
         return new(entrySource, basis.PreludeSources.Select(Replace), sources, candidateResolver, [], basis.CoreVersion,
@@ -146,10 +153,12 @@ public static partial class WccStaticSourceCapture
         {
             var copy = new Root(original.Path, original.Mount, original.Revision, original.IsWorkingCopy, original.IsCore, original.Pins)
             { CampaignMount = original.CampaignMount, IsManagedLibrary = original.IsManagedLibrary, IsResourceOnly = original.IsResourceOnly,
-                IsOptionalInstallationResource = original.IsOptionalInstallationResource, IsComplete = original.IsComplete,
+                IsOptionalInstallationResource = original.IsOptionalInstallationResource, HasInstalledResourceLayout = original.HasInstalledResourceLayout,
+                IsComplete = original.IsComplete,
                 IsAmbiguous = original.IsAmbiguous, Inventory = original.Inventory };
             foreach (var pair in original.Entries)
-                copy.Entries.Add(pair.Key, new(pair.Value.IsDirectory, pair.Value.Stamp) { Source = pair.Value.Source, Diagnostic = pair.Value.Diagnostic });
+                copy.Entries.Add(pair.Key, new(pair.Value.IsDirectory, pair.Value.Stamp)
+                    { Source = pair.Value.Source, Diagnostic = pair.Value.Diagnostic, IsPlannedBinary = pair.Value.IsPlannedBinary });
             return copy;
         }
     }

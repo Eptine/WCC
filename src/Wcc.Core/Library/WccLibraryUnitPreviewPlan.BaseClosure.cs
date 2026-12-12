@@ -1,3 +1,4 @@
+using Wcc.Core.Instrumentation;
 using Wcc.Core.Wml;
 
 namespace Wcc.Core.Library;
@@ -17,10 +18,17 @@ public sealed partial class WccLibraryUnitPreviewPlan
         IReadOnlyList<string> selectedPaths, string? targetCompatibility = null,
         CancellationToken cancellationToken = default)
     {
+        using var closureMeasurement = WccResolverPerformance.Measure("library.plan.base-closure");
         ArgumentNullException.ThrowIfNull(capture);
         ArgumentNullException.ThrowIfNull(snapshot);
         ArgumentNullException.ThrowIfNull(selectedPaths);
-        var original = TryCreateBatch(capture, packageRoot, selectedPaths, targetCompatibility, cancellationToken);
+        var era = snapshot.RevisionsById.TryGetValue(revisionId, out var revision) &&
+            snapshot.PackagesById.TryGetValue(revision.PackageId, out var package) &&
+            package.ContentKind == WccPackageContentKinds.Era;
+        WccLibraryUnitPreviewPlan? Plan(IReadOnlyList<string> requestedPaths) =>
+            TryCreateBatch(capture, packageRoot, requestedPaths, targetCompatibility, cancellationToken) ??
+            (era ? TryCreateEraDefinitions(capture, packageRoot, requestedPaths, targetCompatibility, cancellationToken) : null);
+        var original = Plan(selectedPaths);
         if (original is null) return null;
         var paths = new HashSet<string>(original._selectedSources.Select(source => source.Path),
             OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
@@ -50,17 +58,19 @@ public sealed partial class WccLibraryUnitPreviewPlan
                 if (Visit(entity, 0) is { } problem) return Refuse(problem);
         }
         if (paths.Count == original._selectedSources.Length) return original;
-        var expanded = TryCreateBatch(capture, packageRoot, paths.ToArray(), targetCompatibility, cancellationToken);
+        var expanded = Plan(paths.ToArray());
         return expanded ?? Refuse("The sibling base-unit files do not share one proven active registration include with this unit.");
 
         WccLibraryUnitPreviewPlan Refuse(string reason)
         {
+            WccResolverPerformance.Count("library.plan.base-closure-refusals");
             original.BaseClosureUnavailableReason = reason;
             return original;
         }
 
         string? Visit(WccEntityRecord entity, int depth)
         {
+            WccResolverPerformance.Count("library.plan.base-closure-visits");
             cancellationToken.ThrowIfCancellationRequested();
             if (visiting.Contains(entity.Id)) return "The literal sibling base-unit chain contains a cycle.";
             if (completed.Contains(entity.Id)) return null;

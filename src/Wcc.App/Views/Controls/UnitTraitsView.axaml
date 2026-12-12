@@ -1,0 +1,36 @@
+﻿<UserControl xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:local="using:Wcc.App.Views.Controls"
+             x:Class="Wcc.App.Views.Controls.UnitTraitsView" x:CompileBindings="False">
+    <StackPanel Spacing="6">
+      <TextBlock Classes="sectionTitle" Text="Traits"/>
+      <Grid ColumnDefinitions="Auto,*,Auto,54,Auto" ColumnSpacing="6">
+        <TextBlock Text="Race traits" VerticalAlignment="Center"/>
+        <ComboBox Grid.Column="1" x:Name="Inheritance" HorizontalAlignment="Stretch" ToolTip.Tip="Inherit the unit setting, include race traits, or use only unit traits."/>
+        <TextBlock Grid.Column="2" Text="Trait count" VerticalAlignment="Center"/>
+        <TextBox Grid.Column="3" x:Name="Count" Watermark="Auto" ToolTip.Tip="Leave blank to inherit the number of traits."/>
+        <Button Grid.Column="4" x:Name="SaveSettings" Content="Apply settings" local:WccButtonIcon.Action="Accept" local:WccButtonIcon.IsCompact="True" ToolTip.Tip="Apply the trait count and race setting"/>
+      </Grid>
+      <TextBlock x:Name="InheritedSettings" Foreground="Gray" TextWrapping="Wrap"/>
+      <ListBox x:Name="Rows" MaxHeight="240" MinHeight="68" AutoScrollToSelectedItem="False">
+        <ListBox.Styles>
+          <Style Selector="ListBoxItem"><Setter Property="HorizontalContentAlignment" Value="Stretch"/></Style>
+        </ListBox.Styles>
+        <ListBox.ItemTemplate><DataTemplate>
+          <Grid ColumnDefinitions="75,*,Auto" ColumnSpacing="8">
+            <Border CornerRadius="3" Background="#26394A" Padding="4,1" ToolTip.Tip="{Binding Origin}">
+              <TextBlock Text="{Binding SourceBadge}" FontSize="12" TextTrimming="CharacterEllipsis"/>
+            </Border>
+            <TextBlock Grid.Column="1" Text="{Binding Caption}" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Origin}"/>
+            <TextBlock Grid.Column="2" FontStyle="Italic" Text="{Binding Availability}"/>
+          </Grid>
+        </DataTemplate></ListBox.ItemTemplate>
+      </ListBox>
+      <Grid ColumnDefinitions="Auto,Auto,*,Auto,Auto" ColumnSpacing="5">
+        <Button x:Name="Preset" Content="Add trait preset" local:WccButtonIcon.Action="Add" local:WccButtonIcon.IsCompact="True" ToolTip.Tip="Add a trait from the preset picker"/>
+        <Button Grid.Column="1" x:Name="Remove" Content="Remove" local:WccButtonIcon.Action="Remove" local:WccButtonIcon.IsCompact="True"/>
+        <Button Grid.Column="3" x:Name="Add" Content="Add inline" local:WccButtonIcon.Action="EditCode" local:WccButtonIcon.IsCompact="True" ToolTip.Tip="Add an inline trait in WML"/>
+        <Button Grid.Column="4" x:Name="Edit" Content="Edit WML" local:WccButtonIcon.Action="Edit" local:WccButtonIcon.IsCompact="True" ToolTip.Tip="Edit the selected unit trait in WML"/>
+      </Grid>
+      <TextBlock x:Name="Message" TextWrapping="Wrap"/>
+    </StackPanel>
+</UserControl>

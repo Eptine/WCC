@@ -157,10 +157,11 @@ internal sealed class WccFileAnalysisMemoryCache
         _retainedBytes -= entry.EstimatedBytes;
     }
 
-    private static WccFileAnalysis Detach(WccFileAnalysis source)
+    internal static WccFileAnalysis Detach(WccFileAnalysis source)
         => new()
         {
             FormatVersion = source.FormatVersion,
+            HasRetainedIdentities = source.HasRetainedIdentities,
             SourceFileId = source.SourceFileId,
             ContentHash = source.ContentHash,
             AnalyzedAtUtc = source.AnalyzedAtUtc,
@@ -195,7 +196,7 @@ internal sealed class WccFileAnalysisMemoryCache
             Diagnostics = source.Diagnostics.ToList()
         };
 
-    private static long EstimateBytes(WccFileAnalysis analysis)
+    internal static long EstimateBytes(WccFileAnalysis analysis)
     {
         // Charge every string occurrence even when shared/interned, plus deliberately
         // generous object/list/dictionary costs. This bounds retained entries without

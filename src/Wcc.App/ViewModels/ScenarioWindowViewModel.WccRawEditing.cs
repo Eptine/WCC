@@ -66,7 +66,7 @@ public partial class ScenarioWindowViewModel
             return false;
         }
         if (string.Equals(raw, draft.Text, StringComparison.Ordinal)) return true;
-        return ApplyWccAuthoredSourceDraft(raw);
+        return ApplyWccAuthoredSourceDraft(draft.Scenario, raw, wholeFile: true);
     }
 
     // Manual source editing also works when expansion is incomplete. The
@@ -139,16 +139,26 @@ public partial class ScenarioWindowViewModel
             return false;
         }
         if (string.Equals(raw, draft.Text, StringComparison.Ordinal)) return true;
-        return ApplyWccAuthoredSourceDraft(ReplaceWccRawDraft(draft, raw));
+        return ApplyWccAuthoredSourceDraft(draft, raw, wholeFile: false);
     }
 
-    private bool ApplyWccAuthoredSourceDraft(string candidateSource)
+    private bool ApplyWccAuthoredSourceDraft(WccScenarioRawEditDraft draft, string replacement, bool wholeFile)
     {
+        var source = new WmlStaticSource(draft.SourcePath, draft.SourceText);
+        var span = draft.Document.BlockSpan;
+        var range = wholeFile ? new WmlStaticSourceRange(source, 0, source.Text.Length) :
+            new WmlStaticSourceRange(source, span.StartIndex, span.EndIndexExclusive - span.StartIndex);
+        var candidateSource = wholeFile ? replacement : ReplaceWccRawDraft(draft, replacement);
         var documents = ScenarioImporter.ImportAllFromText(candidateSource);
         var scenarioIndex = Scenarios.IndexOf(SelectedScenario!);
         var sideIndex = GetAuthoredSideIndex(SelectedSide);
         var asset = _currentScenarioAsset!;
+        var pending = new AppliedScenarioRawSource(asset, _sourceHostSession, CurrentWccFieldProjectIdentity,
+            new(new(range, replacement), scenarioIndex, wholeFile), candidateSource, EditVersion + 1);
         InvalidateSourceEditingSession();
+        if (!ReferenceEquals(asset, _currentScenarioAsset) || !ReferenceEquals(draft.Document, SelectedScenario?.Document) ||
+            IsReadOnly || !ReferenceEquals(pending.Host, _sourceHostSession)) return false;
+        _appliedScenarioRawSources.AddOrUpdate(asset, pending);
         _hasAuthoredSourceChanges = true;
         RunUiSync(() =>
         {
@@ -156,7 +166,11 @@ public partial class ScenarioWindowViewModel
             asset.Documents.Clear();
             asset.Documents.AddRange(documents);
             Scenarios.Clear();
-            foreach (var document in documents) Scenarios.Add(new ScenarioDocVm(document));
+            foreach (var document in documents)
+            {
+                RememberImportedRawOwners(document);
+                Scenarios.Add(new ScenarioDocVm(document));
+            }
             SelectedScenario = Scenarios.ElementAtOrDefault(scenarioIndex) ?? Scenarios.FirstOrDefault();
             SelectedSide = Sides.FirstOrDefault(side => GetAuthoredSideIndex(side) == sideIndex) ?? Sides.FirstOrDefault();
         });

@@ -43,7 +43,8 @@ public sealed class WmlCheckResourceCompositeAssignments
         ArgumentNullException.ThrowIfNull(owner);
         ArgumentException.ThrowIfNullOrWhiteSpace(key);
         cancellationToken.ThrowIfCancellationRequested();
-        if (!_evaluation.IsComplete || !_segmentsAreOrdered || owner.IsAmended ||
+        if ((!_evaluation.IsComplete && !_evaluation.HasOnlyLocalInvocationFailures) || !_segmentsAreOrdered ||
+            owner.IsAmended || owner.HasUnresolvedDirectContents ||
             owner.OpeningOutputOffset is not { } start || owner.ClosingOutputOffset is not { } close ||
             owner.OpeningOrigin is not { } opening || owner.ClosingOrigin is not { } closing ||
             !_sources.Contains(opening.Source) || !_sources.Contains(closing.Source))

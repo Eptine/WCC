@@ -28,7 +28,7 @@ public partial class CampaignWindowViewModel
 
     private bool HasExactCheckedCampaignProjectionBinding() =>
         !_publishingCampaignProjection && !_campaignHasRawSourceChanges && !_collectedSaveRecoveryPending &&
-        _campaignFieldSession.Recovery is null && !IsReadOnly && _campaignFieldConfiguration?.Session.CanWrite == true &&
+        !IsReadOnly && _campaignFieldConfiguration?.Session.CanWrite == true &&
         _campaignProjectionBinding is { } binding && IsCurrentCampaignBinding(binding) &&
         ReferenceEquals(_campaignProjectionDocument, _project?.Campaign) &&
         _campaignProjection is { IsComplete: true, Source: { } source } && IsCurrentCampaignMenuSource(source) &&
@@ -104,7 +104,7 @@ public partial class CampaignWindowViewModel
             {
                 lock (_campaignFieldGate)
                     return IsCurrentCampaignBinding(binding) && !IsReadOnly && configuration.Session.CanWrite &&
-                        !_campaignHasRawSourceChanges && drafts.SequenceEqual(_campaignDrafts) &&
+                        !_campaignHasRawSourceChanges && drafts.SequenceEqual(_campaignDrafts, System.Collections.Generic.ReferenceEqualityComparer.Instance) &&
                         structureVersion == _campaignStructureDraftVersion &&
                         creditsVersion == _campaignCreditsDraftVersion &&
                         presetVersion == _campaignPresetDraftVersion && !_changingCampaignPresets &&
@@ -151,7 +151,7 @@ public partial class CampaignWindowViewModel
                         ScenarioFiles.Add(new ProjectScenarioFileVm(createdAsset));
                         if (!ReferenceEquals(binding.Project, _project)) return false;
                     }
-                    _campaignReviewSummary = "Campaign menu and every declared play context checked in the combined Save." +
+                    _campaignReviewSummary = "Saved campaign changes" +
                         Environment.NewLine + string.Join(Environment.NewLine, drafts.Select(draft => draft.Label + ": " +
                             (draft.Route.Value ?? draft.Route.SourceValue ?? "absent") + " → " +
                             (draft.Operation == global::Wcc.Core.Wml.WmlFieldOperation.Remove ? "remove local override" : draft.Text)));
@@ -188,7 +188,8 @@ public partial class CampaignWindowViewModel
                 }
             }
             return new(state, new(source, fields, campaignStructure: structure, campaignCredits: credits)
-                { ScenarioCreation = scenarioCreation, PresetStorage = presets, UnitTypeCreation = unitTypeCreation }, IsCurrent, _campaignFieldSession.Invalidate, Begin, Publish, _ => { }, End);
+                { ScenarioCreation = scenarioCreation, PresetStorage = presets, UnitTypeCreation = unitTypeCreation,
+                    LoadedCampaignMenu = _campaignEntryCatalog }, IsCurrent, _campaignSaveCoordinator.InvalidateSession, Begin, Publish, _ => { }, End);
         }
     }
 }

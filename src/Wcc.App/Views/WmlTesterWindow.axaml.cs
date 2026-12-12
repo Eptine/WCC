@@ -117,12 +117,19 @@ public partial class WmlTesterWindow : Window
     {
         if (_closed || !ViewModel.CanOpenSelectedSource) return null;
         if (ViewModel.CreateSelectedSourceEdit() is { } edit) return new RawCodeEditorWindow("Checked WML - " + Path.GetFileName(edit.Path), edit.Text,
-            descriptionText: edit.Path + ". Apply saves this RAW file and reruns the selected checks. Discard leaves it unchanged.",
+            descriptionText: edit.Path + ". Save writes the whole file and reruns the selected checks.",
             initialSelectionStart: edit.Location.StartOffset, initialSelectionLength: edit.Location.Length,
-            onSaveAsync: edit.ApplyAsync);
-        if (ViewModel.SelectedDiagnosticContextSource is not { } support || ViewModel.SelectedDiagnostic is not { } finding) return null;
+            onSaveAsync: edit.ApplyAsync, asyncApplyLabel: "Save");
+        if (ViewModel.OpenSelectedProjectSourceEdit() is { } project)
+            return new RawCodeEditorWindow("Project WML - " + Path.GetFileName(project.SourcePath), project.Text,
+                descriptionText: project.SourcePath + ". Save updates the open campaign and reruns the selected checks.",
+                initialSelectionStart: project.Start, initialSelectionLength: project.Length,
+                onSaveAsync: project.SaveAsync, asyncApplyLabel: "Save");
+        var campaign = ViewModel.SelectedOpenCampaignSource;
+        if ((campaign ?? ViewModel.SelectedDiagnosticContextSource) is not { } support || ViewModel.SelectedDiagnostic is not { } finding) return null;
         return new RawCodeEditorWindow("Context WML - " + Path.GetFileName(support.Path), support.Text, isReadOnly: true,
-            descriptionText: support.Path + ". Captured context source; add it to Files to check before editing it.",
+            descriptionText: support.Path + (campaign is null ? ". Captured context source. To edit it separately, add it to Files to check." :
+                ". Review pending project edits and rerun checks to edit the current project source."),
             initialSelectionStart: finding.Location.StartOffset, initialSelectionLength: finding.Location.Length);
     }
 
@@ -150,6 +157,11 @@ public partial class WmlTesterWindow : Window
             // The picker can remain open across a new run; export the report explicitly captured above.
             var text = file.Name.EndsWith(".json", StringComparison.OrdinalIgnoreCase)
                 ? WmlCheckReportFormatter.ToJson(report) : WmlCheckReportFormatter.ToText(report);
+            if (file.TryGetLocalPath() is { } path && ViewModel.CampaignHost is { } shell && shell.IsOpenCampaignPath(path))
+            {
+                WindowErrorText.Text = await shell.WriteOpenCampaignExportAsync(path, text);
+                return;
+            }
             await using var stream = await file.OpenWriteAsync();
             stream.SetLength(0);
             await using var writer = new StreamWriter(stream, new UTF8Encoding(false));

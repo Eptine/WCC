@@ -86,6 +86,10 @@ public partial class ScenarioWindowViewModel
                 if (span.StartIndex >= 0 && span.EndIndexExclusive <= document.OriginalText.Length)
                     return document.OriginalText[span.StartIndex..span.EndIndexExclusive];
             }
+            if (ProjectModelViewText() is { } working)
+                return WmlBlockScanner.FindTopLevelBlockSpans(working).Where(block => block.TagName.Equals("scenario", StringComparison.OrdinalIgnoreCase))
+                    .ElementAtOrDefault(Scenarios.IndexOf(SelectedScenario!))?.RawText;
+            if (HasProjectScenarioModelFields) return document.EditableBlock.ToRawText();
             return ScenarioFileRenderer.RenderUpdatedScenarioBlock(document);
         }
     }

@@ -28,7 +28,7 @@ public partial class AppShellViewModel
         if (libraryUnit is not null) result.Add(libraryUnit);
         // Assets not currently selected still supply future editor baselines. Update
         // those exact objects too, so a later selection cannot overwrite the macro.
-        var project = CampaignEditor.CurrentProject!;
+        if (CampaignEditor.CurrentProject is not { } project) return result;
         try
         {
             var macros = WmlMacroDefinitionScanner.Scan(saved).ToArray();

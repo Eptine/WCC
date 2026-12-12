@@ -22,20 +22,45 @@ public static partial class WccStaticSourceCapture
         return WccContentHash.ComputeText(string.Join("\n", roots[0].Inventory));
     }
 
-    internal static string CapturedMacroClosureIdentity(WccStaticSourceCaptureResult capture)
+    internal static string CapturedMacroClosureIdentity(WccStaticSourceCaptureResult capture, WccTransferResourceReads? reads)
     {
         if (!capture.IsCaptureComplete || capture.IncludeResolver is not CapturedResolver resolver)
             throw new InvalidOperationException("The macro's complete captured package closure is unavailable.");
-        return WccContentHash.ComputeText(string.Join("\n", resolver.CapturedRoots.OrderBy(root => root.Path, StringComparer.Ordinal)
-            .Select(root => root.Revision + "|" + root.Path + "|" + root.Mount + "|" + root.IsCore + "\n" + string.Join("\n", root.Inventory))));
+        return WccContentHash.ComputeText(resolver.DataNames?.Identity + "\n" + string.Join("\n", resolver.CapturedRoots.Where(root => reads is null || !root.IsOptionalInstallationResource)
+            .OrderBy(root => root.Path, StringComparer.Ordinal)
+            .Select(root => root.Revision + "|" + root.Path + "|" + root.Mount + "|" + root.IsCore + "\n" +
+                string.Join("\n", reads is null ? root.Inventory : TransferInventory(capture, root, root.Inventory, reads)))));
     }
 
-    internal static string? VerifyCapturedMacroClosure(WccStaticSourceCaptureResult capture)
+    internal static string? VerifyCapturedMacroClosure(WccStaticSourceCaptureResult capture, WccTransferResourceReads? reads,
+        IReadOnlyCollection<WccPackageRevisionId>? sourceRoots = null)
     {
         if (!capture.IsCaptureComplete || capture.IncludeResolver is not CapturedResolver resolver)
             return "The macro's captured package closure is incomplete.";
+        if (resolver.DataNames is { } data && CaptureInstallationDataNames(data.Path, default)?.Identity != data.Identity)
+            return "The installed WML include namespace changed.";
+        if (reads is not null)
+            foreach (var path in reads.InstallationPaths)
+                if (ReadCurrentExistence(path.Root, path.Relative, false, null, requireFile: true, default) != path.Exists)
+                    return "An installation resource used by the copy changed: " + path.Relative;
         foreach (var root in resolver.CapturedRoots)
-            if (VerifyCapturedRootInventory(capture, root.Revision) is { } error) return error;
+        {
+            if (reads is not null && root.IsOptionalInstallationResource) continue;
+            var includeSources = sourceRoots is null || sourceRoots.Contains(root.Revision);
+            if (includeSources)
+            {
+                if (VerifyCapturedRootInventory(capture, root.Revision, reads) is { } error) return error;
+            }
+            else if (reads is not null)
+            {
+                // A Core lookup for a Library-owned helper does not need a new
+                // inventory of every Core file at each native guard.
+                foreach (var path in reads.In(root.Path))
+                    if (ReadCurrentExistence(root.Path, path, false, null, requireFile: true, default)
+                        != resolver.ResourceExistence(root.Mount + "/" + path, capture.EntrySource!))
+                        return "A resource used by the copy changed: " + path;
+            }
+        }
         return null;
     }
     // Only the typed managed-macro coordinator can opt into this scope. Public

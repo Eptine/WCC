@@ -20,6 +20,7 @@ public partial class CatalogPickerWindow : Window
     {
         InitializeComponent();
         DataContext = vm;
+        Closed += (_, _) => vm.Dispose();
     }
 
     private void ClearClicked(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
@@ -35,10 +36,11 @@ public partial class CatalogPickerWindow : Window
         Close();
     }
 
-    private void UseSelectionClicked(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+    private async void UseSelectionClicked(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
     {
         if (DataContext is CatalogPickerWindowViewModel vm)
         {
+            if (!await vm.CheckSelectionAsync() || !IsVisible) return;
             WasAccepted = true;
             SelectedCsv = vm.GetSelectedCsv();
             SelectedLibraryEntityIds = vm.GetSelectedLibraryEntityIds();

@@ -28,11 +28,11 @@ public sealed class WccScenarioSideTopologySnapshot
 {
     internal WccScenarioSideTopologySnapshot(WmlStaticSource source, WmlStaticScalarOwner owner,
         WmlCampaignEvaluationPlan? plan, WmlStaticSourceRange? scenarioRange,
-        IEnumerable<WccScenarioSideTopologyEntry> entries, bool canAdd, string diagnostic, int insertionOffset, string indent)
+        IEnumerable<WccScenarioSideTopologyEntry> entries, bool canAdd, string diagnostic, WmlPhysicalSourceLine insertionLine, string indent)
     {
         Source = source; Owner = owner; Plan = plan; ScenarioRange = scenarioRange;
         Entries = Array.AsReadOnly(entries.ToArray()); CanAdd = canAdd; AddDiagnostic = diagnostic;
-        InsertionOffset = insertionOffset; Indent = indent;
+        InsertionLine = insertionLine; Indent = indent;
     }
     public WmlStaticSource Source { get; }
     public WmlStaticScalarOwner Owner { get; }
@@ -42,7 +42,8 @@ public sealed class WccScenarioSideTopologySnapshot
     public string AddDiagnostic { get; }
     public bool AuthorizesPersistence => false;
     internal WmlCampaignEvaluationPlan? Plan { get; }
-    internal int InsertionOffset { get; }
+    internal WmlPhysicalSourceLine InsertionLine { get; }
+    internal int InsertionOffset => InsertionLine.EndOffsetExclusive;
     internal string Indent { get; }
 }
 
@@ -68,22 +69,26 @@ public static class WccScenarioSideTopologyPlanner
         WmlCampaignEvaluationPlan? plan, WmlStaticScalarProjection? capturedProjection = null)
     {
         ArgumentNullException.ThrowIfNull(source); ArgumentNullException.ThrowIfNull(scenario);
+        using var measurement = global::Wcc.Core.Instrumentation.WccResolverPerformance.Measure("scenario.side-topology.read");
         var entries = new List<WccScenarioSideTopologyEntry>();
         try
         {
             if (source.Text.Length > 4 * 1024 * 1024)
                 throw new InvalidOperationException("This side source exceeds the bounded topology editor; use RAW.");
             var scan = WmlAuthoredStructureScanner.Scan(source.Text);
+            var boundedCalls = capturedProjection?.HasOnlyLocalInvocationFailures == true &&
+                capturedProjection.Owners.Contains(scenario);
             // A discovery preview can supply display slots. Persistence still
             // requires the existing fresh captured-MENU/all-context proof.
             if (plan is null || plan.Contexts.Count == 0 ||
-                scenario.TagName != "scenario" || scenario.IsAmended || scenario.HasUnresolvedContributions ||
+                scenario.TagName != "scenario" || scenario.IsAmended ||
+                scenario.HasUnresolvedContributions && !(boundedCalls && scenario.HasUnresolvedDirectContents) ||
                 scenario.OpeningOrigin is not { } opening || scenario.ClosingOrigin is not { } closing ||
                 !LiteralBoundary(opening, scenario.OpeningExpansionStack, source, "[scenario]", scan.MaskedText) ||
                 !LiteralBoundary(closing, scenario.ClosingExpansionStack, source, "[/scenario]", scan.MaskedText) || closing.StartOffset <= opening.StartOffset)
                 throw new InvalidOperationException("Side editing needs one exact unamended literal scenario and its complete fixed campaign contexts.");
             var scenarioRange = new WmlStaticSourceRange(source, opening.StartOffset, closing.StartOffset + closing.Length - opening.StartOffset);
-            if (scan.Problem is not null || !WmlSingleBlockValidator.Validate(scenarioRange.Text, "scenario").IsValid ||
+            if (scan.Problem is not null || !WmlSingleBlockValidator.ValidateStructuredBlock(scenarioRange.Text, "scenario").IsValid ||
                 scan.ConditionalLines[FindLine(scan, opening.StartOffset)] || !OwnTagLine(source, scan, opening) || !OwnTagLine(source, scan, closing))
                 throw new InvalidOperationException("The scenario structure is incomplete or conditionally declared; use RAW for its topology.");
             var raw = ScenarioContentSourceInventory.Build(scenarioRange.Text);
@@ -97,8 +102,17 @@ public static class WccScenarioSideTopologyPlanner
             {
                 var side = sides[index];
                 var value = side.ResolveField("side");
-                if (value.State != WmlStaticScalarResolutionState.ProvenAbsent &&
-                    (value.State != WmlStaticScalarResolutionState.Known || !int.TryParse(WccScenarioFieldValueCodec.DecodeLiteral(value.ValueText ?? ""),
+                var numberText = value.State == WmlStaticScalarResolutionState.Known ? value.ValueText : null;
+                var implicitNumber = value.State == WmlStaticScalarResolutionState.ProvenAbsent;
+                if (value.State == WmlStaticScalarResolutionState.Unresolved && boundedCalls && side.HasUnresolvedDirectContents)
+                {
+                    // The failed call emitted no assignment. For appending a new side,
+                    // use this side's actual declaration order and any preceding literal
+                    // number. Its own unresolved fields still cannot be edited or removed.
+                    implicitNumber = !side.Fields.TryGetValue("side", out var field);
+                    numberText = field?.ValueBeforeStandaloneFailure;
+                }
+                if (!implicitNumber && (!int.TryParse(WccScenarioFieldValueCodec.DecodeLiteral(numberText ?? ""),
                         NumberStyles.None, CultureInfo.InvariantCulture, out var number) || number != index + 1))
                     problems[side] = "Side numbers must match declaration order; changing side= alone cannot reorder sides.";
                 if (side.OpeningOrigin is not { } start || side.ClosingOrigin is not { } end ||
@@ -115,12 +129,17 @@ public static class WccScenarioSideTopologyPlanner
                 targets.Add(side, new(source, targetStart, end.StartOffset + end.Length - targetStart));
             }
             var evaluation = capturedProjection?.SourceEvaluation;
-            var outputRoot = evaluation is not null && evaluation.IsComplete && scenario.OpeningOutputOffset is { } rootStart &&
-                scenario.ClosingOutputOffset is { } rootEnd
+            var outputRoot = evaluation is not null && (evaluation.IsComplete || boundedCalls) && scenario.OpeningOutputOffset is { } rootStart &&
+                scenario.ClosingOutputOffset is { } rootEnd &&
+                evaluation.Text.AsSpan(rootStart, rootEnd + closing.Length - rootStart).Contains("+side", StringComparison.OrdinalIgnoreCase)
                 ? ScenarioContentSourceInventory.Build(evaluation.Text[rootStart..(rootEnd + closing.Length)])
                     .Select(entry => entry with { StartOffset = entry.StartOffset + rootStart, EndOffsetExclusive = entry.EndOffsetExclusive + rootStart }).ToArray()
                 : [];
-            var represented = new HashSet<WmlStaticScalarOwner>();
+            // An authored call can contribute a side amendment only if the expanded root inventory contains one.
+            // Keep checking literal fragment boundaries and unmatched amended owners even when no call needs tracing.
+            var footprint = evaluation is not null && outputRoot.Any(entry => entry.Name == "+side")
+                ? new WccScenarioSourceFootprint(evaluation, source) : null;
+            var represented = new Dictionary<WmlStaticScalarOwner, HashSet<int>>();
             foreach (var fragment in raw.Where(entry => entry.Name == "+side" || entry.Kind == ScenarioContentSourceKind.MacroInvocation))
             {
                 var range = Range(fragment);
@@ -129,11 +148,16 @@ public static class WccScenarioSideTopologyPlanner
                     if (fragment.Name == "+side")
                     {
                         var previous = sides.LastOrDefault(side => targets.TryGetValue(side, out var target) && target.StartOffset < range.StartOffset);
-                        if (previous is not null && !fragment.IsConditional) { amendments[previous].Add(range); represented.Add(previous); }
+                        if (previous is not null && !fragment.IsConditional)
+                        {
+                            amendments[previous].Add(range);
+                            RecordModifier(previous, fragment.StartOffset);
+                        }
                     }
                     continue;
                 }
-                var spans = WccScenarioFieldStaticReviewer.ProjectRegionSpans(evaluation, range);
+                if (footprint is null) continue;
+                var spans = footprint.ProjectRegionSpans(range);
                 bool Inside(int offset) => spans.Any(span => offset >= span.Start && offset < span.End);
                 var emitted = outputRoot.Where(entry => Inside(entry.StartOffset + Leading(entry.Text))).ToArray();
                 var modifiers = emitted.Where(entry => entry.Name == "+side").ToArray();
@@ -144,28 +168,37 @@ public static class WccScenarioSideTopologyPlanner
                     spans.All(span => Enumerable.Range(span.Start, span.End - span.Start).All(offset =>
                         char.IsWhiteSpace(evaluation.Text[offset]) || modifiers.Any(modifier => offset >= modifier.StartOffset && offset < modifier.EndOffsetExclusive)));
                 foreach (var side in affected)
-                    if (pure) { amendments[side].Add(range); represented.Add(side); }
+                    if (pure)
+                    {
+                        amendments[side].Add(range);
+                        foreach (var modifier in modifiers) RecordModifier(side, modifier.StartOffset);
+                    }
                     else problems[side] = "A side modifier is conditional or also emits unrelated root content; use RAW for that group.";
             }
             foreach (var side in sides)
-                if (side.IsAmended && !represented.Contains(side))
+                if (side.AmendmentCount != (represented.GetValueOrDefault(side)?.Count ?? 0))
                     problems[side] = "A side amendment has no complete proven local footprint; use RAW.";
             for (var index = 0; index < sides.Length; index++)
                 entries.Add(new(sides[index], index + 1, targets.GetValueOrDefault(sides[index]), amendments[sides[index]],
-                    !problems.ContainsKey(sides[index]) && targets.ContainsKey(sides[index]),
-                    problems.GetValueOrDefault(sides[index]) ?? "Remove this exact side and its proved initial amendments. Runtime events remain unchanged."));
+                    !problems.ContainsKey(sides[index]) && targets.ContainsKey(sides[index]) && !sides[index].HasUnresolvedDirectContents,
+                    problems.GetValueOrDefault(sides[index]) ?? (sides[index].HasUnresolvedDirectContents
+                        ? "This side contains an unresolved invocation. Keep its source when adding other sides."
+                        : "Remove this exact side and its proved initial amendments. Runtime events remain unchanged.")));
             var insertion = sides.Length == 0 ? opening.StartOffset + opening.Length :
                 entries.Where(entry => entry.TargetRange is not null).SelectMany(entry => new[] { entry.TargetRange! }.Concat(entry.AmendmentRanges))
                     .Select(range => range.StartOffset + range.Length).DefaultIfEmpty(opening.StartOffset + opening.Length).Max();
-            if (sides.Length == 0)
-                insertion = scan.Lines[FindLine(scan, insertion)].EndOffsetExclusive;
-            else
-                insertion = scan.Lines[FindLine(scan, insertion - 1)].EndOffsetExclusive;
+            var insertionLine = scan.Lines[FindLine(scan, insertion - 1)];
             var indent = source.Text[scan.Lines[FindLine(scan, opening.StartOffset)].StartOffset..opening.StartOffset] + "    ";
-            var canAdd = entries.All(entry => entry.CanRemove);
+            var canAdd = problems.Count == 0 && targets.Count == sides.Length;
             return new(source, scenario, plan, scenarioRange, entries, canAdd,
                 canAdd ? "Add literal sides after the final proved initial side amendment. Save before editing their fields."
-                    : "Side topology is generated, conditional, numbered inconsistently or has an unproved modifier; use RAW.", insertion, indent);
+                    : "Side topology is generated, conditional, numbered inconsistently or has an unproved modifier; use RAW.", insertionLine, indent);
+
+            void RecordModifier(WmlStaticScalarOwner side, int offset)
+            {
+                if (!represented.TryGetValue(side, out var offsets)) represented.Add(side, offsets = []);
+                if (!offsets.Add(offset)) problems[side] = "Two source fragments claim the same side amendment; use RAW.";
+            }
 
             WmlStaticSourceRange Range(ScenarioContentSourceEntry entry) =>
                 entry.Kind == ScenarioContentSourceKind.MacroInvocation ?
@@ -186,7 +219,7 @@ public static class WccScenarioSideTopologyPlanner
             }
         }
         catch (InvalidOperationException problem)
-        { return new(source, scenario, plan, null, entries, false, problem.Message, 0, ""); }
+        { return new(source, scenario, plan, null, entries, false, problem.Message, default, ""); }
     }
 
     public static WccScenarioSideTopologyEdit CreateEdit(WccScenarioSideTopologySnapshot snapshot,
@@ -221,7 +254,8 @@ public static class WccScenarioSideTopologyPlanner
             .Select(range => new WccScenarioFieldSourcePatch(range.StartOffset, range.Length, "")).ToList();
         if (edit.AddedCount > 0)
         {
-            var newline = edit.Source.Text.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : edit.Source.Text.Contains('\n') ? "\n" : "\r";
+            var line = edit.Snapshot.InsertionLine;
+            var newline = edit.Source.Text[line.ContentEndOffset..line.EndOffsetExclusive];
             var text = new StringBuilder();
             for (var index = 1; index <= edit.AddedCount; index++)
             {

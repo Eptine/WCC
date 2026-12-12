@@ -4,6 +4,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using Wcc.App.ViewModels.Wcc;
 using Wcc.Core.Campaigns;
+using Wcc.Core.Library;
 using Wcc.Core.Projects;
 using Wcc.Core.Scenarios;
 using Wcc.Core.Wml;
@@ -27,34 +28,70 @@ public partial class CampaignWindowViewModel
     // The collected host enters this scope only after Commit and candidate readback.
     // It permits adoption of an exact fresh display plan without inventing a campaign
     // contribution or granting another edit/write authority to the committed sources.
-    internal IDisposable? BeginCheckedCampaignEntryDisplayPublication(WccProjectSourceEditCandidate candidate)
+    internal IDisposable? BeginCheckedCampaignEntryDisplayPublication(WccProjectSourceEditCandidate candidate,
+        WccCommittedSourceChangeSet? changes, WccProjectSourceEditCoordinator coordinator, WccSavePerformanceCollector? measurements,
+        bool deferHiddenStructure = false)
     {
         lock (_campaignFieldGate)
         {
             var previous = _savedCampaignEntryPublication;
             RememberCheckedCampaignEntry(candidate);
-            if (_savedCampaignEntryPublication is not { } receipt || ReferenceEquals(previous, receipt)) return null;
-            var publication = new CheckedCampaignEntryDisplayPublication(this, receipt);
+            var receipt = ReferenceEquals(previous, _savedCampaignEntryPublication) ? null : _savedCampaignEntryPublication;
+            if (receipt is null && (changes is null || _project is null)) return null;
+            var publication = new CheckedCampaignEntryDisplayPublication(this, receipt)
+            {
+                Gameplay = changes is not null && _project is { } project
+                    ? new(project, changes, coordinator, measurements, deferHiddenStructure) : null
+            };
             _checkedCampaignEntryDisplayPublication = publication;
             return publication;
         }
     }
 
+    private sealed record CommittedGameplayPublication(WccProject Project, WccCommittedSourceChangeSet Changes,
+        WccProjectSourceEditCoordinator Coordinator, WccSavePerformanceCollector? Measurements, bool DeferHiddenStructure);
+
+    // The owned pass for this physical commit or its immediate full discovery
+    // recovery can designate the snapshot which it is about to publish.
+    internal void BindCheckedGameplayDisplaySnapshot(WccCommittedSourceChangeSet changes, WccLibrarySnapshot snapshot)
+    {
+        lock (_campaignFieldGate)
+            if (_checkedCampaignEntryDisplayPublication is { Gameplay: { } gameplay } active &&
+                ReferenceEquals(gameplay.Changes, changes))
+                active.GameplaySnapshot = snapshot;
+    }
+
+    private (CommittedGameplayPublication? Gameplay, bool DeferStructure) CaptureCommittedGameplayPublication(WccProject project,
+        WccLibrarySnapshot snapshot, long generation)
+    {
+        lock (_campaignFieldGate)
+        {
+            if (_checkedCampaignEntryDisplayPublication is not { Gameplay: { } gameplay } active ||
+                !ReferenceEquals(project, gameplay.Project) || generation != _campaignFieldGeneration ||
+                active.Receipt is not null && !ReferenceEquals(active.Receipt, _savedCampaignEntryPublication)) return default;
+            if (ReferenceEquals(active.GameplaySnapshot, snapshot)) return (gameplay, gameplay.DeferHiddenStructure);
+            // A custom refresh can publish its own snapshot. Its single-entry structure may still be
+            // read on tab activation from that fresh capture. Checked gameplay requires an exact snapshot.
+            return (null, active.GameplaySnapshot is null && gameplay.DeferHiddenStructure);
+        }
+    }
+
     private bool HasActiveCheckedCampaignEntryDisplayPublication =>
-        _checkedCampaignEntryDisplayPublication is { } publication &&
-        ReferenceEquals(publication.Receipt, _savedCampaignEntryPublication) &&
-        ReferenceEquals(publication.Receipt.Project, _project) &&
-        _campaignFieldConfiguration is { } configuration && configuration.Session == publication.Receipt.Session &&
-        configuration.RuntimeIdentity == publication.Receipt.ProfileIdentity &&
-        _project?.SourcePath is { } path && SamePresentationPath(path, publication.Receipt.ExpectedRoot.Path) &&
-        GetCurrentMainSourceRawWml() == publication.Receipt.ExpectedRoot.Text &&
+        _checkedCampaignEntryDisplayPublication is { Receipt: { } receipt } &&
+        ReferenceEquals(receipt, _savedCampaignEntryPublication) && ReferenceEquals(receipt.Project, _project) &&
+        _campaignFieldConfiguration is { } configuration && configuration.Session == receipt.Session &&
+        configuration.RuntimeIdentity == receipt.ProfileIdentity &&
+        _project?.SourcePath is { } path && SamePresentationPath(path, receipt.ExpectedRoot.Path) &&
+        GetCurrentMainSourceRawWml() == receipt.ExpectedRoot.Text &&
         _selectedCampaignEntry is { } selected &&
-        (selected.Identity == publication.Receipt.BeforeIdentity || selected.Identity == publication.Receipt.PublishedIdentity);
+        (selected.Identity == receipt.BeforeIdentity || selected.Identity == receipt.PublishedIdentity);
 
     private sealed class CheckedCampaignEntryDisplayPublication(CampaignWindowViewModel owner,
-        SavedCampaignEntryPublication receipt) : IDisposable
+        SavedCampaignEntryPublication? receipt) : IDisposable
     {
-        internal SavedCampaignEntryPublication Receipt { get; } = receipt;
+        internal SavedCampaignEntryPublication? Receipt { get; } = receipt;
+        internal CommittedGameplayPublication? Gameplay { get; init; }
+        internal WccLibrarySnapshot? GameplaySnapshot { get; set; }
         public void Dispose()
         {
             lock (owner._campaignFieldGate)
@@ -74,7 +111,7 @@ public partial class CampaignWindowViewModel
                 !ReferenceEquals(receipt.Project, _project) || _campaignFieldConfiguration is not { } configuration ||
                 configuration.Session != receipt.Session || configuration.RuntimeIdentity != receipt.ProfileIdentity ||
                 !configuration.Session.CanWrite || IsReadOnly || HasCampaignSourceDrafts || _campaignHasRawSourceChanges ||
-                _collectedSaveRecoveryPending || _campaignFieldSession.Recovery is not null ||
+                _collectedSaveRecoveryPending ||
                 _project?.SourcePath is not { } rootPath || !SamePresentationPath(rootPath, receipt.ExpectedRoot.Path) ||
                 GetCurrentMainSourceRawWml() != receipt.ExpectedRoot.Text ||
                 _selectedCampaignEntry?.Identity is not { } selected ||

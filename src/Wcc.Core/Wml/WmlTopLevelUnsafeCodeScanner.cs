@@ -63,7 +63,7 @@ public static class WmlTopLevelUnsafeCodeScanner
         return IsPlainComment(text);
     }
 
-    private static bool IsPlainComment(string text)
+    internal static bool IsPlainComment(string text)
         => text.StartsWith('#') && !ReservedCommands.Any(name => text[1..].TrimStart().StartsWith(name, StringComparison.OrdinalIgnoreCase));
 
     private static IEnumerable<WmlTopLevelCodeLine> CollectLexicalControls(WmlEditableBlock block,

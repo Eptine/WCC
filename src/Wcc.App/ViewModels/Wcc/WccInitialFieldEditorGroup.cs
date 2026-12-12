@@ -61,14 +61,7 @@ public sealed class WccInitialFieldEditorGroup : ViewModelBase
     {
         var visible = Fields.Where(row => row.IsVisible).ToArray();
         var hadVisible = HasVisibleFields;
-        for (var index = VisibleFields.Count - 1; index >= 0; index--)
-            if (!visible.Contains(VisibleFields[index])) VisibleFields.RemoveAt(index);
-        for (var index = 0; index < visible.Length; index++)
-        {
-            var oldIndex = VisibleFields.IndexOf(visible[index]);
-            if (oldIndex < 0) VisibleFields.Insert(index, visible[index]);
-            else if (oldIndex != index) VisibleFields.Move(oldIndex, index);
-        }
+        SyncAppearanceFields(VisibleFields, visible);
         var x = visible.SingleOrDefault(field => field.Key == "x");
         var y = visible.SingleOrDefault(field => field.Key == "y");
         var canPair = x is not null && y is not null && ReferenceEquals(x.Owner, y.Owner);
@@ -87,13 +80,21 @@ public sealed class WccInitialFieldEditorGroup : ViewModelBase
 
     private static void SyncAppearanceFields(ObservableCollection<WccInitialFieldEditorVm> rows, IReadOnlyList<WccInitialFieldEditorVm> wanted)
     {
+        if (rows.SequenceEqual(wanted)) return;
         for (var index = rows.Count - 1; index >= 0; index--)
-            if (!wanted.Contains(rows[index])) rows.RemoveAt(index);
+            if (!wanted.Any(row => row.Key == rows[index].Key)) rows.RemoveAt(index);
         for (var index = 0; index < wanted.Count; index++)
         {
-            var oldIndex = rows.IndexOf(wanted[index]);
-            if (oldIndex < 0) rows.Insert(index, wanted[index]);
-            else if (oldIndex != index) rows.Move(oldIndex, index);
+            var next = wanted[index];
+            if (index == rows.Count || rows[index].Key != next.Key)
+            {
+                var existing = rows.FirstOrDefault(row => row.Key == next.Key);
+                if (existing is null) { rows.Insert(index, next); continue; }
+                rows.Move(rows.IndexOf(existing), index);
+            }
+            // A side or difficulty change can replace the owner while keeping
+            // the field at its current position. Publish that change once.
+            if (!ReferenceEquals(rows[index], next)) rows[index] = next;
         }
     }
 }

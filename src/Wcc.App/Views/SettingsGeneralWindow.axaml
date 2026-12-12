@@ -114,11 +114,17 @@
 
       <Border Classes="panel" BorderThickness="1" Padding="12">
         <StackPanel Spacing="8">
-          <TextBlock Text="Import Options" FontWeight="Bold"/>
-          <CheckBox Content="Import core scenarios later"
-                    IsChecked="{Binding ImportCoreScenarios}"/>
-          <TextBlock Text="This checkbox is stored now, but not acted on yet in v0.1."
-                     TextWrapping="Wrap"/>
+          <TextBlock Text="Animation Editor" FontWeight="Bold"/>
+          <StackPanel Orientation="Horizontal" Spacing="8">
+            <TextBlock Text="Preview background" VerticalAlignment="Center"/>
+            <ComboBox ItemsSource="{Binding AnimationCanvasSettings.Options}"
+                      SelectedItem="{Binding AnimationCanvasSettings.Background, Mode=TwoWay}"/>
+            <TextBlock Text="Ground" VerticalAlignment="Center"/>
+            <ComboBox ItemsSource="{Binding AnimationCanvasSettings.TerrainOptions}"
+                      SelectedItem="{Binding AnimationCanvasSettings.Terrain, Mode=TwoWay}"/>
+          </StackPanel>
+          <CheckBox Content="Show dashed image outlines"
+                    IsChecked="{Binding AnimationCanvasSettings.ShowImageOutlines, Mode=TwoWay}"/>
         </StackPanel>
       </Border>
 

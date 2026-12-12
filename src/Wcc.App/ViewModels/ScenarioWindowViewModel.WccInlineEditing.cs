@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Globalization;
 using System.IO;
@@ -149,22 +150,26 @@ public partial class ScenarioWindowViewModel
         if (IsWccInlineSaveBusy) return;
         if (TrySetWccDifficultyValue(route, operation, text, inputKind, publish)) return;
         var hadDrafts = HasWccInlineDrafts;
+        var identity = WccInlineGroupIdentity(route);
+        var current = WccInlineDrafts.FirstOrDefault(draft => draft.GroupIdentity == identity);
+        var draftRoute = current?.Route ?? route;
+        var definition = WccInitialFieldDefinition(draftRoute);
+        if (inputKind == WccScenarioFieldValueInputKind.Literal && (operation == WmlFieldOperation.Set ||
+            definition is { Kind: ScenarioInitialFieldKind.Boolean, OwnerScope: ScenarioInitialFieldOwnerScope.Scenario or ScenarioInitialFieldOwnerScope.Side }))
+            draftRoute = BindCurrentScalarDraft(draftRoute);
         if (_wccInlineDraftState is null)
         {
-            _wccInlineDraftState = CaptureWccFieldSessionState(route);
+            _wccInlineDraftState = CaptureWccFieldSessionState(draftRoute);
             _wccInlineDraftAsset = _currentScenarioAsset;
             _wccInlineInstallPath = _wesnothSourceInstallPath;
         }
-        var identity = WccInlineGroupIdentity(route);
-        var current = WccInlineDrafts.FirstOrDefault(draft => draft.GroupIdentity == identity);
         var value = text;
-        var definition = WccInitialFieldDefinition(route);
         var same = inputKind == WccScenarioFieldValueInputKind.WmlExpression
-            ? string.Equals(value?.Trim(), (current?.Route ?? route).SourceValue?.Trim(), StringComparison.Ordinal)
+            ? string.Equals(value?.Trim(), draftRoute.SourceValue?.Trim(), StringComparison.Ordinal)
             : definition is not null
-                ? WccScenarioFieldValueCodec.InferInputKind((current?.Route ?? route).SourceValue) != WccScenarioFieldValueInputKind.WmlExpression &&
-                  WccScenarioFieldValueCodec.Equivalent(definition, current?.Route.Value ?? route.Value, value)
-                : SameWccInlineValue(route.Key, value?.Trim(), current?.Route.Value ?? route.Value);
+                ? WccScenarioFieldValueCodec.InferInputKind(draftRoute.SourceValue) != WccScenarioFieldValueInputKind.WmlExpression &&
+                  WccScenarioFieldValueCodec.Equivalent(definition, draftRoute.Value, value)
+                : SameWccInlineValue(route.Key, value?.Trim(), draftRoute.Value);
         if (operation != WmlFieldOperation.Remove && same)
         {
             if (current is not null) _wccInlineDrafts.Remove(current);
@@ -179,7 +184,7 @@ public partial class ScenarioWindowViewModel
                 ReferenceEquals(SelectedWccInitialLeader?.Owner, route.Owner)
                     ? SelectedSide?.DisplayName + " / " + SelectedWccInitialLeader.DisplayName : SelectedSide?.DisplayName;
             var label = ownerLabel + " / " + route.Key + " (" + _evaluationContext.DisplayName + ")";
-            var draft = new WccScenarioInlineDraft(identity, current?.Route ?? route, operation, text,
+            var draft = new WccScenarioInlineDraft(identity, draftRoute, operation, text,
                 current?.Label ?? label, error) { ValueInputKind = inputKind };
             if (current is null) _wccInlineDrafts.Add(draft);
             else _wccInlineDrafts[_wccInlineDrafts.IndexOf(current)] = draft;
@@ -266,124 +271,183 @@ public partial class ScenarioWindowViewModel
         return null;
     }
 
+    internal Func<Func<bool>, CancellationToken, Task<WccScenarioFieldBatchEditResult>>? HostedScenarioFieldSaveAsync { get; set; }
+    private readonly WccProjectSourceEditCoordinator _scenarioSaveCoordinator = new(collectDiagnostics: true, verifyLiveScenarioInputs: true);
+    private Func<bool>? _canJoinDirectScenarioFieldSave;
+    private long _scenarioFieldLoadVersion;
+
+    internal static WccScenarioFieldBatchEditResult ChangedScenarioFieldSave() => new(WccScenarioFieldEditStatus.StaleSession,
+        "The current scenario or drafts differ from the Save already in progress. Your pending changes remain open.");
+
+    internal Func<bool> CaptureScenarioFieldSaveBinding()
+    {
+        lock (_wccInitialFieldRefreshGate)
+        {
+            var loadVersion = _scenarioFieldLoadVersion;
+            var asset = _currentScenarioAsset;
+            var host = _sourceHostSession;
+            var scenarioIndex = SelectedScenario is null ? -1 : Scenarios.IndexOf(SelectedScenario);
+            var context = _evaluationContext.SemanticKey;
+            var state = _wccInlineDraftState;
+            var drafts = _wccInlineDrafts.ToArray();
+            return () =>
+            {
+                lock (_wccInitialFieldRefreshGate)
+                    return loadVersion == _scenarioFieldLoadVersion && ReferenceEquals(asset, _currentScenarioAsset) &&
+                        ReferenceEquals(host, _sourceHostSession) && context == _evaluationContext.SemanticKey &&
+                        scenarioIndex == (SelectedScenario is null ? -1 : Scenarios.IndexOf(SelectedScenario)) &&
+                        (!HasWccInlineDrafts || ReferenceEquals(state, _wccInlineDraftState) &&
+                            drafts.SequenceEqual(_wccInlineDrafts, ReferenceEqualityComparer.Instance) && GetWccInlineBindingProblem() is null);
+            };
+        }
+    }
+
     public Task<WccScenarioFieldBatchEditResult> SaveWccInlineDraftsAsync(CancellationToken cancellationToken = default)
     {
-        if (IsWccInlineSaveBusy)
-            return Task.FromResult(new WccScenarioFieldBatchEditResult(WccScenarioFieldEditStatus.InvalidRequest,
-                "The collected save is already running."));
-        return _wccInlineSaveTask = SaveWccInlineDraftsCoreAsync(cancellationToken);
+        lock (_wccInitialFieldRefreshGate)
+        {
+            if (_wccInlineSaveTask is { IsCompleted: false } running)
+                return _canJoinDirectScenarioFieldSave?.Invoke() == false ? Task.FromResult(ChangedScenarioFieldSave()) : running.WaitAsync(cancellationToken);
+            var completion = new TaskCompletionSource<WccScenarioFieldBatchEditResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _wccInlineSaveTask = completion.Task;
+            _ = CompleteWccInlineSaveAsync(completion, cancellationToken);
+            return completion.Task;
+        }
     }
 
     public Task WaitForWccInlineSaveAsync(CancellationToken cancellationToken = default) =>
         _wccInlineSaveTask?.WaitAsync(cancellationToken) ?? Task.CompletedTask;
 
+    private async Task CompleteWccInlineSaveAsync(TaskCompletionSource<WccScenarioFieldBatchEditResult> completion,
+        CancellationToken cancellationToken)
+    {
+        try { completion.TrySetResult(await SaveWccInlineDraftsCoreAsync(cancellationToken)); }
+        catch (OperationCanceledException) { completion.TrySetResult(RefuseScenarioFieldSave("The check was cancelled. Your drafts are retained.")); }
+        catch (Exception exception) { completion.TrySetException(exception); }
+        finally
+        {
+            lock (_wccInitialFieldRefreshGate)
+                if (ReferenceEquals(_wccInlineSaveTask, completion.Task)) _canJoinDirectScenarioFieldSave = null;
+        }
+    }
+
     private async Task<WccScenarioFieldBatchEditResult> SaveWccInlineDraftsCoreAsync(CancellationToken cancellationToken)
     {
-        if (HasSelectedCampaignFieldDrafts)
-            return new(WccScenarioFieldEditStatus.InvalidRequest, "Use the shared Save to check these changes in the selected campaign's declared contexts.");
-        if (WccInlineDrafts.Any(draft => draft.Difficulty is not null))
-            return new(WccScenarioFieldEditStatus.InvalidRequest,
-                "Use the shared Save for pending difficulty conversions and field changes.");
-        if ((HasWccSideFlagDrafts || HasWccEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft))
-            return new(WccScenarioFieldEditStatus.InvalidRequest,
-                "Use the shared Save for the pending flag preset, event and field changes.");
-        if (IsWccInlineSaveBusy)
-            return new(WccScenarioFieldEditStatus.InvalidRequest, "The collected save is already running.");
-        if (!HasWccInlineDrafts || _wccInlineDraftState is null)
-            return new(WccScenarioFieldEditStatus.InvalidRequest, "There are no inline source changes to save.");
-        var problem = WccInlineDrafts.FirstOrDefault(draft => draft.ValidationError is not null)?.ValidationError
-            ?? GetWccInlineBindingProblem();
-        if (problem is not null)
+        var hosted = HostedScenarioFieldSaveAsync;
+        if (!IsWccInlineSaveBusy || hosted is null)
         {
-            _wccInlineDraftStatus = Status = problem;
-            RaiseWccInlineDraftsChanged();
-            return new(WccScenarioFieldEditStatus.InvalidRequest, problem);
+            if (HasSelectedCampaignFieldDrafts)
+                return RefuseScenarioFieldSave("Use the shared Save to check these changes in the selected campaign's declared contexts.");
+            if (WccInlineDrafts.Any(draft => draft.Difficulty is not null))
+                return RefuseScenarioFieldSave("Use the shared Save for pending difficulty conversions and field changes.");
+            if (HasWccSideFlagDrafts || HasWccEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft)
+                return RefuseScenarioFieldSave("Use the shared Save for the pending flag preset, event and field changes.");
+            if (!HasWccInlineDrafts || _wccInlineDraftState is null)
+                return RefuseScenarioFieldSave("There are no inline source changes to save.");
         }
-        var state = _wccInlineDraftState;
-        var proposals = WccInlineDrafts.Select(draft => new WccScenarioFieldEditProposal(
-            draft.Route, draft.Operation, draft.Route.Key == "turns" ? NormalizeWccInlineRequestedValue(draft.Text) : draft.Text)
-            { ValueInputKind = draft.ValueInputKind }).ToArray();
+        _canJoinDirectScenarioFieldSave = CaptureScenarioFieldSaveBinding();
+        if (hosted is not null) return await hosted(_canJoinDirectScenarioFieldSave, cancellationToken);
+        var editor = CaptureCollectedScenarioSave(out var problem);
+        if (editor is null) return RefuseScenarioFieldSave(problem ?? "The scenario fields could not be collected.");
+        if (editor.Request.LoadedScenarioContexts.Count == editor.State.Plan?.Contexts.Count &&
+            editor.State.Owner is { TagName: "side", Parent: { TagName: "scenario" } scenarioOwner })
+            editor = editor with { State = editor.State with { Owner = scenarioOwner } };
         var asset = _currentScenarioAsset!;
         var generation = _sourceHostGeneration;
-        var scenarioIndex = SelectedScenario is null ? 0 : Scenarios.IndexOf(SelectedScenario);
-        var sideIndex = GetAuthoredSideIndex(SelectedSide);
-        var selectedOwner = SelectedSide?.IsGenerated == true ? SelectedStaticSideOwner : null;
-        var selectedLeader = SelectedWccInitialLeader;
-        _wccInlineSaveProgressVersion++;
-        _wccInlinePreviewProgress = null;
-        _isWccInlineSaveBusy = true;
-        _wccInlineSaveProgressStatus = "Checking and saving changes in every campaign difficulty…";
-        _wccInlineDraftStatus = Status = _wccInlineSaveProgressStatus;
-        RaiseWccInlineDraftsChanged();
-        RaiseInitialScalarFieldsChanged();
+        bool IsCurrent() => generation == _sourceHostGeneration && editor.IsCurrent();
+        WccScenarioFieldBatchEditResult? committed = null;
+        CollectedSaveAuthorityChanging += _scenarioSaveCoordinator.InvalidateSession;
         try
         {
-            var result = await WccFieldEditSession.SaveBatchAsync(state, proposals, cancellationToken);
-            if (result.Review is { } review)
-                _wccInlineReviewSummary = string.Join("\n", review.Fields.SelectMany(field => field.Contexts.Select(context =>
-                    field.Route.Key + " / " + context.DisplayName + ": " + (context.OldValue ?? "(absent)") + " → " +
-                    (context.NewValue ?? "(absent)"))).Concat(review.Contexts.SelectMany(context => context.CoupledEffects.Select(effect =>
-                        context.DisplayName + ": " + effect))));
+            editor.RevokeCompetingAuthority();
+            editor.Begin("Checking and saving changes in every campaign difficulty…");
+            if (!IsCurrent() || !await _scenarioSaveCoordinator.SetSessionAsync([editor.State], cancellationToken) || !IsCurrent())
+                return ChangedScenarioFieldSave();
+
+            var prepared = await Task.Run(async () => await _scenarioSaveCoordinator.PrepareAsync([editor.Request], cancellationToken), cancellationToken);
+            if (!prepared.IsPrepared || prepared.Ticket is null)
+            {
+                if (prepared.Status == WccProjectSourceEditStatus.RecoveryRequired) BlockCollectedSaveForRecovery();
+                _wccInlineDraftStatus = Status = prepared.Diagnostic;
+                return prepared.AsScenarioFieldBatchResult(editor.State.Source);
+            }
+            if (!IsCurrent()) return ChangedScenarioFieldSave();
+            var saved = await Task.Run(async () => await _scenarioSaveCoordinator.CommitAsync(prepared.Ticket, cancellationToken), cancellationToken);
+            var result = saved.AsScenarioFieldBatchResult(editor.State.Source);
             if (!result.IsSuccess)
             {
+                if (saved.Status == WccProjectSourceEditStatus.RecoveryRequired) BlockCollectedSaveForRecovery();
                 _wccInlineDraftStatus = Status = result.Diagnostic;
                 return result;
             }
-            _wccInlineSaveProgressStatus = "Changes saved. Refreshing the source and preview…";
-            RaiseWccInlineDraftsChanged();
-            // Persistence succeeded. Do not allow navigation or a spent caller
-            // cancellation to omit the fresh physical-file reimport.
-            var text = await File.ReadAllTextAsync(state.Source.Path);
-            if (generation != _sourceHostGeneration || !ReferenceEquals(asset, _currentScenarioAsset))
+            committed = result;
+            var text = await File.ReadAllTextAsync(editor.State.Source.Path);
+            var written = saved.Candidate!.Files.Single(file => PathsEqual(file.Source.Path, editor.State.Source.Path));
+            if (written.CandidateSource.Text != text || !editor.CanPublish())
             {
                 _wccInlineDraftStatus = Status = "The changes were saved. Reload their source before further editing.";
                 return result;
             }
-            _wccInlineDrafts.Clear();
-            _wccInlineDraftState = null;
-            _wccInlineDraftAsset = null;
-            _wccInlineInstallPath = null;
-            if (selectedOwner is not null && result.Candidate is { } candidate)
+            using (DeferCollectedSourcePreview(text))
             {
-                _pendingWccSideSelection = owner => SameMappedOwner(selectedOwner, owner, candidate);
-                _pendingWccSideSelectionPath = candidate.CandidateSource.Path;
+                if (!editor.Publish(text))
+                {
+                    _wccInlineDraftStatus = Status = "The changes were saved, but the editor changed during publication. Reload their source.";
+                    return result;
+                }
+                if (editor.Request.InitialSettings is null) RememberScenarioFieldSaveReview(result.Review);
+                editor.Begin("Changes saved. Refreshing the source and preview…");
+                await RefreshSourceLibraryAfterCommitAsync(result.CommittedChanges);
+                editor.RememberSelection(saved.Candidate!);
             }
-            if (result.Candidate is { } leaderCandidate)
-                RememberWccInitialLeaderSelection(selectedLeader, leaderCandidate);
-            _wccInlineDraftStatus = null;
-            RaiseWccInlineDraftsChanged();
-            await PublishSavedScenarioSourceAsync(asset, text, scenarioIndex, sideIndex,
-                result.Status == WccScenarioFieldEditStatus.SucceededWithCleanupWarning
-                    ? "Changes saved. " + result.Diagnostic : "Changes saved; refreshing the WCC preview.");
-            if (ReferenceEquals(asset, _currentScenarioAsset) && PathsEqual(state.Source.Path, _currentSourcePath ?? LoadedPath) &&
+            if (ReferenceEquals(asset, _currentScenarioAsset) && PathsEqual(editor.State.Source.Path, _currentSourcePath ?? LoadedPath) &&
                 !_staticInitialValuesTask.IsCompleted)
             {
-                // Only the indicator follows the final background preview. Save,
-                // navigation and editing retain their existing task lifetimes.
                 var preview = new WccInlinePreviewProgress(_staticInitialValuesTask, _staticInitialValuesGeneration,
-                    _wccInlineSaveProgressVersion, asset, state.Source.Path);
+                    _wccInlineSaveProgressVersion, asset, editor.State.Source.Path);
                 _wccInlinePreviewProgress = preview;
                 _ = ObserveWccInlinePreviewProgressAsync(preview);
             }
+            Status = result.Status == WccScenarioFieldEditStatus.SucceededWithCleanupWarning
+                ? "Changes saved. " + result.Diagnostic : "Changes saved.";
             return result;
         }
         catch (OperationCanceledException)
         {
-            _wccInlineDraftStatus = Status = "The check was cancelled. Your drafts are retained.";
-            return new(WccScenarioFieldEditStatus.InvalidRequest, _wccInlineDraftStatus);
+            if (committed is null) return RefuseScenarioFieldSave("The check was cancelled. Your drafts are retained.");
+            _wccInlineDraftStatus = Status = "The changes were saved, but the preview refresh was cancelled.";
+            return committed;
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidOperationException)
+        catch (Exception exception) when (committed is not null || exception is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
         {
-            _wccInlineDraftStatus = Status = "Could not finish the collected save: " + exception.Message;
-            return new(WccScenarioFieldEditStatus.InvalidRequest, _wccInlineDraftStatus);
+            if (committed is null) return RefuseScenarioFieldSave("Could not finish the collected save: " + exception.Message);
+            _wccInlineDraftStatus = Status = "The changes were saved, but their preview could not refresh: " + exception.Message;
+            return committed;
         }
         finally
         {
-            _isWccInlineSaveBusy = false;
-            RaiseWccInlineDraftsChanged();
-            RaiseEditingStateChanged();
-            RaiseInitialScalarFieldsChanged();
+            CollectedSaveAuthorityChanging -= _scenarioSaveCoordinator.InvalidateSession;
+            _scenarioSaveCoordinator.InvalidateSession();
+            editor.End();
         }
+    }
+
+    private WccScenarioFieldBatchEditResult RefuseScenarioFieldSave(string diagnostic)
+    {
+        _wccInlineDraftStatus = Status = diagnostic;
+        RaiseWccInlineDraftsChanged();
+        return new(WccScenarioFieldEditStatus.InvalidRequest, diagnostic);
+    }
+
+    internal void RememberScenarioFieldSaveReview(WccScenarioFieldBatchReviewResult? review)
+    {
+        if (review is null) return;
+        _wccInlineReviewSummary = string.Join("\n", review.Fields.SelectMany(field => field.Contexts.Select(context =>
+            field.Route.Key + " / " + context.DisplayName + ": " + (context.OldValue ?? "(absent)") + " → " +
+            (context.NewValue ?? "(absent)"))).Concat(review.Contexts.SelectMany(context => context.CoupledEffects.Select(effect =>
+                context.DisplayName + ": " + effect))));
+        OnPropertyChanged(nameof(WccInlineReviewSummary));
+        OnPropertyChanged(nameof(HasWccInlineReview));
     }
 
     private async Task ObserveWccInlinePreviewProgressAsync(WccInlinePreviewProgress preview)
@@ -411,30 +475,6 @@ public partial class ScenarioWindowViewModel
     {
         OnPropertyChanged(nameof(IsWccInlineSaveProgressVisible));
         OnPropertyChanged(nameof(WccInlineSaveProgressStatus));
-    }
-
-    private static bool SameMappedOwner(WmlStaticScalarOwner before, WmlStaticScalarOwner after,
-        WccScenarioFieldBatchCandidate candidate)
-    {
-        bool SameRange(WmlStaticSourceRange? old, WmlStaticSourceRange? fresh)
-        {
-            if (old is null || fresh is null) return false;
-            var mapped = PathsEqual(old.Source.Path, candidate.Source.Path) ? candidate.MapRange(old) : old;
-            return mapped is not null && PathsEqual(mapped.Source.Path, fresh.Source.Path) &&
-                mapped.StartOffset == fresh.StartOffset && mapped.Length == fresh.Length;
-        }
-        if (!SameRange(before.OpeningOrigin, after.OpeningOrigin) ||
-            before.OpeningExpansionStack.Count != after.OpeningExpansionStack.Count) return false;
-        for (var index = 0; index < before.OpeningExpansionStack.Count; index++)
-        {
-            var old = before.OpeningExpansionStack[index];
-            var fresh = after.OpeningExpansionStack[index];
-            if (old.MacroName != fresh.MacroName || !SameRange(old.Definition, fresh.Definition) ||
-                old.InvocationOrigins.Count != fresh.InvocationOrigins.Count) return false;
-            for (var origin = 0; origin < old.InvocationOrigins.Count; origin++)
-                if (!SameRange(old.InvocationOrigins[origin], fresh.InvocationOrigins[origin])) return false;
-        }
-        return true;
     }
 
     private static string WccInlineGroupIdentity(WccScenarioFieldRoute route) =>

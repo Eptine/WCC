@@ -5,6 +5,7 @@ using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Wcc.Core.Campaigns;
+using Wcc.Core.Instrumentation;
 using Wcc.Core.Library;
 using Wcc.Core.References;
 using Wcc.Core.Wml;
@@ -85,7 +86,7 @@ public partial class ScenarioWindowViewModel
         // reset has its own explicit revocation entrypoint above.
         if (!Require(ReadInputCurrent(), "stale input host")) { Record("ignored stale request"); return; }
         CapturedScenarioEvaluationBinding? next = null;
-        if (Require(catalog is not null, "missing catalog") && Require(scenarios is { IsComplete: true }, "missing or incomplete full catalog") &&
+        if (Require(catalog is not null, "missing catalog") && Require(scenarios is { HasReadableFields: true }, "missing or unreadable catalog") &&
             Require(membership is not null, "missing membership") && Require(snapshot is not null, "missing snapshot") &&
             Require(root is not null, "missing root revision") && Require(ReferenceEquals(root!.Snapshot, snapshot), "root snapshot mismatch") &&
             Require(catalog!.Capture.IsCaptureComplete, "incomplete capture") &&
@@ -160,12 +161,18 @@ public partial class ScenarioWindowViewModel
         {
             var occurrences = binding.Membership.Owners.Where(item => item.Context.SemanticKey == context.SemanticKey).Take(2).ToArray();
             var captured = binding.Scope.Scenarios.Contexts.SingleOrDefault(item => item.Context.SemanticKey == context.SemanticKey);
-            if (occurrences.Length == 1 && captured is { IsComplete: true } &&
+            if (occurrences.Length == 1 && captured is { HasReadableFields: true } &&
                 ReferenceEquals(occurrences[0].Evaluation, captured.Evaluation) &&
                 captured.Projection.Owners.Any(owner => ReferenceEquals(owner, occurrences[0].Owner)) &&
                 binding.Scope.Values.TryGetValue(context.SemanticKey, out var values))
+            {
+                WccResolverPerformance.Count("scenario.preview.context", detail:
+                    values.IsValueCreated ? "existing catalog values" : "adapt catalog projection");
                 return values.Value;
+            }
         }
+        WccResolverPerformance.Count("scenario.preview.context", detail:
+            binding is null ? "evaluate without catalog binding" : "evaluate missing catalog context");
         return await evaluate().ConfigureAwait(false);
     }
 
@@ -183,11 +190,13 @@ public partial class ScenarioWindowViewModel
             Catalog = catalog; Scenarios = scenarios; Snapshot = snapshot; RootSelection = root;
             VisibleRevisions = visible; AddonsPath = addons; ProfileIdentity = profile;
             Values = scenarios.Contexts.ToDictionary(item => item.Context.SemanticKey,
-                item => new Lazy<StaticInitialValuesResult>(() => new(item.Projection, true, null, true)
+                item => new Lazy<StaticInitialValuesResult>(() => new(item.Projection, item.IsComplete,
+                    item.IsComplete ? null : item.Diagnostics.FirstOrDefault(), true)
                 {
                     CanWarmDeclaredContexts = true,
-                    ImageResources = new Lazy<WccCapturedImageResourceContext>(() =>
-                        WccCapturedImageResourceContext.Create(catalog.Capture, item.Evaluation, item.Projection)),
+                    ScalarSourceCapture = catalog.Capture,
+                    ImageResources = item.IsComplete || item.Projection.HasOnlyLocalInvocationFailures ? new Lazy<WccCapturedImageResourceContext>(() =>
+                        WccCapturedImageResourceContext.Create(catalog.Capture, item.Evaluation, item.Projection)) : null,
                     ReferenceEvidence = WmlEditorReferenceEvidence.FromEvaluation(item.Evaluation)
                 }), StringComparer.Ordinal);
         }

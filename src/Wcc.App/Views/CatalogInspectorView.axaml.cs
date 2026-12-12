@@ -1,6 +1,7 @@
 using Avalonia.Controls;
 using Avalonia.Controls.Selection;
 using Avalonia.Interactivity;
+using Avalonia.Platform.Storage;
 using Avalonia.VisualTree;
 using System.Collections.Generic;
 using System.Linq;
@@ -16,9 +17,39 @@ public partial class CatalogInspectorView : UserControl
         if (DataContext is not AppShellViewModel vm || TopLevel.GetTopLevel(this) is not Window owner) return;
         var model = await vm.CreateLibraryUnitTypeWizardModelAsync();
         if (model is null) return;
+        if (sender is MenuItem { Tag: "Core" }) model.IsCopyCoreMode = true;
+        if (sender is MenuItem { Tag: "Library" }) model.IsCopyLibraryMode = true;
         var window = new UnitTypeCreationWindow(model);
         var request = await window.ShowDialog<UnitTypeCreationRequest?>(owner);
         if (request is not null) await vm.CreateLibraryUnitTypeAsync(request);
+    }
+
+    private async void ChooseLibraryUnitFileClicked(object? sender, RoutedEventArgs args)
+    {
+        if (DataContext is not AppShellViewModel vm || TopLevel.GetTopLevel(this) is not Window owner) return;
+        var files = await owner.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+        {
+            Title = "Choose a unit file", AllowMultiple = false,
+            FileTypeFilter = [new FilePickerFileType("Wesnoth unit") { Patterns = ["*.cfg"] }]
+        });
+        if (files.Count != 1 || !ReferenceEquals(vm, DataContext) || !vm.IsLibraryWorkspace) return;
+        var path = files[0].Path.LocalPath;
+        using var model = await vm.CreateLibraryUnitFileWizardModelAsync(path);
+        if (model is null || vm.LibrarySnapshot is not { } snapshot) return;
+        var records = snapshot.GetStoragePathCandidates(path).Select(file => file.Id).ToArray();
+        if (!await model.PickCopyFileAsync(path, records, async picker =>
+        {
+            var window = new CatalogPickerWindow(picker);
+            await window.ShowDialog(owner);
+            return window.WasAccepted ? window.SelectedSelections.SingleOrDefault() : null;
+        })) return;
+        var request = await new UnitTypeCreationWindow(model).ShowDialog<UnitTypeCreationRequest?>(owner);
+        if (request is not null) await vm.CreateLibraryUnitTypeAsync(request);
+    }
+
+    private void ManageLibraryRacesClicked(object? sender, RoutedEventArgs args)
+    {
+        if (DataContext is AppShellViewModel vm) vm.SelectedLibraryTabIndex = 8;
     }
 
     private AppShellViewModel? _subscribedViewModel;
@@ -35,7 +66,7 @@ public partial class CatalogInspectorView : UserControl
     {
         SubscribeToViewModel();
 
-        if (DataContext is AppShellViewModel vm)
+        if (DataContext is AppShellViewModel { IsLibraryWorkspace: true } vm)
             await vm.PrepareCatalogInspectorTabAsync(CatalogTabs.SelectedIndex);
     }
 
@@ -79,7 +110,7 @@ public partial class CatalogInspectorView : UserControl
 
     private async void CatalogTabsSelectionChanged(object? sender, SelectionChangedEventArgs e)
     {
-        if (sender is not TabControl || DataContext is not AppShellViewModel vm)
+        if (!ReferenceEquals(e.Source, CatalogTabs) || DataContext is not AppShellViewModel { IsLibraryWorkspace: true } vm)
             return;
 
         await vm.PrepareCatalogInspectorTabAsync(CatalogTabs.SelectedIndex);
@@ -118,8 +149,8 @@ public partial class CatalogInspectorView : UserControl
 
     private async void ViewModelPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
-        if (e.PropertyName == nameof(AppShellViewModel.LibrarySnapshot) &&
-            DataContext is AppShellViewModel vm)
+        if (e.PropertyName is nameof(AppShellViewModel.LibrarySnapshot) or nameof(AppShellViewModel.IsLibraryWorkspace) &&
+            DataContext is AppShellViewModel { IsLibraryWorkspace: true } vm)
         {
             await vm.PrepareCatalogInspectorTabAsync(CatalogTabs.SelectedIndex);
         }

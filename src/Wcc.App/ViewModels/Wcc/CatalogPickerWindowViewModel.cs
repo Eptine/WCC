@@ -2,22 +2,36 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Linq;
+using System.Threading.Tasks;
+using Avalonia.Threading;
 using Wcc.App.ViewModels.Wcc;
 using Wcc.Core.Library;
 using Wcc.Core.Units;
 
 namespace Wcc.App.ViewModels;
 
-public class CatalogPickerWindowViewModel : ViewModelBase
+public class CatalogPickerWindowViewModel : ViewModelBase, IDisposable
 {
     private readonly List<CatalogPickerOptionVm> _allOptions = new();
     private readonly Dictionary<CatalogPickerOptionVm, int> _initialSelectionOrder = new();
     private readonly bool _allowMultiple;
+    private bool _regroupQueued;
+    private bool _disposed;
 
     public ObservableCollection<CatalogPickerOptionVm> FilteredOptions { get; } = new();
 
     public string TitleText { get; }
     public string DescriptionText { get; }
+    public Func<IReadOnlyList<CatalogPickerSelection>, Task<string?>>? CheckNewSelectionsAsync { private get; init; }
+    private string? _selectionProblem;
+    public string? SelectionProblem
+    {
+        get => _selectionProblem;
+        private set { if (SetField(ref _selectionProblem, value)) OnPropertyChanged(nameof(HasSelectionProblem)); }
+    }
+    public bool HasSelectionProblem => SelectionProblem is not null;
+    private bool _checkingSelection;
+    public bool IsCheckingSelection { get => _checkingSelection; private set => SetField(ref _checkingSelection, value); }
 
     private string? _searchText;
     public string? SearchText
@@ -79,6 +93,8 @@ public class CatalogPickerWindowViewModel : ViewModelBase
                 EmissionKind = option.EmissionKind,
                 PreviewPath = option.PreviewPath,
                 PreviewPathResolver = option.PreviewPathResolver,
+                PreviewPathResolverAsync = option.PreviewPathResolverAsync,
+                CapturedUnitPreview = option.CapturedUnitPreview,
                 PreviewImageExpression = option.PreviewImageExpression,
                 PreviewImageExpressionResolver = option.PreviewImageExpressionResolver,
                 PreviewHint = option.PreviewHint,
@@ -93,10 +109,21 @@ public class CatalogPickerWindowViewModel : ViewModelBase
                 IsChecked = isInitiallyChecked
             };
 
+            vm.BindLibraryUnit(option.FindLibraryUnit?.Invoke());
             vm.PropertyChanged += (_, e) =>
             {
-                if (e.PropertyName != nameof(CatalogPickerOptionVm.IsChecked) || !vm.IsChecked)
-                    return;
+                if (e.PropertyName == nameof(CatalogPickerOptionVm.RaceId) && !_regroupQueued && !_disposed)
+                {
+                    _regroupQueued = true;
+                    Dispatcher.UIThread.Post(() =>
+                    {
+                        _regroupQueued = false;
+                        if (!_disposed) RebuildFilter();
+                    }, DispatcherPriority.Background);
+                }
+                if (e.PropertyName != nameof(CatalogPickerOptionVm.IsChecked)) return;
+                SelectionProblem = null;
+                if (!vm.IsChecked) return;
 
                 foreach (var other in _allOptions)
                 {
@@ -105,10 +132,7 @@ public class CatalogPickerWindowViewModel : ViewModelBase
 
                     if (!_allowMultiple ||
                         (other.EmissionKind == vm.EmissionKind &&
-                         string.Equals(
-                             other.ValueId,
-                             vm.ValueId,
-                             StringComparison.OrdinalIgnoreCase) &&
+                         CatalogPickerSelection.ValueComparer(vm.EmissionKind).Equals(other.ValueId, vm.ValueId) &&
                          !(other.LibrarySourceFileId is { } otherFile && vm.LibrarySourceFileId is { } selectedFile &&
                            otherFile != selectedFile)))
                     {
@@ -123,6 +147,32 @@ public class CatalogPickerWindowViewModel : ViewModelBase
         }
 
         RebuildFilter();
+    }
+
+    public async Task<bool> CheckSelectionAsync()
+    {
+        if (IsCheckingSelection) return false;
+        if (CheckNewSelectionsAsync is not { } check) return true;
+        var added = _allOptions.Where(option => option.IsChecked && !_initialSelectionOrder.ContainsKey(option))
+            .Select(option => option.ToSelection()).ToArray();
+        if (added.Length == 0) return true;
+        IsCheckingSelection = true;
+        try
+        {
+            SelectionProblem = await check(added);
+            return SelectionProblem is null;
+        }
+        finally { IsCheckingSelection = false; }
+    }
+
+    public void Dispose()
+    {
+        _disposed = true;
+        foreach (var option in _allOptions)
+        {
+            option.BindLibraryUnit(null);
+            option.RetirePreview();
+        }
     }
 
     public string GetSelectedCsv()
@@ -172,7 +222,8 @@ public class CatalogPickerWindowViewModel : ViewModelBase
         var query = SearchText?.Trim();
         var groupUnits = _allOptions.Any(option => option.RaceId is not null);
         var visibleOptions = groupUnits
-            ? _allOptions.OrderBy(option => option.RaceHeading, StringComparer.OrdinalIgnoreCase)
+            ? _allOptions.OrderBy(option => string.IsNullOrWhiteSpace(option.RaceId))
+                .ThenBy(option => option.RaceHeading, StringComparer.OrdinalIgnoreCase)
                 .ThenBy(option => option.ValueId, StringComparer.OrdinalIgnoreCase)
             : _allOptions.AsEnumerable();
         string? previousRace = null;
@@ -205,10 +256,7 @@ public class CatalogPickerWindowViewModel : ViewModelBase
             var candidates = options.Where(option =>
                     !matched.ContainsKey(option) &&
                     option.EmissionKind == selection.EmissionKind &&
-                    string.Equals(
-                        option.ValueId,
-                        selection.EmittedValue,
-                        StringComparison.OrdinalIgnoreCase))
+                    CatalogPickerSelection.ValueComparer(selection.EmissionKind).Equals(option.ValueId, selection.EmittedValue))
                 .ToArray();
             if (candidates.Length == 0)
             {

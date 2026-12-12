@@ -27,6 +27,14 @@ public static class WmlContainerChildBlockScanner
                 container,
                 new HashSet<string>(StringComparer.OrdinalIgnoreCase));
 
+            if (editable.Lines.Any(WmlAllBlockScanner.MayContainCompactClosers))
+            {
+                // A read-only template can end before its container on the same
+                // physical line. Whole-line field and child editors keep their own checks.
+                result.AddRange(WmlAllBlockScanner.FindPairedBlocks(container.RawText, childTagName,
+                    rootsOnly: false, parentTag: containerTagName));
+                continue;
+            }
             var spans = WmlDirectChildBlockScanner.FindSpans(editable, childTagName);
 
             foreach (var span in spans)

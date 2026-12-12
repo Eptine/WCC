@@ -13,6 +13,8 @@ public static class WmlCheckDiagnosticOrdering
                 WmlCheckSeverity.Information => 2,
                 _ => 3
             })
+            .ThenBy(item => item.IsContextRootCause ? 0 : 1)
+            .ThenBy(item => item.IsContextRootCause ? item.EvaluationOrder ?? int.MaxValue : int.MaxValue)
             .ThenBy(item => item.Location.Path, StringComparer.Ordinal)
             .ThenBy(item => item.Location.StartOffset)
             .ThenBy(item => item.Code, StringComparer.Ordinal);

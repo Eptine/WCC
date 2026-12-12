@@ -37,6 +37,12 @@ public sealed class WccLibrarySnapshot
         PackagesById = packagesById;
         RevisionsById = revisionsById;
         SourceFilesById = sourceFilesById;
+        // Keep all rows at a physical path, including multiple indexed revisions.
+        // Older indexes can contain relative or malformed storage paths. Their
+        // matching rules stay with the caller, using the original candidate set.
+        _sourceFilesByStoragePath = sourceFilesById.Values.Where(file => !string.IsNullOrWhiteSpace(file.StoragePath))
+            .ToLookup(file => NormalizedStoragePath(file.StoragePath),
+                OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         EntitiesById = entitiesById;
         ReferencesById = referencesById;
         _entitiesByType = entitiesByType;
@@ -49,6 +55,7 @@ public sealed class WccLibrarySnapshot
     }
 
     private readonly FrozenDictionary<WccEntityTypeId, WccEntityRecord[]> _entitiesByType;
+    private readonly ILookup<string?, WccSourceFileRecord> _sourceFilesByStoragePath;
     private readonly FrozenDictionary<WccScopedSymbolKey, WccEntityRecord[]> _definitionsByScopedSymbol;
     private readonly FrozenDictionary<WccUnscopedSymbolKey, WccEntityRecord[]> _definitionsByUnscopedSymbol;
     private readonly FrozenDictionary<WccEntityId, WccReferenceRecord[]> _outgoingReferences;
@@ -56,12 +63,46 @@ public sealed class WccLibrarySnapshot
     private readonly FrozenDictionary<WccSourceFileId, WccReferenceRecord[]> _fileReferences;
 
     public WccLibraryManifest Manifest { get; }
+    // Only coordinator-produced snapshots have bounded, detached raw input seeds.
+    // Public entity/reference dictionaries cannot mutate these private copies.
+    internal WccPublishedAnalysisCache? PublishedAnalysisInputs { get; set; }
+    internal IReadOnlyDictionary<WccSourceFileId, WccDiagnosticRecord> ObsoleteFileAnalyses { get; set; }
+        = FrozenDictionary<WccSourceFileId, WccDiagnosticRecord>.Empty;
+    internal WccDiagnosticRecord? FindObsoleteAnalysisWarning(WccSourceFileRecord file)
+    {
+        if (!ObsoleteFileAnalyses.TryGetValue(file.Id, out var warning) ||
+            !SourceFilesById.TryGetValue(file.Id, out var prior)) return null;
+        return prior.PackageRevisionId == file.PackageRevisionId && prior.ContentHash == file.ContentHash &&
+            prior.StoragePath == file.StoragePath && prior.RelativePath == file.RelativePath &&
+            prior.FileType == file.FileType && prior.LastWriteTimeUtc == file.LastWriteTimeUtc &&
+            prior.Length == file.Length && prior.LicenseOverride is null && file.LicenseOverride is null ? warning : null;
+    }
+
+    /// <summary>True for the exact obsolete-format diagnostic recorded on the prior snapshot
+    /// and retained for an unchanged, unrequested historical revision.</summary>
+    public bool RetainedHistoricalAnalysisWarning(WccLibrarySnapshot prior, WccDiagnosticRecord warning)
+        => warning.SourceFileId is { } id && ObsoleteFileAnalyses.TryGetValue(id, out var current) &&
+            ReferenceEquals(current, warning) && prior.ObsoleteFileAnalyses.TryGetValue(id, out var previous) &&
+            ReferenceEquals(current, previous) && !ReferenceEquals(this, prior);
     public FrozenDictionary<WccPackageId, WccPackageRecord> PackagesById { get; }
     public FrozenDictionary<WccPackageRevisionId, WccPackageRevisionRecord> RevisionsById { get; }
     public FrozenDictionary<WccSourceFileId, WccSourceFileRecord> SourceFilesById { get; }
     public FrozenDictionary<WccEntityId, WccEntityRecord> EntitiesById { get; }
     public FrozenDictionary<WccReferenceId, WccReferenceRecord> ReferencesById { get; }
     public IReadOnlyList<WccDiagnosticRecord> Diagnostics { get; }
+
+    /// <summary>Limit a physical path comparison to matching indexed rows. Callers keep their
+    /// original path and revision checks, including any legacy-path handling and duplicate rules.</summary>
+    public IEnumerable<WccSourceFileRecord> GetStoragePathCandidates(string? path)
+        => NormalizedStoragePath(path) is { } normalized && !_sourceFilesByStoragePath.Contains(null)
+            ? _sourceFilesByStoragePath[normalized] : SourceFilesById.Values;
+
+    private static string? NormalizedStoragePath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path)) return null;
+        try { return Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)); }
+        catch (Exception error) when (error is ArgumentException or IOException or NotSupportedException) { return null; }
+    }
 
     public IReadOnlyList<WccEntityRecord> FindEntities(WccEntityTypeId entityType)
         => _entitiesByType.TryGetValue(entityType, out var entries)
@@ -134,6 +175,14 @@ public sealed class WccLibrarySnapshot
 
 public static class WccLibrarySnapshotBuilder
 {
+    internal static WccDiagnosticRecord UnsupportedFileAnalysis(WccSourceFileRecord file, int version) => new()
+    {
+        Code = "library.unsupported_file_analysis_version",
+        Message = $"Cached analysis for {file.RelativePath} uses format {version} and was ignored.",
+        Severity = WccDiagnosticSeverity.Warning,
+        SourceFileId = file.Id
+    };
+
     public static WccLibrarySnapshot Build(
         WccLibraryManifest manifest,
         IEnumerable<WccFileAnalysis> analyses,
@@ -205,13 +254,7 @@ public static class WccLibrarySnapshotBuilder
 
             if (analysis.FormatVersion != WccLibraryFormat.CurrentFileAnalysisVersion)
             {
-                diagnostics.Add(new WccDiagnosticRecord
-                {
-                    Code = "library.unsupported_file_analysis_version",
-                    Message = $"Cached analysis for {sourceFile.RelativePath} uses format {analysis.FormatVersion} and was ignored.",
-                    Severity = WccDiagnosticSeverity.Warning,
-                    SourceFileId = sourceFile.Id
-                });
+                diagnostics.Add(UnsupportedFileAnalysis(sourceFile, analysis.FormatVersion));
                 continue;
             }
 

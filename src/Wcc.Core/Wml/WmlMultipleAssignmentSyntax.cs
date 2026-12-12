@@ -143,6 +143,53 @@ public static class WmlMultipleAssignmentSyntax
         return true;
     }
 
+    // External text can cross a deleted statement only when both sides of that
+    // gap form a continuation. start == end denotes the fully composed source.
+    internal static bool RemovalMayJoinOperands(string text, int start, int end, CancellationToken cancellationToken,
+        bool otherCutsMayChangePredecessor = false)
+    {
+        if (FindContinuedOperand(text, end, cancellationToken) is null) return false;
+        // A different deletion can remove the apparent preceding statement in
+        // an original evaluation. Its output positions describe the old text.
+        if (otherCutsMayChangePredecessor) return true;
+        var last = start;
+        while (last > 0 && IsSyntaxWhitespace(text[last - 1])) last--;
+        if (last == 0) return false;
+        var line = last;
+        while (line > 0 && text[line - 1] is not ('\r' or '\n')) line--;
+        // With no line comment, a completed quoted/raw/invocation token ends
+        // at its closing delimiter. A real trailing plus is still visible.
+        if (!text.AsSpan(line, last - line).Contains('#')) return text[last - 1] == '+';
+
+        // A '#' on the preceding line may be inside a multiline literal, or an
+        // ordinary comment may hide the last significant token several lines back.
+        var mayContinue = false;
+        for (var cursor = 0; cursor < last;)
+        {
+            if ((cursor & 4095) == 0) cancellationToken.ThrowIfCancellationRequested();
+            if (WmlEditorAnalysis.TryReadProtectedValueRegion(text, cursor, out var tokenEnd, out var complete, cancellationToken))
+            {
+                if (!complete || tokenEnd > start) return true;
+                mayContinue = false;
+                cursor = tokenEnd;
+            }
+            else if (text[cursor] == '#')
+            {
+                var commentEnd = PhysicalLineEnd(text, cursor);
+                // In authored WML different arms may precede this point. Only an
+                // ordinary comment (or textdomain) preserves a known predecessor.
+                if (IsContinuationBoundaryDirective(text, cursor, commentEnd)) mayContinue = true;
+                cursor = commentEnd;
+            }
+            else
+            {
+                if (!IsSyntaxWhitespace(text[cursor])) mayContinue = text[cursor] == '+';
+                cursor++;
+            }
+        }
+        return mayContinue;
+    }
+
     internal static int? FindContinuedOperand(string text, int offset, CancellationToken cancellationToken)
     {
         var cursor = offset;
@@ -154,11 +201,7 @@ public static class WmlMultipleAssignmentSyntax
             var end = PhysicalLineEnd(text, cursor);
             // Existing statement policy permits ordinary comments and textdomain
             // metadata between literal operands, never conditional/control code.
-            var wordEnd = cursor + 1;
-            while (wordEnd < end && char.IsAsciiLetter(text[wordEnd])) wordEnd++;
-            var directive = text[(cursor + 1)..wordEnd];
-            if (directive is "ifdef" or "ifndef" or "ifhave" or "ifnhave" or "ifver" or "ifnver" or
-                "define" or "undef" or "else" or "endif" or "enddef" or "arg" or "endarg" or "error" or "warning" or "deprecated") return null;
+            if (IsContinuationBoundaryDirective(text, cursor, end)) return null;
             cursor = end;
         }
         if (cursor < text.Length && text[cursor] == '_')
@@ -175,6 +218,14 @@ public static class WmlMultipleAssignmentSyntax
         for (var end = cursor; end < text.Length && text[end] is not ('\r' or '\n' or '#' or ',' or '+'); end++)
             if (text[end] is '=' or '[' or ']') return null;
         return cursor;
+    }
+
+    private static bool IsContinuationBoundaryDirective(string text, int hash, int end)
+    {
+        var wordEnd = hash + 1;
+        while (wordEnd < end && char.IsAsciiLetter(text[wordEnd])) wordEnd++;
+        return text[(hash + 1)..wordEnd] is "ifdef" or "ifndef" or "ifhave" or "ifnhave" or "ifver" or "ifnver" or
+            "define" or "undef" or "else" or "endif" or "enddef" or "arg" or "endarg" or "error" or "warning" or "deprecated";
     }
 
     private static bool IsKey(string key) => key.Length != 0 &&

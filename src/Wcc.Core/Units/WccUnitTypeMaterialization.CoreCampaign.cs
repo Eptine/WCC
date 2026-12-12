@@ -227,7 +227,7 @@ public static partial class WccUnitTypeMaterializationPlanner
             catch (Exception failure) when (failure is InvalidOperationException or ArgumentException) { return failure.Message; }
         }
         foreach (var capture in plan.CoreCampaignHelpers.Select(helper => helper.Capture).Distinct())
-            if (WccStaticSourceCapture.VerifyCapturedMacroClosure(capture) is { } inventory) return inventory;
+            if (WccStaticSourceCapture.VerifyCapturedMacroClosure(capture, plan.ResourceReads) is { } inventory) return inventory;
         foreach (var expected in plan.CoreCampaignHelpers.SelectMany(helper => helper.TextRevisions).DistinctBy(text => text.SourcePath, StringComparer.OrdinalIgnoreCase))
         {
             var current = WccTextDiskRevisionCapture.Capture(expected.ProjectRootPath, expected.SourcePath, expected.Text);

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Wcc.App.ViewModels.Wcc;
+using Wcc.Core.Scenarios;
 
 namespace Wcc.App.ViewModels;
 
@@ -30,7 +31,14 @@ public partial class CampaignWindowViewModel
         BufferCampaignTextInput(field, booleanOverride ? "boolean" : "value", booleanOverride ? text ?? "" : text,
             () => _campaignFields.Contains(field) && field.CanEdit,
             () => booleanOverride ? field.BooleanOverrideText : field.Value,
-            value => { if (booleanOverride) field.BooleanOverrideText = value; else field.Value = value; },
+            value =>
+            {
+                if (booleanOverride) field.BooleanOverrideText = value;
+                else if (field.Key is "start_year" or "end_year" && field.IsUsingDefault)
+                    // A later edit to the inherited date may now match this explicit input.
+                    SetCampaignFieldValue(field.Owner, field.Key, value, WccScenarioFieldValueCodec.InferInputKind(value));
+                else field.Value = value;
+            },
             field.RefreshBufferedText);
 
     internal bool BufferCampaignTextInput(object owner, string slot, string? text, Func<bool> isCurrent,
@@ -38,7 +46,7 @@ public partial class CampaignWindowViewModel
     {
         lock (_campaignFieldGate)
         {
-            if (IsCampaignFieldSaveBusy || _campaignFieldSession.IsBusy) return false;
+            if (IsCampaignFieldSaveBusy) return false;
             var key = (owner, slot);
             if (_campaignTextInputs.TryGetValue(key, out var existing))
             {
@@ -104,6 +112,7 @@ public partial class CampaignWindowViewModel
             foreach (var key in keys) _campaignTextInputs.Remove(key);
             if (keys.Length == 0) return;
             _campaignTextInputVersion++;
+            if (!HasCampaignSourceDrafts) _campaignDraftBinding = null;
             field.RefreshBufferedText(); RaiseCampaignTextInputState();
         }
     }

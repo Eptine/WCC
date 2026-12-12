@@ -91,7 +91,6 @@ public partial class AppShellViewModel : ViewModelBase
     // Lazy rebuild flags
     // ---------------------------------------------------------------------
     private bool _areDirectPresetCatalogsDirty = true;
-    private bool _areDirectPresetCatalogsBuilt;
 
     private const string UndefinedRaceKey = "__undefined__";
 
@@ -113,8 +112,15 @@ public partial class AppShellViewModel : ViewModelBase
 
             // Workspace tabs do not replace the open sources. Keep drafts and warmed previews.
             _selectedWorkspaceIndex = value;
+            CampaignEditor.SetCampaignStructureVisible(IsProjectWorkspace && SelectedTabIndex == 0);
+            ScenarioEditor.SetScenarioTabVisible(IsProjectWorkspace && SelectedTabIndex == 1);
             if (value == 0)
+            {
                 RestoreLibraryPickerProjection();
+                CheckVisibleCampaignProblems();
+            }
+            else
+                _ = EnsureStandaloneLibraryCurrentAsync();
             OnPropertyChanged();
             OnPropertyChanged(nameof(IsProjectWorkspace));
             OnPropertyChanged(nameof(IsLibraryWorkspace));
@@ -132,11 +138,14 @@ public partial class AppShellViewModel : ViewModelBase
         get => _selectedTabIndex;
         set
         {
-            if (value is < 0 or > 2) return;
+            if (value is < 0 or > 3) return;
             // Campaign, Scenario and Units stay open together until a source changes.
             if (SetField(ref _selectedTabIndex, value))
             {
-                RestoreLibraryPickerProjection();
+                CampaignEditor.SetCampaignStructureVisible(IsProjectWorkspace && SelectedTabIndex == 0);
+                ScenarioEditor.SetScenarioTabVisible(IsProjectWorkspace && SelectedTabIndex == 1);
+                if (value != 3) RestoreLibraryPickerProjection();
+                else CheckVisibleCampaignProblems();
                 OnPropertyChanged(nameof(IsPackageScenarioRawToolbarVisible));
             }
         }
@@ -151,6 +160,7 @@ public partial class AppShellViewModel : ViewModelBase
     public CampaignWindowViewModel CampaignEditor { get; } = new();
     public ScenarioWindowViewModel ScenarioEditor { get; } = new();
     public MainWindowViewModel UnitEditor { get; } = new();
+    public AnimationCanvasSettingsViewModel AnimationCanvasSettings { get; }
     public MainWindowViewModel LibraryUnitEditor { get; } = new();
     public PresetManagerWindowViewModel LibraryMovementTypeManager { get; private set; } = null!;
     public PresetManagerWindowViewModel LibraryTraitManager { get; private set; } = null!;
@@ -212,7 +222,21 @@ public partial class AppShellViewModel : ViewModelBase
         }
     }
 
-    public WccLibrarySnapshot? LibrarySnapshot { get; private set; }
+    private WccLibrarySnapshot? _librarySnapshot;
+    private bool _showingStoredManagedLibrary;
+    private long _storedManagedWriteGeneration;
+    private long _publishedStoredManagedWriteGeneration;
+    public WccLibrarySnapshot? LibrarySnapshot
+    {
+        get => _librarySnapshot;
+        private set
+        {
+            _projectSourceSnapshot = null;
+            _projectRuntimeExclusions = null;
+            _showingStoredManagedLibrary = false;
+            _librarySnapshot = value;
+        }
+    }
     public event EventHandler? LibrarySnapshotChanged;
 
     public IReadOnlyList<WccEntityRecord> GetActiveMacroDefinitions(
@@ -402,9 +426,9 @@ public partial class AppShellViewModel : ViewModelBase
             var fingerprint = string.IsNullOrWhiteSpace(pin.ContentFingerprint)
                 ? "fingerprint unavailable"
                 : $"fingerprint {pin.ContentFingerprint[..Math.Min(12, pin.ContentFingerprint.Length)]}…";
-            var availability = LibrarySnapshot is null
+            var availability = ProjectSourceSnapshot is null
                 ? "library not ready"
-                : IsPinnedCoreRevisionAvailable(LibrarySnapshot, pin)
+                : IsPinnedCoreRevisionAvailable(ProjectSourceSnapshot, pin)
                     ? "available"
                     : "currently unavailable; WCC will not substitute another Core";
             return $"Exact Core revision: Wesnoth {pin.ExactWesnothVersion}, {fingerprint}; " +
@@ -490,6 +514,8 @@ public partial class AppShellViewModel : ViewModelBase
                 return;
 
             UnitEditor.SetReadOnly(value.IsReadOnly || value.Scope == WccEditorSessionScope.Project && RequiresSelectedCampaignUnitInspection);
+            UnitEditor.ConfigureUnitConditionPlan(value.Scope == WccEditorSessionScope.Project ? _campaignFieldEvaluationPlan : null);
+            UnitEditor.UseManagedPackageImageImporter = value.Scope == WccEditorSessionScope.Library;
             UnitEditor.SetWritablePackageAssetRoot(
                 value.CanImportPackageAssets ? value.AssetRootPath : null);
             OnPropertyChanged(nameof(UnitSessionLabel));
@@ -536,10 +562,10 @@ public partial class AppShellViewModel : ViewModelBase
     private readonly List<ProjectUnitWorkspaceEntryVm> _allProjectReferencedUnitEntries = new();
     private readonly List<ProjectUnitWorkspaceEntryVm> _allProjectUnresolvedUnitEntries = new();
 
-    public ObservableCollection<ProjectUnitWorkspaceEntryVm> ProjectOwnedUnitEntries { get; } = new();
-    public ObservableCollection<ProjectUnitWorkspaceEntryVm> ProjectReferencedUnitEntries { get; } = new();
-    public ObservableCollection<ProjectUnitWorkspaceEntryVm> ProjectUnresolvedUnitEntries { get; } = new();
-    public ObservableCollection<ProjectUnitRaceGroupVm> ProjectUnitRaceGroups { get; } = new();
+    public UnitBrowserCollection<ProjectUnitWorkspaceEntryVm> ProjectOwnedUnitEntries { get; } = new();
+    public UnitBrowserCollection<ProjectUnitWorkspaceEntryVm> ProjectReferencedUnitEntries { get; } = new();
+    public UnitBrowserCollection<ProjectUnitWorkspaceEntryVm> ProjectUnresolvedUnitEntries { get; } = new();
+    public UnitBrowserCollection<ProjectUnitRaceGroupVm> ProjectUnitRaceGroups { get; } = new();
 
     private ProjectUnitWorkspaceEntryVm? _selectedProjectUnitEntry;
     public ProjectUnitWorkspaceEntryVm? SelectedProjectUnitEntry
@@ -559,6 +585,10 @@ public partial class AppShellViewModel : ViewModelBase
                     value.IsSelected = true;
 
                 OnPropertyChanged(nameof(IsUnresolvedProjectUnitSelected));
+                OnPropertyChanged(nameof(CanDetachSidebarUnit));
+                OnPropertyChanged(nameof(CanRemoveSidebarUnitDefinition));
+                OnPropertyChanged(nameof(CanOpenSidebarUnitRemoval));
+                OnPropertyChanged(nameof(CanCloneProjectSidebarUnit));
                 OnPropertyChanged(nameof(IsProjectUnitEditorVisible));
                 OnPropertyChanged(nameof(IsUnitWorkspaceEmptyMessageVisible));
             }
@@ -566,15 +596,20 @@ public partial class AppShellViewModel : ViewModelBase
     }
 
     private string? _projectUnitSearchText;
+    private Dictionary<string, bool>? _projectExpansionBeforeSearch;
     public string? ProjectUnitSearchText
     {
         get => _projectUnitSearchText;
         set
         {
+            if (string.IsNullOrWhiteSpace(_projectUnitSearchText) && !string.IsNullOrWhiteSpace(value))
+                lock (_unitDisplaySync)
+                    _projectExpansionBeforeSearch = ProjectUnitRaceGroups.ToDictionary(g => g.RaceKey, g => g.IsExpanded, StringComparer.OrdinalIgnoreCase);
             if (!SetField(ref _projectUnitSearchText, value))
                 return;
 
             ApplyProjectUnitWorkspaceFilter();
+            if (string.IsNullOrWhiteSpace(value)) _projectExpansionBeforeSearch = null;
         }
     }
 
@@ -639,21 +674,26 @@ public partial class AppShellViewModel : ViewModelBase
     public bool CanSaveCurrentContext => HasPendingEditorChanges && !IsShellBusy;
 
     // Catalog inspector - units
-    public ObservableCollection<UnitTypeCatalogEntryVm> CatalogInspectorUnitEntries { get; } = new();
-    public ObservableCollection<UnitSidebarRaceGroupVm> CatalogInspectorUnitRaceGroups { get; } = new();
+    public UnitBrowserCollection<UnitTypeCatalogEntryVm> CatalogInspectorUnitEntries { get; } = new();
+    public UnitBrowserCollection<UnitSidebarRaceGroupVm> CatalogInspectorUnitRaceGroups { get; } = new();
     public bool HasCatalogInspectorUnitRaceGroups => CatalogInspectorUnitRaceGroups.Count > 0;
 
     private string? _catalogInspectorUnitSearchText;
+    private Dictionary<string, bool>? _catalogExpansionBeforeSearch;
 
     public string? CatalogInspectorUnitSearchText
     {
         get => _catalogInspectorUnitSearchText;
         set
         {
+            if (string.IsNullOrWhiteSpace(_catalogInspectorUnitSearchText) && !string.IsNullOrWhiteSpace(value))
+                lock (_unitDisplaySync)
+                    _catalogExpansionBeforeSearch = CatalogInspectorUnitRaceGroups.ToDictionary(g => g.RaceKey, g => g.IsExpanded, StringComparer.OrdinalIgnoreCase);
             if (!SetField(ref _catalogInspectorUnitSearchText, value))
                 return;
 
             RefreshCatalogInspectorUnitEntries();
+            if (string.IsNullOrWhiteSpace(value)) _catalogExpansionBeforeSearch = null;
         }
     }
 
@@ -690,6 +730,7 @@ public partial class AppShellViewModel : ViewModelBase
                 return;
 
             LibraryUnitEditor.SetReadOnly(value.IsReadOnly);
+            LibraryUnitEditor.UseManagedPackageImageImporter = value.Scope == WccEditorSessionScope.Library;
             LibraryUnitEditor.SetWritablePackageAssetRoot(
                 value.CanImportPackageAssets ? value.AssetRootPath : null);
             OnPropertyChanged(nameof(LibraryUnitSessionLabel));
@@ -800,7 +841,7 @@ public partial class AppShellViewModel : ViewModelBase
 
     private bool SaveCurrentUnitIfDirty(
         bool refreshCatalogEntries = false,
-        bool refreshSidebarEntries = false)
+        bool refreshSidebarEntries = false, IndexedDefinitionRefresh? definitionRefresh = null)
     {
         if (!_unitEditorDirty)
             return true;
@@ -887,7 +928,8 @@ public partial class AppShellViewModel : ViewModelBase
 
         if (!UnitEditor.RebaseSavedUnitSource())
             Status = "The unit was saved. Reopen its source to refresh the editor.";
-        _ = RefreshOwnedLibraryPackageIndexAsync();
+        if (definitionRefresh is null) _ = RefreshOwnedLibraryPackageIndexAsync();
+        else definitionRefresh.ManagedLibraryChanged = true;
 
         if (refreshCatalogEntries)
             RefreshUnitCatalogEntries();
@@ -898,7 +940,37 @@ public partial class AppShellViewModel : ViewModelBase
         return true;
     }
 
-    private bool SaveCurrentScenarioIfDirty()
+    private bool CheckUnchangedProjectScenarioIfDirty()
+    {
+        if (!_scenarioEditorDirty || ScenarioSession.Scope != WccEditorSessionScope.Project || HasProjectScenarioSourceEdit)
+            return true;
+
+        var identity = CapturePendingEditorIdentity();
+        var version = ScenarioEditor.EditVersion;
+        if (!ProjectSession.CanWrite || !ScenarioSession.CanWrite || ScenarioSession.RootPath is not { } root ||
+            !PathsEqual(ProjectSession.RootPath, root) || identity.Scenario is null ||
+            identity.Project?.ProjectScenarioFiles.Contains(identity.Scenario) != true)
+        {
+            Status = "The scenario no longer belongs to the open writable project. Its changes remain pending.";
+            return false;
+        }
+        var result = ScenarioEditor.CheckUnchangedProjectScenarioModel(root);
+        if (!result.IsSuccess)
+        {
+            Status = FormatWorkingCopySaveFailure(result);
+            return false;
+        }
+        if (identity.IsCurrent(this) && ScenarioEditor.EditVersion == version)
+        {
+            ClearCurrentScenarioDirty();
+            if (identity.IsCurrent(this) && ScenarioEditor.EditVersion == version && !HasScenarioWorkingCopyChanges)
+                return true;
+        }
+        Status = "The scenario changed while checking its saved source. Its current edits remain pending.";
+        return false;
+    }
+
+    private bool SaveCurrentScenarioIfDirty(IndexedDefinitionRefresh? definitionRefresh = null)
     {
         if (ScenarioEditor.HasWccSourceRecipeDrafts)
         {
@@ -915,7 +987,8 @@ public partial class AppShellViewModel : ViewModelBase
             Status = "Save the pending field edits before saving other scenario changes.";
             return false;
         }
-        if (!_scenarioEditorDirty)
+        if (!CheckUnchangedProjectScenarioIfDirty()) return false;
+        if (!HasScenarioWorkingCopyChanges)
             return true;
 
         var currentAsset = ScenarioEditor.CurrentScenarioAsset;
@@ -930,36 +1003,70 @@ public partial class AppShellViewModel : ViewModelBase
         if (ScenarioSession.Scope == WccEditorSessionScope.Project)
         {
             var project = CampaignEditor.CurrentProject;
-            if (project is null ||
+            if (!ProjectSession.CanWrite || !PathsEqual(ProjectSession.RootPath, ScenarioSession.RootPath) || project is null ||
                 !project.ProjectScenarioFiles.Any(asset => ReferenceEquals(asset, currentAsset)))
             {
                 Status = "Could not save the current scenario because it is not part of the open project.";
                 return false;
             }
         }
-        else if (ScenarioSession.Scope == WccEditorSessionScope.LooseFile &&
+        else if (ScenarioSession.Scope != WccEditorSessionScope.LooseFile ||
                  !StandaloneScenarioFiles.Any(asset => ReferenceEquals(asset.Asset, currentAsset)))
         {
             Status = "Could not save the current scenario because its loose-file session is no longer open.";
             return false;
         }
 
-        var result = ScenarioEditor.SaveCurrentWorkingCopyFile(ScenarioSession.RootPath);
+        var savedVersion = ScenarioEditor.EditVersion;
+        var savedProject = CampaignEditor.CurrentProject;
+        var savedSession = ScenarioSession;
+        var opening = _openPackageBaseline;
+        WccWorkingCopyTextSaveResult result;
+        if (savedSession.Scope == WccEditorSessionScope.Project)
+        {
+            var source = CaptureProjectScenarioSourceEdit(out var problem);
+            if (source is null) { Status = problem ?? "The project scenario edit could not be checked."; return false; }
+            _flushingProjectSource = true;
+            ScenarioEditor.CollectedSaveAuthorityChanging += _collectedSaveCoordinator.InvalidateSession;
+            try
+            {
+                result = source.SaveWorkingCopy(_collectedSaveCoordinator, () =>
+                {
+                    ScenarioEditor.BlockCollectedSaveForRecovery();
+                    CampaignEditor.BlockCollectedSaveForRecovery();
+                });
+            }
+            finally
+            {
+                ScenarioEditor.CollectedSaveAuthorityChanging -= _collectedSaveCoordinator.InvalidateSession;
+                _flushingProjectSource = false;
+            }
+        }
+        else result = ScenarioEditor.SaveCurrentWorkingCopyFile(savedSession.RootPath);
         if (!result.IsSuccess)
         {
             Status = FormatWorkingCopySaveFailure(result);
             return false;
         }
 
+        var sameSource = ReferenceEquals(savedProject, CampaignEditor.CurrentProject) && savedSession == ScenarioSession &&
+            ReferenceEquals(currentAsset, ScenarioEditor.CurrentScenarioAsset);
+        if (savedSession.Scope == WccEditorSessionScope.Project && result.CommittedChanges is { } changes)
+        {
+            if (definitionRefresh is not null) definitionRefresh.Collect(changes);
+            else if (ReferenceEquals(savedProject, CampaignEditor.CurrentProject)) _ = RefreshCommittedProjectSourceIndexAsync(changes);
+            else if (opening.IsCompletedSuccessfully) opening.Result?.RecordCommitted(changes);
+        }
+        if (!sameSource || ScenarioEditor.EditVersion != savedVersion || result.ErrorMessage is not null)
+        {
+            Status = result.ErrorMessage ?? "The scenario was saved. The editor changed during publication; its current edits remain open.";
+            return false;
+        }
         ClearCurrentScenarioDirty();
-
-        if (result.Changed && ScenarioSession.Scope == WccEditorSessionScope.Project)
-            _ = RefreshConfiguredLibraryIndexAsync();
-
         return true;
     }
 
-    private bool SaveLibraryUnitIfDirty()
+    private bool SaveLibraryUnitIfDirty(IndexedDefinitionRefresh? definitionRefresh = null)
     {
         if (!_libraryUnitEditorDirty)
             return true;
@@ -1005,17 +1112,13 @@ public partial class AppShellViewModel : ViewModelBase
         if (!LibraryUnitEditor.RebaseSavedUnitSource())
             Status = "The Library unit was saved. Reopen its source to refresh the editor.";
         ClearLibraryUnitDirty();
-        _ = RefreshOwnedLibraryPackageIndexAsync();
+        if (definitionRefresh is null) _ = RefreshOwnedLibraryPackageIndexAsync();
+        else definitionRefresh.ManagedLibraryChanged = true;
         return true;
     }
 
-    private bool SaveCurrentCampaignIfDirty()
+    private bool CheckUnchangedCampaignIfDirty()
     {
-        if (CampaignEditor.HasCampaignSourceDrafts || CampaignEditor.IsCampaignFieldSaveBusy)
-        {
-            Status = "Save the pending campaign field edits before writing other campaign changes.";
-            return false;
-        }
         if (!_campaignEditorDirty)
             return true;
 
@@ -1029,7 +1132,7 @@ public partial class AppShellViewModel : ViewModelBase
             return false;
         }
 
-        var result = CampaignEditor.SaveCurrentWorkingCopyMainFile(descriptor.RootDirectory);
+        var result = CampaignEditor.CheckUnchangedCampaignModel(descriptor.RootDirectory);
         if (!result.IsSuccess)
         {
             Status = FormatWorkingCopySaveFailure(result);
@@ -1037,22 +1140,17 @@ public partial class AppShellViewModel : ViewModelBase
         }
 
         ClearCurrentCampaignDirty();
-        ConfigureScenarioEvaluationPlan(project);
-
-        if (result.Changed)
-            _ = RefreshConfiguredLibraryIndexAsync();
-
         return true;
     }
 
     private bool SaveCurrentEditorsIfDirty(
         bool refreshCatalogEntries = false,
-        bool refreshSidebarEntries = false)
+        bool refreshSidebarEntries = false, IndexedDefinitionRefresh? definitionRefresh = null)
     {
+        if (IsGlobalSaveBusy || _flushingProjectSource) { Status = "Wait for the current Save before replacing or leaving this source."; return false; }
+        if (ProjectSourceRecovery is { } sourceRecovery) { Status = DescribeCollectedSaveResult(sourceRecovery); return false; }
         if (HasPackageScenarioRawDraft)
         { Status = "Use the shared Save or Discard for pending package RAW text."; return false; }
-        if (_wmlDefinitionRecovery is { } recovery)
-        { Status = DescribeWmlDefinitionResult(recovery); SetGlobalSaveError(true); return false; }
         if (_wmlDefinitionRefreshTask is { IsCompleted: false })
         { Status = "The shared definition was saved. Wait for its campaign previews to refresh."; return false; }
         if (ScenarioEditor.HasWccSourceRecipeDrafts)
@@ -1075,10 +1173,30 @@ public partial class AppShellViewModel : ViewModelBase
             Status = "Save the pending field edits before leaving this source.";
             return false;
         }
-        return SaveCurrentCampaignIfDirty() &&
-               SaveCurrentScenarioIfDirty() &&
-               SaveCurrentUnitIfDirty(refreshCatalogEntries, refreshSidebarEntries) &&
-               SaveLibraryUnitIfDirty();
+        var writesProjectSource = (_campaignEditorDirty || CampaignEditor.HasAppliedCampaignRawEdit) && ProjectSession.CanWrite ||
+                                  HasScenarioWorkingCopyChanges && ScenarioSession.Scope == WccEditorSessionScope.Project && ScenarioSession.CanWrite;
+        if (writesProjectSource && !CanWriteOpenPackageNow()) return false;
+        if (!CheckUnchangedProjectScenarioIfDirty()) return false;
+        if (CampaignEditor.HasAppliedCampaignRawEdit)
+        {
+            var campaign = CampaignEditor.CaptureAppliedCampaignRawSave(out var problem);
+            if (campaign is null) { Status = problem; return false; }
+            var scenario = HasProjectScenarioSourceEdit ? CaptureProjectScenarioSourceEdit(out problem) : null;
+            if (HasProjectScenarioSourceEdit && scenario is null) { Status = problem; return false; }
+            _flushingProjectSource = true;
+            try
+            {
+                if (!SaveAppliedCampaignRawAsync(campaign, scenario, CaptureCampaignRawCompanions(scenario is not null),
+                        CancellationToken.None, synchronous: true, definitionRefresh: definitionRefresh).GetAwaiter().GetResult()) return false;
+            }
+            catch (Exception exception)
+            { Status = "Could not finish saving the applied RAW before leaving this source: " + exception.Message; return false; }
+            finally { _flushingProjectSource = false; }
+        }
+        return CheckUnchangedCampaignIfDirty() &&
+               SaveCurrentScenarioIfDirty(definitionRefresh) &&
+               SaveCurrentUnitIfDirty(refreshCatalogEntries, refreshSidebarEntries, definitionRefresh) &&
+               SaveLibraryUnitIfDirty(definitionRefresh);
     }
 
     private static string FormatWorkingCopySaveFailure(WccWorkingCopyTextSaveResult result)
@@ -1202,7 +1320,7 @@ public partial class AppShellViewModel : ViewModelBase
                 .Discover(mainText!, mainSourcePath!, compatibility)
                 .ToArray();
 
-        var snapshot = LibrarySnapshot;
+        var snapshot = IsProjectWorkspace ? ProjectSourceSnapshot : LibrarySnapshot;
         IReadOnlySet<WccPackageRevisionId>? visibleRevisionIds = null;
         if (snapshot is not null)
         {
@@ -1263,6 +1381,9 @@ public partial class AppShellViewModel : ViewModelBase
             sourcePath,
             "Read-only full source WML for the active editor. Unsaved structured field changes are included in this view.");
     }
+
+    internal bool IsDisplayedLibraryManager(PresetManagerWindowViewModel manager)
+        => IsLibraryWorkspace && ReferenceEquals(GetLibraryManagerForTab(SelectedLibraryTabIndex), manager);
 
     private PresetManagerWindowViewModel? GetLibraryManagerForTab(int tabIndex)
         => tabIndex switch
@@ -1439,7 +1560,7 @@ public partial class AppShellViewModel : ViewModelBase
         SelectedMacroCatalogEntry is null
             ? "No macro selected."
             : SelectedMacroCatalogEntry.IsPickerEligible
-                ? "Eligible as a reusable preset candidate for v0.1."
+                ? "Available in the preset picker."
                 : "Catalog-only for now; not a safe reusable preset candidate.";
 
     public string SelectedMacroTemplatedPathStatus =>
@@ -1470,7 +1591,10 @@ public partial class AppShellViewModel : ViewModelBase
         _libraryIndexStore = new JsonWccLibraryStore(_libraryIndexRoot);
         _settingsFilePath = settingsFilePath;
         if (scenarioEditor is not null) ScenarioEditor = scenarioEditor;
+        ScenarioEditor.SetScenarioTabVisible(IsProjectWorkspace && SelectedTabIndex == 1);
         _settings = WccSettingsStorage.Load(_settingsFilePath);
+        AnimationCanvasSettings = new(_settings, SaveSettings);
+        UnitEditor.AnimationCanvasSettings = LibraryUnitEditor.AnimationCanvasSettings = AnimationCanvasSettings;
         WesnothInstallationProfiles = new ObservableCollection<WccWesnothInstallationProfile>(
             _settings.WesnothInstallationProfiles);
         _activeWesnothInstallationProfileNameDraft =
@@ -1478,31 +1602,31 @@ public partial class AppShellViewModel : ViewModelBase
         RefreshWesnothInstallationIdentity(persistChanges: true);
         LibraryMovementTypeManager = new PresetManagerWindowViewModel(
             this,
-            new MovementTypePresetManagerAdapter());
+            new MovementTypePresetManagerAdapter(), embedded: true);
         LibraryTraitManager = new PresetManagerWindowViewModel(
             this,
-            new TraitPresetManagerAdapter());
+            new TraitPresetManagerAdapter(), embedded: true);
         LibraryScheduleManager = new PresetManagerWindowViewModel(
             this,
-            new SchedulePresetManagerAdapter());
+            new SchedulePresetManagerAdapter(), embedded: true);
         LibraryAbilityManager = new PresetManagerWindowViewModel(
             this,
-            new AbilityPresetManagerAdapter());
+            new AbilityPresetManagerAdapter(), embedded: true);
         LibraryWeaponSpecialManager = new PresetManagerWindowViewModel(
             this,
-            new WeaponSpecialPresetManagerAdapter());
+            new WeaponSpecialPresetManagerAdapter(), embedded: true);
         LibraryRaceManager = new PresetManagerWindowViewModel(
             this,
-            new RacePresetManagerAdapter());
+            new RacePresetManagerAdapter(), embedded: true);
         LibraryMacroManager = new PresetManagerWindowViewModel(
             this,
-            new MacroPresetManagerAdapter());
+            new MacroPresetManagerAdapter(), embedded: true);
         LibraryTerrainTypeManager = new PresetManagerWindowViewModel(
             this,
-            new TerrainTypePresetManagerAdapter());
+            new TerrainTypePresetManagerAdapter(), embedded: true);
         LibraryItemManager = new PresetManagerWindowViewModel(
             this,
-            new ItemPresetManagerAdapter());
+            new ItemPresetManagerAdapter(), embedded: true);
         ConfigureEditorsForActiveWesnothInstallation();
 
         UnitEditor.LibraryBindingSelectionChanged += (_, e) =>
@@ -1516,12 +1640,37 @@ public partial class AppShellViewModel : ViewModelBase
                 QueueProjectLibraryBindingPersistence(e);
         };
 
+        UnitEditor.CheckPackageBeforeImageImportAsync = root =>
+            ProjectSession.CanWrite && ProjectSession.RootPath is { } activeRoot && PathsEqual(root, activeRoot)
+                ? CheckOpenPackageBaselineAsync(_openPackageBaseline, default) : Task.FromResult<string?>(null);
+        UnitEditor.EnterPackageImageTransferAsync = EnterOpenPackageAssetTransferAsync;
+        UnitEditor.CanSaveHostedLooseFile = (root, asset) => UnitSession.Scope == WccEditorSessionScope.LooseFile &&
+            UnitSession.CanWrite && PathsEqual(UnitSession.RootPath, root) &&
+            StandaloneUnitFiles.Any(row => ReferenceEquals(row.Asset, asset));
+        LibraryUnitEditor.CanSaveHostedLooseFile = (_, _) => false;
+        UnitEditor.ProjectImageTransfer = root => CaptureProjectMediaTransfer(root, unit: true);
+        ScenarioEditor.EnterPackageMusicTransferAsync = EnterOpenPackageAssetTransferAsync;
+        ScenarioEditor.CheckPackageBeforeMusicImportAsync = UnitEditor.CheckPackageBeforeImageImportAsync;
+        ScenarioEditor.ProjectMusicTransfer = root => CaptureProjectMediaTransfer(root, unit: false);
+        CampaignEditor.ExportDestinationAllowed = CanExportCampaignToFolder;
         ScenarioEditor.ScenarioSourceSaved += (_, _) => ClearCurrentScenarioDirty();
-        ScenarioEditor.SourceLibraryRefreshAsync = () => RefreshOwnedProjectPackageIndexAsync();
+        ScenarioEditor.SourceLibraryRefreshAsync = RefreshAfterProjectSourceWriteAsync;
+        ScenarioEditor.CommittedSourceLibraryRefreshAsync = RefreshCommittedProjectSourceIndexAsync;
+        ScenarioEditor.CaptureHostedFieldRefresh = CaptureHostedScenarioFieldRefresh;
+        ScenarioEditor.CheckHostedFieldSaveAsync = async token =>
+        {
+            if (ProjectSourceRecovery is { } recovery) return DescribeCollectedSaveResult(recovery);
+            var problem = await CheckOpenPackageFreshnessAsync(token);
+            return problem ?? (HasPendingEditorChanges || IsGlobalSaveBusy || _flushingProjectSource
+                ? "Use the shared Save for the pending project changes." : null);
+        };
         ScenarioEditor.BeforeWccInlineSourceNavigation = TrySaveBeforeInlineNavigation;
+        ScenarioEditor.HostedScenarioFieldSaveAsync = (drafts, token) => SaveHostedFieldDraftsAsync(drafts, token, scenario: true);
         CampaignEditor.SourceChanging += ScenarioEditor.CancelBackgroundOperations;
         CampaignEditor.BeforeCampaignSourceNavigation = TrySaveBeforeInlineNavigation;
-        CampaignEditor.CampaignEntryCatalogChanged += (_, _) => StartCampaignEntryMembershipRefresh();
+        CampaignEditor.HostedCampaignFieldSaveAsync = (drafts, token) => SaveHostedFieldDraftsAsync(drafts, token, scenario: false);
+        CampaignEditor.CampaignEntryCatalogChanged += (_, args) =>
+            StartCampaignEntryMembershipRefresh((args as CampaignEntryCatalogChangedEventArgs)?.PreparedGameplay);
         CampaignEditor.CampaignFieldProjectionPublished += (_, _) => ConfigureCampaignEntryInspection();
         CampaignEditor.CampaignEntrySelectionRequested += entry =>
         {
@@ -1533,11 +1682,21 @@ public partial class AppShellViewModel : ViewModelBase
             if (CampaignEditor.CurrentProject is { } project)
                 ConfigureScenarioEvaluationPlan(project);
         };
-        CampaignEditor.CampaignFieldLibraryRefreshAsync = () => RefreshOwnedProjectPackageIndexAsync();
+        CampaignEditor.CampaignFieldLibraryRefreshAsync = RefreshAfterProjectSourceWriteAsync;
+        CampaignEditor.CommittedCampaignFieldLibraryRefreshAsync = RefreshCommittedProjectSourceIndexAsync;
+        CampaignEditor.CaptureSavePreparationMeasurements = CaptureSavePhaseMeasurements;
+        CampaignEditor.CaptureSavePreparationGroupMeasurements = CaptureCampaignPreparationSaveMeasurements;
         CampaignEditor.CampaignFieldDraftsChanged += (_, _) => OnPropertyChanged(nameof(CanSaveCurrentContext));
 
+        ProjectSourceSnapshotChanged += (_, _) => CampaignProblemsContextChanged();
+        Problems.HasScenarioOwner = HasProjectScenarioForProblemRepair;
+        Problems.HasMacroRepairOwner = HasProjectMacroCallForRepair;
+        Problems.HasWritableMacroCall = HasWritableProblemLocation;
+        Problems.HasEditableRawSource = CanOpenProjectFindingRawHash;
         CampaignEditor.PropertyChanged += (_, e) =>
         {
+            if (e.PropertyName is nameof(CampaignWindowViewModel.SelectedCampaignEntry) or nameof(CampaignWindowViewModel.CampaignNameWml))
+                OnPropertyChanged(nameof(ProjectUnitSidebarName));
             if (e.PropertyName is nameof(CampaignWindowViewModel.HasCampaignSourceDrafts) or
                 nameof(CampaignWindowViewModel.HasCampaignSourceChanges) or
                 nameof(CampaignWindowViewModel.IsCampaignFieldSaveBusy))
@@ -1548,13 +1707,22 @@ public partial class AppShellViewModel : ViewModelBase
             if (e.PropertyName == nameof(CampaignWindowViewModel.CurrentProject))
             {
                 using var projectionBatch = CampaignEditor.DeferCampaignFieldProjection();
+                var hadSaveReport = LastSavePerformance is not null;
                 RetireCheckedPackageWorkspacePublication();
+                Problems.Open(CampaignEditor.CurrentProject?.SourcePath);
                 RetireCampaignUnitDisplayScopes();
                 EnsureCampaignDependencySourceSession();
                 InvalidateProjectMetadataForCurrentProjectChange();
                 ClearCurrentCampaignDirty();
                 ConfigureSessionForCurrentProject();
+                StartOpenPackageFreshness();
                 _currentProjectOpeningTask = HandleCurrentProjectChangedAsync();
+                CheckVisibleCampaignProblems();
+                if (hadSaveReport)
+                {
+                    OnPropertyChanged(nameof(LastSavePerformance));
+                    OnPropertyChanged(nameof(ShellStatusDetail));
+                }
             }
 
             if (!CampaignEditor.IsSynchronizingUi && CampaignEditor.CurrentProject?.Campaign is not null)
@@ -1674,6 +1842,8 @@ public partial class AppShellViewModel : ViewModelBase
             }
 
             OnPropertyChanged(nameof(CanAddCurrentUnitToLibrary));
+            if (e.PropertyName is nameof(MainWindowViewModel.SelectedUnit) or nameof(MainWindowViewModel.CurrentUnitAsset))
+                OnPropertyChanged(nameof(CanCloneProjectSidebarUnit));
             OnPropertyChanged(nameof(CanCloneCurrentUnit));
             OnPropertyChanged(nameof(CanDeleteCurrentUnit));
         };
@@ -1704,6 +1874,8 @@ public partial class AppShellViewModel : ViewModelBase
                 RaiseLibraryUnitEditorStateChanged();
         };
 
+        UnitEditor.LibraryUnitPickerPresentation = FindLibraryUnitPickerPresentation;
+        LibraryUnitEditor.LibraryUnitPickerPresentation = FindLibraryUnitPickerPresentation;
         RestoreLibraryPickerProjection();
         RefreshUnitSidebarEntries();
 
@@ -1714,9 +1886,11 @@ public partial class AppShellViewModel : ViewModelBase
         InitializeShellPresentation();
         InitializeScenarioIdSuggestions();
         InitializeUnitInheritanceDisplay();
+        InitializeCampaignUnitThumbnails();
     }
 
     private static bool IsUnitEditorMutationProperty(string? propertyName) => propertyName is
+        nameof(MainWindowViewModel.UnitBaseId) or
         nameof(MainWindowViewModel.UnitRace) or
         nameof(MainWindowViewModel.UnitId) or
         nameof(MainWindowViewModel.UnitNameWml) or
@@ -1733,6 +1907,7 @@ public partial class AppShellViewModel : ViewModelBase
         nameof(MainWindowViewModel.UnitMovement) or
         nameof(MainWindowViewModel.UnitExperience) or
         nameof(MainWindowViewModel.UnitLevel) or
+        nameof(MainWindowViewModel.UnitCost) or
         nameof(MainWindowViewModel.AttackDamage) or
         nameof(MainWindowViewModel.AttackName) or
         nameof(MainWindowViewModel.AttackDescription) or
@@ -1849,15 +2024,6 @@ public partial class AppShellViewModel : ViewModelBase
 
     private void ConfigureScenarioEvaluationPlan(WccProject project)
     {
-        if (CampaignEditor.RequiresSelectedCampaignAdapter && CampaignEditor.SelectedCampaignEntry?.Plan is { } entryPlan &&
-            entryPlan.CampaignMainTextHash == WccContentHash.ComputeText(project.CampaignRawTextSnapshot ?? project.Campaign?.OriginalText ?? ""))
-        {
-            ScenarioEditor.SetEvaluationPlan(entryPlan);
-            _campaignFieldEvaluationPlan = entryPlan;
-            ConfigureCampaignEntryInspection();
-            ConfigureCampaignFieldHost();
-            return;
-        }
         // The evaluation plan must bind to the loaded/saved manifest revision.
         // Rendering here can normalize untouched authored tokens such as rank=010.
         var mainText = project.CampaignRawTextSnapshot ?? project.Campaign?.OriginalText;
@@ -1873,6 +2039,17 @@ public partial class AppShellViewModel : ViewModelBase
         var compatibility = CampaignEditor.CheckedCampaignEntryTargetCompatibility ??
                             _currentProjectMetadata?.Compatibility?.TargetWesnothVersion ??
                             FindActiveWesnothInstallationProfile()?.CompatibilityTarget;
+        var capturedPlan = CampaignEditor.RequiresSelectedCampaignAdapter ? CampaignEditor.SelectedCampaignEntry?.Plan :
+            CampaignEditor.CurrentOrdinaryCampaignPlan(project, ProjectSourceSnapshot, compatibility);
+        if (capturedPlan is not null && PathsEqual(capturedPlan.CampaignMainSourcePath, project.SourcePath) &&
+            capturedPlan.CampaignMainTextHash == WccContentHash.ComputeText(mainText))
+        {
+            _campaignFieldEvaluationPlan = capturedPlan;
+            ScenarioEditor.SetEvaluationPlan(capturedPlan);
+            ConfigureCampaignEntryInspection();
+            ConfigureCampaignFieldHost();
+            return;
+        }
         var plans = WmlCampaignEvaluationPlanDiscovery.Discover(
             mainText,
             project.SourcePath,
@@ -1967,6 +2144,11 @@ public partial class AppShellViewModel : ViewModelBase
         OnPropertyChanged(nameof(IsLooseUnitWorkspace));
         OnPropertyChanged(nameof(CanReturnToProjectUnits));
         OnPropertyChanged(nameof(CanModifyProjectUnits));
+        OnPropertyChanged(nameof(ProjectUnitSidebarName));
+        OnPropertyChanged(nameof(CanDetachSidebarUnit));
+        OnPropertyChanged(nameof(CanRemoveSidebarUnitDefinition));
+        OnPropertyChanged(nameof(CanOpenSidebarUnitRemoval));
+        OnPropertyChanged(nameof(CanCloneProjectSidebarUnit));
         OnPropertyChanged(nameof(ProjectSessionLabel));
         OnPropertyChanged(nameof(HasCurrentUnitDocument));
         OnPropertyChanged(nameof(HasNoCurrentUnitDocument));
@@ -2009,12 +2191,15 @@ public partial class AppShellViewModel : ViewModelBase
     // ---------------------------------------------------------------------
     public Task RefreshConfiguredLibraryIndexAsync(CancellationToken cancellationToken = default) =>
         StartLibraryRefreshAsync(null, cancellationToken);
-    private async Task RefreshConfiguredLibraryIndexCoreAsync(CancellationToken cancellationToken)
+    private async Task RefreshConfiguredLibraryIndexCoreAsync(CancellationToken cancellationToken,
+        Action<WccLibrarySnapshot>? publishCommittedSnapshot = null)
     {
+        global::Wcc.Core.Instrumentation.WccResolverPerformance.Count("library.refresh.configured-passes");
+        var commitGeneration = Interlocked.Read(ref _projectIndexCommitGeneration);
         var refreshProfile = ActiveWesnothInstallationProfile;
         if (refreshProfile is null || string.IsNullOrWhiteSpace(refreshProfile.InstallPath))
         {
-            LibraryIndexStatus = "Library index idle: no Wesnoth installation configured.";
+            await OpenStoredLibraryWithoutInstallationAsync(refreshProfile, "no Wesnoth installation configured.", cancellationToken);
             return;
         }
 
@@ -2023,8 +2208,7 @@ public partial class AppShellViewModel : ViewModelBase
         var installationDetection = await ReadWesnothInstallationForRefreshAsync(refreshProfile, cancellationToken);
         if (installationDetection.Identity is null)
         {
-            LibraryIndexStatus =
-                $"Library index idle: {installationDetection.Error ?? "invalid Wesnoth installation."}";
+            await OpenStoredLibraryWithoutInstallationAsync(refreshProfile, installationDetection.Error ?? "invalid Wesnoth installation.", cancellationToken);
             return;
         }
 
@@ -2042,7 +2226,8 @@ public partial class AppShellViewModel : ViewModelBase
             var refreshingProject = CampaignEditor.CurrentProject;
             var refreshingMetadata = _currentProjectMetadata;
             var refreshingSession = ProjectSession;
-            bool HasCurrentRefreshContext() => ReferenceEquals(refreshingProject, CampaignEditor.CurrentProject) &&
+            bool HasCurrentRefreshContext() => commitGeneration == Interlocked.Read(ref _projectIndexCommitGeneration) &&
+                ReferenceEquals(refreshingProject, CampaignEditor.CurrentProject) &&
                 ReferenceEquals(refreshingMetadata, _currentProjectMetadata) && refreshingSession == ProjectSession &&
                 ReferenceEquals(installation, _activeWesnothInstallation) &&
                 additionalSourceSignature == DependencySourceSignature(refreshProfile) &&
@@ -2160,6 +2345,8 @@ public partial class AppShellViewModel : ViewModelBase
             BeginLibraryPickerProjectionDeferral();
             try
             {
+                if (!HasCurrentRefreshContext()) { RequestLibraryRefreshAgain(); return; }
+                publishCommittedSnapshot?.Invoke(result.Snapshot);
                 LibrarySnapshot = result.Snapshot;
                 ResetUnitDisplayScopes();
                 ApplyActiveLibraryView(nextActiveRevisionIds, nextAssetRegistry);
@@ -2173,17 +2360,20 @@ public partial class AppShellViewModel : ViewModelBase
             }
             finally
             {
-                EndLibraryPickerProjectionDeferral();
+                EndLibraryPickerProjectionDeferral(publishingStandalone: true);
             }
+            if (commitGeneration != Interlocked.Read(ref _projectIndexCommitGeneration)) { RequestLibraryRefreshAgain(); return; }
+            SetDeferredStandaloneLibrary(null);
             OnPropertyChanged(nameof(LibrarySnapshot));
             LibrarySnapshotChanged?.Invoke(this, EventArgs.Empty);
+            ProjectSourceSnapshotChanged?.Invoke(this, EventArgs.Empty);
             var addonDependencyCycleCount = addonPlan.Diagnostics.Count(diagnostic =>
                 diagnostic.Code == "addon.dependency_cycle");
             var addonProblemCount = addonPlan.Diagnostics.Count(diagnostic =>
                 diagnostic.Severity is WccDiagnosticSeverity.Warning or WccDiagnosticSeverity.Error);
             LibraryIndexStatus =
                 $"Library ready: {LibraryPackageCount} package(s), {LibraryEntityCount} entities, " +
-                $"{LibraryReferenceCount} references; {result.AnalyzedFileCount} changed file(s), " +
+                $"{LibraryReferenceCount} references; {result.AnalyzedFileCount} file(s) analyzed, " +
                 $"{result.CacheHitCount} cache hit(s)." +
                 (addonDependencyCycleCount > 0
                     ? $" Retained {addonDependencyCycleCount} add-on dependency cycle(s)."
@@ -2208,6 +2398,43 @@ public partial class AppShellViewModel : ViewModelBase
             IsLibraryIndexRefreshing = false;
             ConfigureCampaignDependencySourceHost();
         }
+    }
+
+    private async Task OpenStoredLibraryWithoutInstallationAsync(WccWesnothInstallationProfile? profile,
+        string reason, CancellationToken token)
+    {
+        LibraryIndexStatus = $"Library index idle: {reason}";
+        var before = LibrarySnapshot;
+        var writes = Interlocked.Read(ref _storedManagedWriteGeneration);
+        var refreshAfterWrite = _showingStoredManagedLibrary && writes != _publishedStoredManagedWriteGeneration;
+        if (before is not null && !refreshAfterWrite || !File.Exists(Path.Combine(_libraryIndexRoot, "manifest.json"))) return;
+        var installPath = profile?.InstallPath;
+        var generation = Interlocked.Read(ref _projectIndexCommitGeneration);
+        IsLibraryIndexRefreshing = true;
+        try
+        {
+            LibraryIndexStatus = "Opening the stored WCC Library...";
+            var stored = await new WccLibraryCoordinator(_libraryIndexStore).LoadStoredManagedLibraryAsync(_unitCatalogLibraryRoot, token, refreshAfterWrite);
+            token.ThrowIfCancellationRequested();
+            if (stored is null) { LibraryIndexStatus = $"Library index idle: {reason}"; return; }
+            var visible = stored.RevisionsById.Keys.ToHashSet();
+            var registry = await Task.Run(() => WccLibraryAssetRegistryProjection.Build(stored, visible), token);
+            token.ThrowIfCancellationRequested();
+            if (!ReferenceEquals(before, LibrarySnapshot) || generation != Interlocked.Read(ref _projectIndexCommitGeneration) ||
+                !ReferenceEquals(profile, FindActiveWesnothInstallationProfile()) || installPath != profile?.InstallPath)
+            {
+                RequestLibraryRefreshAgain();
+                return;
+            }
+            LibrarySnapshot = stored;
+            _showingStoredManagedLibrary = true;
+            _publishedStoredManagedWriteGeneration = writes;
+            PublishStandaloneLibraryCatalog(visible, registry, null);
+            LibraryIndexStatus = $"Opened the stored WCC Library. Wesnoth is unavailable: {reason}";
+        }
+        catch (OperationCanceledException) { LibraryIndexStatus = "Opening the stored WCC Library was cancelled."; }
+        catch (Exception ex) { LibraryIndexStatus = $"Could not open the stored WCC Library: {ex.Message}"; }
+        finally { IsLibraryIndexRefreshing = false; }
     }
 
     private void ConfigureLibraryAnalysisReuse(WccWesnothInstallationProfile profile,
@@ -2260,16 +2487,38 @@ public partial class AppShellViewModel : ViewModelBase
         using var projectionBatch = CampaignEditor.DeferCampaignFieldProjection();
         var project = CampaignEditor.CurrentProject;
         var sourcePath = project?.SourcePath;
+        var timingStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+        var timingVersion = BeginCampaignElapsedTiming();
         var metadataLoad = QueueCurrentProjectMetadataLoad();
         var metadataGeneration = _projectMetadataLoadGeneration;
-        await metadataLoad;
-        if (metadataGeneration != _projectMetadataLoadGeneration || !ReferenceEquals(project, CampaignEditor.CurrentProject) ||
-            sourcePath != project?.SourcePath) return;
-        await RefreshConfiguredLibraryIndexAsync();
+        var session = ProjectSession;
+        var timingOutcome = "incomplete";
+        try
+        {
+            await metadataLoad;
+            if (metadataGeneration != _projectMetadataLoadGeneration || !ReferenceEquals(project, CampaignEditor.CurrentProject) ||
+                sourcePath != project?.SourcePath) return;
+            session = ProjectSession;
+            await RefreshConfiguredLibraryIndexAsync();
+            timingOutcome = "completed";
+        }
+        catch (OperationCanceledException) { timingOutcome = "cancelled"; throw; }
+        catch { timingOutcome = "failed"; throw; }
+        finally
+        {
+            var snapshot = ProjectSourceSnapshot;
+            var epoch = _unitDisplayEpoch;
+            PublishCampaignContextElapsed(timingVersion, timingStarted, timingOutcome, () => project is not null &&
+                metadataGeneration == _projectMetadataLoadGeneration && ReferenceEquals(project, CampaignEditor.CurrentProject) &&
+                sourcePath == project.SourcePath && session == ProjectSession && ReferenceEquals(snapshot, ProjectSourceSnapshot) &&
+                epoch == _unitDisplayEpoch);
+        }
     }
 
     private void InvalidateProjectMetadataForCurrentProjectChange()
     {
+        _projectSourceSnapshot = null;
+        _projectRuntimeExclusions = null;
         // Invalidate in-flight reads before session setup can load a scenario and
         // request an exact preview. QueueCurrentProjectMetadataLoad establishes
         // the new root after ConfigureSessionForCurrentProject has set its access.
@@ -2306,7 +2555,7 @@ public partial class AppShellViewModel : ViewModelBase
     {
         try
         {
-            var store = new JsonWccProjectMetadataStore(projectRoot);
+            var store = await CreateOpenPackageMetadataStoreAsync(projectRoot);
             var metadata = await store.LoadOrCreateAsync();
             if (generation != _projectMetadataLoadGeneration)
                 return;
@@ -2335,8 +2584,6 @@ public partial class AppShellViewModel : ViewModelBase
         WccProjectMetadata? metadata,
         bool metadataLoadPending = false)
     {
-        using var previewBatch = ScenarioEditor.DeferPreviewRefresh();
-        using var projectionBatch = CampaignEditor.DeferCampaignFieldProjection();
         var sameUnitResourceRoot = projectRoot is null
             ? _currentProjectMetadataRoot is null
             : PathsEqual(_currentProjectMetadataRoot, projectRoot);
@@ -2344,6 +2591,19 @@ public partial class AppShellViewModel : ViewModelBase
             !Equals(_currentProjectMetadata?.Compatibility?.CoreRevision, metadata?.Compatibility?.CoreRevision) ||
             !string.Equals(_currentProjectMetadata?.Compatibility?.TargetWesnothVersion,
                 metadata?.Compatibility?.TargetWesnothVersion, StringComparison.Ordinal);
+        if (!unitResourceContextChanged && !metadataLoadPending && !_isCurrentProjectMetadataLoadPending &&
+            metadata is not null && _currentProjectMetadata?.ProjectId == metadata.ProjectId &&
+            ScenarioWindowViewModel.SameDifficultyAuthoring(_currentProjectMetadata.Authoring, metadata.Authoring))
+        {
+            // Picker bindings and validation history belong to the sidecar. The
+            // captured WML and the authoring inputs for both editors still match.
+            _currentProjectMetadata = metadata;
+            UnitEditor.SetProjectMetadata(projectRoot, metadata);
+            ScenarioEditor.UpdateProjectBindings(metadata);
+            return;
+        }
+        using var previewBatch = ScenarioEditor.DeferPreviewRefresh();
+        using var projectionBatch = CampaignEditor.DeferCampaignFieldProjection();
         ScenarioEditor.CancelBackgroundOperations();
         _isCurrentProjectMetadataLoadPending = metadataLoadPending;
         _currentProjectMetadataRoot = projectRoot;
@@ -2374,7 +2634,7 @@ public partial class AppShellViewModel : ViewModelBase
         ProjectLibraryBindingSelectionEventArgs selection)
     {
         var descriptor = CreateCurrentWorkingProjectDescriptor();
-        var snapshot = LibrarySnapshot;
+        var snapshot = ProjectSourceSnapshot;
         if (descriptor is null || snapshot is null)
             return;
 
@@ -2447,7 +2707,7 @@ public partial class AppShellViewModel : ViewModelBase
                 selection.OwnerExportSymbol,
                 selection.OwnerEntityOrdinal,
                 selection.FieldPath);
-            var store = new JsonWccProjectMetadataStore(projectRoot);
+            var store = await CreateOpenPackageMetadataStoreAsync(projectRoot);
             var updatedMetadata = await store.ReplaceFieldBindingsAsync(owner, targets);
             var currentDescriptor = CreateCurrentWorkingProjectDescriptor();
             if (currentDescriptor is not null &&
@@ -2492,7 +2752,7 @@ public partial class AppShellViewModel : ViewModelBase
             if (!reconciliation.HasChanges)
                 return;
 
-            var store = new JsonWccProjectMetadataStore(projectRoot);
+            var store = await CreateOpenPackageMetadataStoreAsync(projectRoot);
             await store.SaveAsync(reconciliation.Metadata, cancellationToken);
             ApplyProjectMetadata(projectRoot, reconciliation.Metadata);
         }
@@ -2521,20 +2781,26 @@ public partial class AppShellViewModel : ViewModelBase
         RestoreLibraryPickerProjectionCore();
     }
 
-    private void RestoreLibraryPickerProjectionCore()
+    private void RestoreLibraryPickerProjectionCore(bool publishingStandalone = false)
     {
-        var snapshot = LibrarySnapshot;
-        if (snapshot is null)
-            return;
+        if (LibrarySnapshot is not { } library || ProjectSourceSnapshot is not { } projectSnapshot) return;
 
-        var projectRevisionId = FindCurrentProjectRevisionId(snapshot);
+        var projectRevisionId = FindCurrentProjectRevisionId(projectSnapshot);
         var projectVisibleRevisionIds = projectRevisionId is { } revisionId
-            ? WccProjectAuthoringRevisionScope.GetVisibleRevisionIds(snapshot, revisionId)
+            ? WccProjectAuthoringRevisionScope.GetVisibleRevisionIds(projectSnapshot, revisionId)
             : new HashSet<WccPackageRevisionId>();
-        var unitUsesProjectScope = UnitSession.Scope == WccEditorSessionScope.Project &&
-                                   SelectedTabIndex == 2;
+        var standaloneReady = publishingStandalone || _publishingStandaloneCatalog || IsStandaloneLibraryCurrent;
+        if (UnitSession.Scope == WccEditorSessionScope.Project)
+        {
+            if (!_publishingStandaloneCatalog) UnitEditor.SetLibraryPickerCatalogs(projectSnapshot, projectVisibleRevisionIds);
+        }
+        else if (standaloneReady) UnitEditor.SetLibraryPickerCatalogs(library, _activeLibraryRevisionIds);
+        if (standaloneReady) LibraryUnitEditor.SetLibraryPickerCatalogs(library, _activeLibraryRevisionIds);
+
         var scenarioUsesProjectScope = ScenarioSession.Scope == WccEditorSessionScope.Project;
-        var scenarioRuntimeProfile = ScenarioSession.Scope == WccEditorSessionScope.Project
+        if (_publishingStandaloneCatalog && scenarioUsesProjectScope) return;
+        var snapshot = scenarioUsesProjectScope ? projectSnapshot : library;
+        var scenarioRuntimeProfile = scenarioUsesProjectScope
             ? ResolvePinnedProjectInstallationProfile()
             : FindActiveWesnothInstallationProfile();
         var scenarioRuntimeRevisionIds =
@@ -2546,6 +2812,11 @@ public partial class AppShellViewModel : ViewModelBase
                     snapshot,
                     scenarioDistributionPackage.Id).ToHashSet()
                 : new HashSet<WccPackageRevisionId>();
+        var excluded = scenarioUsesProjectScope && _projectRuntimeExclusions is not null
+            ? _projectRuntimeExclusions
+            : publishingStandalone || _publishingStandaloneCatalog ? null : _deferredStandaloneLibrary;
+        if (excluded is { Packages.Count: > 0 } pending)
+            scenarioRuntimeRevisionIds.RemoveWhere(id => pending.Packages.Contains(snapshot.RevisionsById[id].PackageId));
         if (scenarioUsesProjectScope &&
             FindCurrentWorkingProjectRevisionId(snapshot) is { } workingRevisionId &&
             IsSelectedRuntimeAddonWorkingOverlay(
@@ -2562,10 +2833,6 @@ public partial class AppShellViewModel : ViewModelBase
             scenarioRuntimeRevisionIds.Add(workingRevisionId);
         }
 
-        UnitEditor.SetLibraryPickerCatalogs(
-            snapshot,
-            unitUsesProjectScope ? projectVisibleRevisionIds : _activeLibraryRevisionIds);
-        LibraryUnitEditor.SetLibraryPickerCatalogs(snapshot, _activeLibraryRevisionIds);
         var scenarioVisibleRevisions = scenarioUsesProjectScope ? projectVisibleRevisionIds : _activeLibraryRevisionIds;
         var scenarioRootRevision = scenarioUsesProjectScope ? projectRevisionId : null;
         // Entering a preview deferral revokes the current evidence immediately.
@@ -2577,7 +2844,7 @@ public partial class AppShellViewModel : ViewModelBase
             ScenarioEditor.SetLibraryUnitTypeCatalog(snapshot, scenarioVisibleRevisions, scenarioRuntimeRevisionIds);
             ScenarioEditor.SetStaticEvaluationRootRevision(snapshot, scenarioRootRevision);
         }
-        ConfigureCampaignFieldHost();
+        if (!_publishingStandaloneCatalog) ConfigureCampaignFieldHost();
     }
 
     private bool IsSelectedRuntimeAddonWorkingOverlay(
@@ -2634,7 +2901,7 @@ public partial class AppShellViewModel : ViewModelBase
     private void BeginLibraryPickerProjectionDeferral()
         => _libraryPickerProjectionDeferralDepth++;
 
-    private void EndLibraryPickerProjectionDeferral()
+    private void EndLibraryPickerProjectionDeferral(bool publishingStandalone)
     {
         if (_libraryPickerProjectionDeferralDepth <= 0)
             throw new InvalidOperationException("Library picker projection deferral is not active.");
@@ -2644,7 +2911,7 @@ public partial class AppShellViewModel : ViewModelBase
             return;
 
         _libraryPickerProjectionRestorePending = false;
-        RestoreLibraryPickerProjectionCore();
+        RestoreLibraryPickerProjectionCore(publishingStandalone);
     }
 
     private WccPackageRevisionId? FindCurrentWorkingProjectRevisionId(WccLibrarySnapshot snapshot)
@@ -2967,6 +3234,11 @@ public partial class AppShellViewModel : ViewModelBase
 
     public void AddCurrentUnitToLibrary()
     {
+        if (UnitEditor.SelectedUnitNeedsCopyConditions())
+        {
+            Status = "Use the unit copy wizard to choose which conditions to import.";
+            return;
+        }
         var asset = UnitEditor.CreateLibrarySnapshotAsset();
         if (asset is null)
         {
@@ -2993,7 +3265,7 @@ public partial class AppShellViewModel : ViewModelBase
 
         var managedAsset = CreateManagedUnitAsset(asset, result.SourcePath);
         _pendingManagedUnitSourcePathSelection = result.SourcePath;
-        _ = RefreshConfiguredLibraryIndexAsync();
+        _ = RefreshAfterManagedFileMutationAsync();
         UnitEditor.LoadFromExistingUnitAsset(managedAsset);
         UnitSession = new WccEditorSessionContext(
             WccEditorSessionScope.Library,
@@ -3035,7 +3307,7 @@ public partial class AppShellViewModel : ViewModelBase
 
         var managedAsset = CreateManagedUnitAsset(asset, result.SourcePath);
         _pendingManagedUnitSourcePathSelection = result.SourcePath;
-        _ = RefreshConfiguredLibraryIndexAsync();
+        _ = RefreshAfterManagedFileMutationAsync();
         UnitEditor.LoadFromExistingUnitAsset(managedAsset);
         UnitSession = new WccEditorSessionContext(
             WccEditorSessionScope.Library,
@@ -3070,7 +3342,7 @@ public partial class AppShellViewModel : ViewModelBase
             return;
         }
 
-        _ = RefreshConfiguredLibraryIndexAsync();
+        _ = RefreshAfterManagedFileMutationAsync();
 
         ClearCurrentUnitDirty();
         UnitEditor.LoadFromText("(empty)", string.Empty);
@@ -3118,10 +3390,12 @@ public partial class AppShellViewModel : ViewModelBase
         }
         if (!SaveCurrentEditorsIfDirty(refreshCatalogEntries: true))
         {
-            if (_scenarioEditorDirty)
+            if (HasScenarioWorkingCopyChanges)
                 RestoreStandaloneScenarioSelectionToCurrentEditorAsset();
             return;
         }
+        if (!TryUseStandaloneLibraryForLooseFile(() => OpenScenarioAssetInShell(asset)))
+            return;
 
         _showLooseScenarioWorkspace = true;
         LoadScenarioDocument(
@@ -3142,6 +3416,8 @@ public partial class AppShellViewModel : ViewModelBase
                 RestoreStandaloneUnitSelectionToCurrentEditorAsset();
             return;
         }
+        if (!TryUseStandaloneLibraryForLooseFile(() => OpenUnitAssetInShell(asset)))
+            return;
 
         _showLooseUnitWorkspace = true;
         UnitSession = CreateLooseFileEditorSession(asset.SourcePath ?? asset.FileName);
@@ -3156,13 +3432,48 @@ public partial class AppShellViewModel : ViewModelBase
         Status = $"Opened unit type in standalone shell tab: {asset.FileName}";
     }
 
+    private bool TryUseStandaloneLibraryForLooseFile(Action resume)
+    {
+        var navigation = BeginUnitNavigation();
+        // A commit from a closed campaign cannot publish a deferred refresh into this session.
+        if (!HasOpenCampaignProject && IsStandaloneLibraryCurrent) return true;
+        var workspace = SelectedWorkspaceIndex;
+        var tab = SelectedTabIndex;
+        var selectedScenario = SelectedStandaloneScenarioFile;
+        var selectedUnit = SelectedStandaloneUnitFile;
+        var current = EnsureStandaloneLibraryCurrentAsync();
+        if (current.IsCompletedSuccessfully)
+            return current.Result;
+
+        _ = ResumeAfterRefreshAsync();
+        return false;
+
+        async Task ResumeAfterRefreshAsync()
+        {
+            try
+            {
+                if (await current && IsCurrentUnitNavigation(navigation) &&
+                    workspace == SelectedWorkspaceIndex && tab == SelectedTabIndex &&
+                    ReferenceEquals(selectedScenario, SelectedStandaloneScenarioFile) &&
+                    ReferenceEquals(selectedUnit, SelectedStandaloneUnitFile))
+                    resume();
+            }
+            catch (Exception exception)
+            {
+                if (navigation.Version == _unitNavigationVersion)
+                    Status = "Could not open the loose file: " + exception.Message;
+            }
+        }
+    }
+
     public async Task OpenUnitCatalogEntryInShellAsync(UnitTypeCatalogEntryVm entryVm)
     {
         if (entryVm is null) throw new ArgumentNullException(nameof(entryVm));
         var navigation = BeginUnitNavigation();
-        if (UnitSession.Scope == WccEditorSessionScope.Library && IsShowingIndexedUnit(UnitEditor, entryVm)) return;
+        if (IsStandaloneLibraryCurrent && UnitSession.Scope == WccEditorSessionScope.Library && IsShowingIndexedUnit(UnitEditor, entryVm)) return;
         if (entryVm.LibraryEntityId is not { } selectedId || CaptureIndexedUnitDestination(selectedId, false) is not { } destination) return;
         if (!await ConfirmUnitNavigationAsync(navigation)) return;
+        if (!await EnsureStandaloneLibraryCurrentAsync() || !IsCurrentUnitNavigation(navigation)) return;
         if (ResolveIndexedUnitDestination(destination, out var snapshot) is not { } entityId || snapshot is null)
         { ReportChangedUnitDestination(navigation); return; }
 
@@ -3222,10 +3533,11 @@ public partial class AppShellViewModel : ViewModelBase
     public async Task OpenLibraryUnitCatalogEntryAsync(UnitTypeCatalogEntryVm entryVm)
     {
         if (entryVm is null) throw new ArgumentNullException(nameof(entryVm));
-        var navigation = BeginUnitNavigation();
-        if (IsShowingIndexedUnit(LibraryUnitEditor, entryVm)) return;
+        var navigation = BeginUnitNavigation(libraryOnly: true);
+        if (IsStandaloneLibraryCurrent && IsShowingIndexedUnit(LibraryUnitEditor, entryVm)) return;
         if (entryVm.LibraryEntityId is not { } selectedId || CaptureIndexedUnitDestination(selectedId, false) is not { } destination) return;
         if (!await ConfirmUnitNavigationAsync(navigation)) return;
+        if (!await EnsureStandaloneLibraryCurrentAsync() || !IsCurrentUnitNavigation(navigation)) return;
         if (ResolveIndexedUnitDestination(destination, out var snapshot) is not { } entityId || snapshot is null)
         { ReportChangedUnitDestination(navigation); return; }
 
@@ -3320,7 +3632,7 @@ public partial class AppShellViewModel : ViewModelBase
             _unitCatalogLibraryRoot);
         ClearLibraryUnitDirty();
         RaiseLibraryUnitEditorStateChanged();
-        _ = RefreshConfiguredLibraryIndexAsync();
+        _ = RefreshAfterManagedFileMutationAsync();
         Status = $"Cloned unit as {cloneId} in the WCC Library package.";
     }
 
@@ -3350,7 +3662,7 @@ public partial class AppShellViewModel : ViewModelBase
         LibraryUnitSession = WccEditorSessionContext.Empty;
         ClearLibraryUnitDirty();
         RaiseLibraryUnitEditorStateChanged();
-        _ = RefreshConfiguredLibraryIndexAsync();
+        _ = RefreshAfterManagedFileMutationAsync();
         Status = "Deleted WCC Library unit; refreshing the package index.";
     }
 
@@ -3392,7 +3704,9 @@ public partial class AppShellViewModel : ViewModelBase
                         : entity is not null && sourceFile is not null
                         ? CreateIndexedUnitPreviewResolver(entity, sourceFile, package)
                         : null,
-                    inheritedDisplay?.EffectiveRace, inheritedDisplay);
+                    inheritedDisplay?.EffectiveRace, inheritedDisplay,
+                    UnitSearchQuery.PackageFields(package, item.PackageRevisionId is { } unitRevision
+                        ? snapshot.RevisionsById.GetValueOrDefault(unitRevision) : null));
                 _allUnitCatalogEntryVms.Add(row);
                 if (sourceFile?.StoragePath is { } path)
                 {
@@ -3455,6 +3769,7 @@ public partial class AppShellViewModel : ViewModelBase
         lock (_unitDisplaySync)
         {
         var previousSelectionKey = SelectedProjectUnitEntry?.SelectionKey;
+        foreach (var previous in _allProjectReferencedUnitEntries) previous.RetirePreview();
         _allProjectOwnedUnitEntries.Clear();
         _allProjectReferencedUnitEntries.Clear();
         _allProjectUnresolvedUnitEntries.Clear();
@@ -3470,6 +3785,14 @@ public partial class AppShellViewModel : ViewModelBase
         // These readers belong to this locked refresh, never to retained unit rows.
         Func<UnitFileAsset, UnitTypeDocument, bool>? isUnitActive = null;
         Func<UnitFileAsset, UnitTypeDocument, UnitDisplaySummary?>? readUnitSummary = null;
+        var needsCapturedArt = ProjectSourceSnapshot is { } imageSnapshot && CurrentCampaignThumbnailBinding(imageSnapshot) is not null;
+        var snapshot = ProjectSourceSnapshot;
+        var projectRevisionId = snapshot is null ? null : FindCurrentProjectRevisionId(snapshot);
+        var ownRevision = projectRevisionId is { } ownId ? snapshot!.RevisionsById.GetValueOrDefault(ownId) : null;
+        var projectFields = string.Join(" ", _currentProjectMetadata?.Authoring?.AddonId, project.Campaign?.Campaign.Id,
+            WmlDisplayStringNormalizer.Normalize(project.Campaign?.Campaign.NameWml),
+            Path.GetFileName(Path.GetDirectoryName(project.SourcePath)),
+            UnitSearchQuery.PackageFields(ownRevision is null ? null : snapshot!.PackagesById.GetValueOrDefault(ownRevision.PackageId), ownRevision));
         foreach (var asset in project.ProjectUnitFiles)
         {
             foreach (var document in asset.Documents)
@@ -3491,15 +3814,13 @@ public partial class AppShellViewModel : ViewModelBase
                     race,
                     inheritedDisplay is { RequiresCapturedImages: true } captured
                         ? () => ReferenceEquals(captured, CreateProjectUnitSummaryReader()(asset, document)) ? captured.PreviewPath : null
-                        : () => WccUnitPreviewPathResolver.Resolve(
+                        : () => needsCapturedArt ? null : WccUnitPreviewPathResolver.Resolve(
                         asset,
                         preview,
-                        WesnothInstallPath).ResolvedAbsolutePath));
+                        WesnothInstallPath).ResolvedAbsolutePath, projectFields));
             }
         }
 
-        var snapshot = LibrarySnapshot;
-        var projectRevisionId = snapshot is null ? null : FindCurrentProjectRevisionId(snapshot);
         if (snapshot is not null && projectRevisionId is { } revisionId)
         {
             var projectSourceFileIds = snapshot.SourceFilesById.Values
@@ -3552,7 +3873,9 @@ public partial class AppShellViewModel : ViewModelBase
                         CreateIndexedUnitPreviewResolver(
                             targetEntity,
                             targetFile,
-                            targetPackage)));
+                            targetPackage),
+                        CreateCampaignUnitThumbnailResolver(snapshot, targetEntity.Id),
+                        UnitSearchQuery.PackageFields(targetPackage, targetRevision)));
                     continue;
                 }
 
@@ -3615,24 +3938,14 @@ public partial class AppShellViewModel : ViewModelBase
     {
         lock (_unitDisplaySync)
         {
-        var query = ProjectUnitSearchText?.Trim();
-        var hasQuery = !string.IsNullOrWhiteSpace(query);
-
-        static void Refill(
-            ObservableCollection<ProjectUnitWorkspaceEntryVm> target,
-            IEnumerable<ProjectUnitWorkspaceEntryVm> source)
-        {
-            target.Clear();
-            foreach (var item in source)
-                target.Add(item);
-        }
+        var query = new UnitSearchQuery(ProjectUnitSearchText);
 
         bool Matches(ProjectUnitWorkspaceEntryVm entry) =>
-            !hasQuery || entry.SearchText.Contains(query!, StringComparison.OrdinalIgnoreCase);
+            query.Matches(entry.SearchText);
 
-        Refill(ProjectOwnedUnitEntries, _allProjectOwnedUnitEntries.Where(Matches));
-        Refill(ProjectReferencedUnitEntries, _allProjectReferencedUnitEntries.Where(Matches));
-        Refill(ProjectUnresolvedUnitEntries, _allProjectUnresolvedUnitEntries.Where(Matches));
+        ProjectOwnedUnitEntries.ReplaceWith(_allProjectOwnedUnitEntries.Where(Matches));
+        ProjectReferencedUnitEntries.ReplaceWith(_allProjectReferencedUnitEntries.Where(Matches));
+        ProjectUnresolvedUnitEntries.ReplaceWith(_allProjectUnresolvedUnitEntries.Where(Matches));
         RebuildProjectUnitRaceGroups();
         OnPropertyChanged(nameof(HasProjectOwnedUnitEntries));
         OnPropertyChanged(nameof(HasProjectReferencedUnitEntries));
@@ -3642,11 +3955,12 @@ public partial class AppShellViewModel : ViewModelBase
 
     private void RebuildProjectUnitRaceGroups()
     {
-        var previousExpansion = ProjectUnitRaceGroups.ToDictionary(
+        var previousExpansion = _projectExpansionBeforeSearch ?? ProjectUnitRaceGroups.ToDictionary(
             group => group.RaceKey,
             group => group.IsExpanded,
             StringComparer.OrdinalIgnoreCase);
-        ProjectUnitRaceGroups.Clear();
+        var existing = ProjectUnitRaceGroups.ToDictionary(group => group.RaceKey, StringComparer.OrdinalIgnoreCase);
+        var visible = new List<ProjectUnitRaceGroupVm>();
 
         var entries = ProjectOwnedUnitEntries
             .Concat(ProjectReferencedUnitEntries)
@@ -3657,15 +3971,15 @@ public partial class AppShellViewModel : ViewModelBase
                      .ThenBy(group => group.Key, StringComparer.OrdinalIgnoreCase))
         {
             var raceKey = raceGroup.Key;
-            var isExpanded = previousExpansion.TryGetValue(raceKey, out var previous)
-                ? previous
-                : true;
-            var groupVm = new ProjectUnitRaceGroupVm(raceKey, raceKey, isExpanded);
-            foreach (var entry in raceGroup.OrderBy(item => item.UnitTypeId, StringComparer.OrdinalIgnoreCase))
-                groupVm.Units.Add(entry);
-            ProjectUnitRaceGroups.Add(groupVm);
+            var isExpanded = !string.IsNullOrWhiteSpace(ProjectUnitSearchText) ||
+                !previousExpansion.TryGetValue(raceKey, out var previous) || previous;
+            var groupVm = existing.GetValueOrDefault(raceKey) ?? new ProjectUnitRaceGroupVm(raceKey, raceKey, isExpanded);
+            groupVm.IsExpanded = isExpanded;
+            groupVm.Units.ReplaceWith(raceGroup.OrderBy(item => item.UnitTypeId, StringComparer.OrdinalIgnoreCase));
+            visible.Add(groupVm);
         }
 
+        ProjectUnitRaceGroups.ReplaceWith(visible);
         OnPropertyChanged(nameof(HasProjectUnitRaceGroups));
     }
 
@@ -3763,6 +4077,7 @@ public partial class AppShellViewModel : ViewModelBase
 
     private void ClearProjectUnitWorkspaceEntries()
     {
+        foreach (var previous in _allProjectReferencedUnitEntries) previous.RetirePreview();
         _allProjectOwnedUnitEntries.Clear();
         _allProjectReferencedUnitEntries.Clear();
         _allProjectUnresolvedUnitEntries.Clear();
@@ -3926,14 +4241,14 @@ public partial class AppShellViewModel : ViewModelBase
         _unitEntityLoadCancellation = new CancellationTokenSource();
         var cancellationToken = _unitEntityLoadCancellation.Token;
         using var loading = BeginEditorSourceLoading($"Loading linked unit {entry.UnitTypeId} from {entry.OriginLabel}...");
-        if (!IsCurrentUnitNavigation(navigation) || !ReferenceEquals(snapshot, LibrarySnapshot)) return;
+        if (!IsCurrentUnitNavigation(navigation) || !ReferenceEquals(snapshot, ProjectSourceSnapshot)) return;
         Status = $"Loading linked unit {entry.UnitTypeId} from {entry.OriginLabel}...";
 
         try
         {
             var loaded = await Task.Run(() => WccLibraryUnitEntityLoader.LoadAsync(snapshot, entityId, cancellationToken), cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
-            if (!IsCurrentUnitNavigation(navigation) || !ReferenceEquals(snapshot, LibrarySnapshot) ||
+            if (!IsCurrentUnitNavigation(navigation) || !ReferenceEquals(snapshot, ProjectSourceSnapshot) ||
                 !LoadedIndexedUnitMatches(indexed, loaded))
             { ReportChangedUnitDestination(navigation); return; }
             UnitSession = new WccEditorSessionContext(
@@ -4215,14 +4530,10 @@ public partial class AppShellViewModel : ViewModelBase
         _allUnitSidebarGroups.Clear();
         _unitSidebarGroupsByRace.Clear();
 
-        var query = UnitSidebarSearchText?.Trim();
+        var query = new UnitSearchQuery(UnitSidebarSearchText);
 
         var filteredEntries = _allUnitCatalogEntryVms
-            .Where(entry =>
-                string.IsNullOrWhiteSpace(query) ||
-                entry.UnitTypeId.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-                entry.DisplayName.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-                (!string.IsNullOrWhiteSpace(entry.RaceId) && entry.RaceId.Contains(query, StringComparison.OrdinalIgnoreCase)))
+            .Where(entry => query.Matches(entry.SearchText, entry.RaceId))
             .ToList();
 
         var raceNames = RaceCatalog.Entries
@@ -4320,25 +4631,11 @@ public partial class AppShellViewModel : ViewModelBase
     {
         lock (_unitDisplaySync)
         {
-        CatalogInspectorUnitEntries.Clear();
         _catalogInspectorUnitEntrySet.Clear();
 
-        var query = CatalogInspectorUnitSearchText?.Trim();
-
-        foreach (var entry in _allUnitCatalogEntryVms)
-        {
-            if (!string.IsNullOrWhiteSpace(query))
-            {
-                if (!entry.UnitTypeId.Contains(query, StringComparison.OrdinalIgnoreCase) &&
-                    !entry.DisplayName.Contains(query, StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-            }
-
-            CatalogInspectorUnitEntries.Add(entry);
-            _catalogInspectorUnitEntrySet.Add(entry);
-        }
+        var query = new UnitSearchQuery(CatalogInspectorUnitSearchText);
+        CatalogInspectorUnitEntries.ReplaceWith(_allUnitCatalogEntryVms.Where(entry => query.Matches(entry.SearchText)));
+        _catalogInspectorUnitEntrySet.UnionWith(CatalogInspectorUnitEntries);
 
         RebuildCatalogInspectorUnitRaceGroups();
         }
@@ -4346,11 +4643,12 @@ public partial class AppShellViewModel : ViewModelBase
 
     private void RebuildCatalogInspectorUnitRaceGroups()
     {
-        var previousExpansion = CatalogInspectorUnitRaceGroups.ToDictionary(
+        var previousExpansion = _catalogExpansionBeforeSearch ?? CatalogInspectorUnitRaceGroups.ToDictionary(
             group => group.RaceKey,
             group => group.IsExpanded,
             StringComparer.OrdinalIgnoreCase);
-        CatalogInspectorUnitRaceGroups.Clear();
+        var existing = CatalogInspectorUnitRaceGroups.ToDictionary(group => group.RaceKey, StringComparer.OrdinalIgnoreCase);
+        var visible = new List<UnitSidebarRaceGroupVm>();
         _catalogInspectorUnitGroupsByRace.Clear();
 
         var raceNames = RaceCatalog.Entries
@@ -4370,19 +4668,19 @@ public partial class AppShellViewModel : ViewModelBase
             var displayName = ResolveRaceGroupDisplayName(raceGroup.Key, raceNames);
             var isExpanded = !string.IsNullOrWhiteSpace(CatalogInspectorUnitSearchText) ||
                              (previousExpansion.TryGetValue(raceGroup.Key, out var expanded) && expanded);
-            var groupVm = new UnitSidebarRaceGroupVm(raceGroup.Key, displayName, isExpanded);
-            foreach (var entry in raceGroup
+            var groupVm = existing.TryGetValue(raceGroup.Key, out var previous) && previous.DisplayName == displayName
+                ? previous : new UnitSidebarRaceGroupVm(raceGroup.Key, displayName, isExpanded);
+            groupVm.IsExpanded = isExpanded;
+            groupVm.Units.ReplaceWith(raceGroup
                          .OrderBy(item => item.SidebarLabel, StringComparer.OrdinalIgnoreCase)
-                         .ThenBy(item => item.OriginLabel, StringComparer.OrdinalIgnoreCase))
-            {
-                groupVm.Units.Add(entry);
-            }
+                         .ThenBy(item => item.OriginLabel, StringComparer.OrdinalIgnoreCase));
 
-            CatalogInspectorUnitRaceGroups.Add(groupVm);
+            visible.Add(groupVm);
             _catalogInspectorUnitGroupsByRace.Add(groupVm.RaceKey, groupVm);
         }
 
-        ExpandCatalogInspectorGroupForSelectedUnit();
+        CatalogInspectorUnitRaceGroups.ReplaceWith(visible);
+        if (_catalogExpansionBeforeSearch is null) ExpandCatalogInspectorGroupForSelectedUnit();
         OnPropertyChanged(nameof(HasCatalogInspectorUnitRaceGroups));
     }
 
@@ -4778,6 +5076,8 @@ public partial class AppShellViewModel : ViewModelBase
 
     private void RefreshAfterWesnothProfileChange()
     {
+        _projectSourceSnapshot = null;
+        _projectRuntimeExclusions = null;
         ResetLibraryDisplaysForProfileChange();
         RebuildActiveLibraryView();
         RefreshUnitCatalogEntries(selectFallbackEntry: false);
@@ -4786,6 +5086,7 @@ public partial class AppShellViewModel : ViewModelBase
         RefreshUnitSidebarEntries();
         OnPropertyChanged(nameof(LibrarySnapshot));
         LibrarySnapshotChanged?.Invoke(this, EventArgs.Empty);
+        ProjectSourceSnapshotChanged?.Invoke(this, EventArgs.Empty);
     }
 
     private bool CanResetLibraryDisplaysForProfileChange()
@@ -4861,6 +5162,8 @@ public partial class AppShellViewModel : ViewModelBase
                     snapshot,
                     distributionPackage.Id, ActiveWesnothInstallationProfile?.AddonsPath));
         }
+        else if (_showingStoredManagedLibrary && LibrarySnapshot is { } stored)
+            visibleRevisionIds.UnionWith(stored.RevisionsById.Keys);
 
         var registry = LibrarySnapshot is { } currentSnapshot
             ? WccLibraryAssetRegistryProjection.Build(currentSnapshot, visibleRevisionIds)
@@ -4879,7 +5182,7 @@ public partial class AppShellViewModel : ViewModelBase
         _allAssetRegistryEntryVms.Clear();
         CatalogInspectorAssetEntries.Clear();
         _preparedCatalogInspectorTabs.Clear();
-        MarkDirectPresetCatalogsDirty();
+        RebuildDirectPresetCatalogs();
 
         OnPropertyChanged(nameof(AssetRegistryEntryCount));
         OnPropertyChanged(nameof(AssetRegistrySummary));
@@ -5150,10 +5453,10 @@ public partial class AppShellViewModel : ViewModelBase
     // ---------------------------------------------------------------------
     // Lazy Library projections that are not owned by a shared manager view.
     // ---------------------------------------------------------------------
-    public Task PrepareCatalogInspectorTabAsync(int tabIndex)
+    public async Task PrepareCatalogInspectorTabAsync(int tabIndex)
     {
-        if (LibrarySnapshot is null || !_preparedCatalogInspectorTabs.Add(tabIndex))
-            return Task.CompletedTask;
+        if (!await EnsureStandaloneLibraryCurrentAsync() || LibrarySnapshot is null ||
+            !_preparedCatalogInspectorTabs.Add(tabIndex)) return;
 
         switch (tabIndex)
         {
@@ -5165,7 +5468,6 @@ public partial class AppShellViewModel : ViewModelBase
                 break;
         }
 
-        return Task.CompletedTask;
     }
 
     private IReadOnlyList<WccCatalogItem> QueryLibraryItems(WccEntityTypeId entityType)
@@ -5542,14 +5844,19 @@ public partial class AppShellViewModel : ViewModelBase
     private void MarkDirectPresetCatalogsDirty()
     {
         _areDirectPresetCatalogsDirty = true;
-        _areDirectPresetCatalogsBuilt = false;
     }
 
     public void EnsureDirectPresetCatalogsReady()
     {
-        if (_areDirectPresetCatalogsBuilt && !_areDirectPresetCatalogsDirty)
+        if (!_areDirectPresetCatalogsDirty)
             return;
 
+        RebuildDirectPresetCatalogs();
+        RestoreLibraryPickerProjection();
+    }
+
+    private void RebuildDirectPresetCatalogs()
+    {
         ClearDirectPresetCatalogs();
 
         _projectedCatalogEntityIds.Clear();
@@ -5557,10 +5864,8 @@ public partial class AppShellViewModel : ViewModelBase
             BuildDirectPresetCatalogsFromSnapshot(snapshot);
 
         RebuildMacroDerivedPresetCatalogs();
-        RestoreLibraryPickerProjection();
 
         _areDirectPresetCatalogsDirty = false;
-        _areDirectPresetCatalogsBuilt = true;
     }
 
     private void ClearDirectPresetCatalogs()
@@ -5574,9 +5879,6 @@ public partial class AppShellViewModel : ViewModelBase
         TerrainTypeCatalog.Clear();
         ItemCatalog.Clear();
 
-        // Reserved for later, but intentionally not active in v0.1:
-        // ResistanceDefaultsCatalog.Clear();
-        // TerrainDefaultsCatalog.Clear();
     }
 
     private void BuildDirectPresetCatalogsFromSnapshot(WccLibrarySnapshot snapshot)
@@ -5700,50 +6002,28 @@ public partial class AppShellViewModel : ViewModelBase
         var registry = LibrarySnapshot is { } snapshot
             ? WccLibraryMacroCatalogProjection.BuildRegistry(snapshot, _activeLibraryRevisionIds)
             : new WccMacroRegistry();
+        var classifiedMacros = WccMacroCatalogBuilder.Build(registry);
 
         _allMacroCatalogEntryVms.Clear();
         _allMacroCatalogEntryVms.AddRange(
-            WccMacroCatalogBuilder.Build(registry)
+            classifiedMacros
                 .OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase)
                 .Select(x => new MacroCatalogEntryVm(x)));
 
-        SchedulePresetCatalogBuilder.RebuildFromMacroRegistry(SchedulePresetCatalog, registry);
-        AbilityPresetCatalogBuilder.RebuildFromMacroRegistry(AbilityPresetCatalog, registry);
-        WeaponSpecialPresetCatalogBuilder.RebuildFromMacroRegistry(WeaponSpecialPresetCatalog, registry);
+        SchedulePresetCatalogBuilder.RebuildFromMacroRegistry(SchedulePresetCatalog, registry, classifiedMacros);
+        AbilityPresetCatalogBuilder.RebuildFromMacroRegistry(AbilityPresetCatalog, registry, classifiedMacros);
+        WeaponSpecialPresetCatalogBuilder.RebuildFromMacroRegistry(WeaponSpecialPresetCatalog, registry, classifiedMacros);
 
-        RegisterProjectedMacroEntries(AbilityPresetCatalog.Entries);
-        RegisterProjectedMacroEntries(WeaponSpecialPresetCatalog.Entries);
-    }
-
-    private void RegisterProjectedMacroEntries(IEnumerable<AbilityPresetCatalogEntry> entries)
-    {
-        foreach (var entry in entries)
-            RegisterProjectedMacroEntry(entry.InternalId, entry.Name, entry.SourcePath);
-    }
-
-    private void RegisterProjectedMacroEntries(IEnumerable<WeaponSpecialPresetCatalogEntry> entries)
-    {
-        foreach (var entry in entries)
-            RegisterProjectedMacroEntry(entry.InternalId, entry.Name, entry.SourcePath);
-    }
-
-    private void RegisterProjectedMacroEntry(
-        string internalId,
-        string macroName,
-        string? sourcePath)
-    {
-        if (LibrarySnapshot is not { } snapshot)
-            return;
-
-        var match = snapshot.FindEntities(WccEntityTypes.MacroDefinition)
-            .FirstOrDefault(x =>
-                IsVisibleInActiveLibrary(x) &&
-                string.Equals(x.ExportSymbol, macroName, StringComparison.Ordinal) &&
-                snapshot.SourceFilesById.TryGetValue(x.SourceFileId, out var sourceFile) &&
-                !string.IsNullOrWhiteSpace(sourcePath) &&
-                PathsEqual(sourceFile.StoragePath, sourcePath));
-        if (match is not null)
-            RegisterProjectedCatalogEntry(internalId, match.Id);
+        if (LibrarySnapshot is not { } current) return;
+        foreach (var (id, name, path) in AbilityPresetCatalog.Entries.Select(e => (e.InternalId, e.Name, e.SourcePath))
+            .Concat(WeaponSpecialPresetCatalog.Entries.Select(e => (e.InternalId, e.Name, e.SourcePath))))
+        {
+            if (string.IsNullOrWhiteSpace(path)) continue;
+            var match = current.FindDefinitionsAcrossPackages(WccEntityTypes.MacroDefinition, name).FirstOrDefault(entity =>
+                IsVisibleInActiveLibrary(entity) && current.SourceFilesById.TryGetValue(entity.SourceFileId, out var file)
+                && PathsEqual(file.StoragePath, path));
+            if (match is not null) RegisterProjectedCatalogEntry(id, match.Id);
+        }
     }
 
     public async Task<string?> LoadProjectedCatalogRawTextAsync(
@@ -6547,7 +6827,7 @@ private void RefreshCatalogInspectorItemEntries()
         var projectRoot = ProjectSession.RootPath;
         if (!ProjectSession.CanWrite ||
             string.IsNullOrWhiteSpace(projectRoot) ||
-            LibrarySnapshot is not { } snapshot ||
+            ProjectSourceSnapshot is not { } snapshot ||
             !snapshot.EntitiesById.TryGetValue(entityId, out var foundEntity) ||
             !EntityTypeMatchesManagedKind(foundEntity.EntityType, kind) ||
             !snapshot.SourceFilesById.TryGetValue(foundEntity.SourceFileId, out var foundSourceFile) ||
@@ -6555,6 +6835,7 @@ private void RefreshCatalogInspectorItemEntries()
             !snapshot.PackagesById.TryGetValue(revision.PackageId, out var package) ||
             package.SourceKind != WccPackageSourceKinds.WccProject ||
             package.StorageMode != WccPackageStorageMode.WorkingCopy ||
+            !package.IsAvailable || (package.CurrentRevisionId ?? FindCurrentWorkingProjectRevisionId(snapshot)) != revision.Id ||
             string.IsNullOrWhiteSpace(foundSourceFile.StoragePath) ||
             !PathsEqual(package.SourceLocation, projectRoot))
         {
@@ -6785,30 +7066,13 @@ private void RefreshCatalogInspectorItemEntries()
             Status = $"Could not {(delete ? "delete" : "edit")} {itemLabel}: it is not an editable WCC or current-project definition.";
             return false;
         }
-        if (!SaveCurrentEditorsIfDirty(refreshCatalogEntries: true))
-            return false;
-        var result = WccWorkingCopyEntitySourceEditor.Replace(
-            ProjectSession.RootPath!,
-            sourceFile,
-            entity,
-            replacementRawText);
-        if (!result.IsSuccess)
-        {
-            Status = FormatWorkingCopySaveFailure(result);
-            return false;
-        }
-
-        QueueManagedLibraryProjectionRefresh(managedLibrary: false);
-        Status = delete
-            ? $"Deleted {itemLabel} from the current project; refreshing the package index."
-            : $"Saved {itemLabel} in the current project; refreshing the package index.";
-        return true;
+        return SaveIndexedProjectDefinition(entity, sourceFile, kind, delete ? null : replacementRawText, itemLabel);
     }
 
-    private void QueueManagedLibraryProjectionRefresh(bool managedLibrary = true)
+    private void QueueManagedLibraryProjectionRefresh()
     {
         MarkDirectPresetCatalogsDirty();
-        _ = managedLibrary ? RefreshOwnedLibraryPackageIndexAsync() : RefreshOwnedProjectPackageIndexAsync();
+        _ = RefreshOwnedLibraryPackageIndexAsync();
     }
 
 public string CreateUniqueRaceIdSuggestion(string? baseId)
@@ -7020,9 +7284,7 @@ private void UpsertWccRegistryDefinition(
                 out _,
                 out _)
                 ? managedSource
-                : AbilitySpecialRegistryWmlTemplateHelper.ExtractSingleDefinitionRawText(
-                    registryKind,
-                    rawText);
+                : rawText;
             UpdateReusableDefinition(
                 existingEntityId.Value,
                 managedKind,

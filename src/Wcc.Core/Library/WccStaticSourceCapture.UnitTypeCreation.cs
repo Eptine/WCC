@@ -11,9 +11,14 @@ public static partial class WccStaticSourceCapture
     {
         var stages = ownedStages.ToArray(); var binaries = ownedBinaryStages.ToArray();
         var entryPath = Path.GetFullPath(entry);
-        return Task.Run(() => Capture(snapshot, revision, entryPath, [], configuredAddonsPath,
-            cancellationToken, stages, true, binaries), cancellationToken);
+        return Task.Run(() => CaptureForStagedUnitTypeCreation(snapshot, revision, entryPath, stages, binaries,
+            cancellationToken, configuredAddonsPath), cancellationToken);
     }
+
+    internal static WccStaticSourceCaptureResult CaptureForStagedUnitTypeCreation(
+        WccLibrarySnapshot snapshot, WccPackageRevisionId revision, string entryPath, WccTextDiskRevision[] stages,
+        WccBinaryDiskRevision[] binaryStages, CancellationToken cancellationToken, string? configuredAddonsPath) =>
+        Capture(snapshot, revision, entryPath, [], configuredAddonsPath, cancellationToken, stages, true, binaryStages);
 
     // Explicit creator-only environment. Other editor/writer captures retain their ordinary preludes.
     internal static Task<WccStaticSourceCaptureResult> CaptureForStagedUnitTypeCreationAsync(

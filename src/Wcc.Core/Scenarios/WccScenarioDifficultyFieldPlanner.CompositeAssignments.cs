@@ -60,7 +60,7 @@ public static partial class WccScenarioDifficultyFieldPlanner
     private static bool SameDifficultyAssignments(IReadOnlyList<WccScenarioDifficultyFieldAssignment> left,
         IReadOnlyList<WccScenarioDifficultyFieldAssignment> right) =>
         left.Count == right.Count && left.Where((assignment, index) =>
-            assignment.Define != right[index].Define || assignment.Literal != right[index].Literal
+            assignment.Define != right[index].Define || assignment.Literal != right[index].Literal || assignment.PairedBranch != right[index].PairedBranch
             || !SameRange(assignment.Assignment, right[index].Assignment)
             || !SameRange(assignment.Value, right[index].Value) || !SameRange(assignment.Region, right[index].Region)
             || !SameCompositeContract(assignment.CompositeAssignment, right[index].CompositeAssignment)).Any() == false;

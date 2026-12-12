@@ -32,6 +32,11 @@ internal sealed class WccDependencyAudioScope
         _resources = resources; _plan = plan; _isCurrent = isCurrent ?? (() => true); }
 
     internal bool IsCurrent => _isCurrent();
+    // Reuse the already materialized resource context. This creates no audio
+    // choices, new evaluation, lazy factory or additional resource inventory.
+    internal WccImageResourceDisplayTicket CaptureImageResourceTicket(string semanticKey) =>
+        WccImageResourceDisplayTicket.Captured(semanticKey, _resources, _isCurrent);
+
     internal bool Matches(WccLibrarySnapshot snapshot, WccPackageRevisionId project, WmlCampaignEvaluationPlan plan) =>
         IsCurrent && ReferenceEquals(snapshot, _snapshot) && project == _project && (_plan is { } captured &&
             captured.CampaignId == plan.CampaignId && captured.CampaignDefine == plan.CampaignDefine &&

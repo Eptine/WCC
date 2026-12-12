@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Wcc.Core.Projects;
@@ -12,19 +11,17 @@ namespace Wcc.App.ViewModels.Wcc;
 public sealed class WccScenarioFieldEditSession
 {
     private readonly object _gate = new();
-    private readonly WccScenarioFieldEditCoordinator _coordinator = new(collectDiagnostics: true);
+    private readonly WccScenarioFieldEditCoordinator _coordinator = new();
     private readonly SynchronizationContext? _notifications = SynchronizationContext.Current;
     private Publication? _publication;
     private WccScenarioFieldEditDraft? _draft;
     private bool _isBusy;
-    private IReadOnlyList<WccSourceSaveDiagnostics> _lastBatchSaveDiagnostics = Array.Empty<WccSourceSaveDiagnostics>();
 
     public event Action? Changed;
     public bool IsBusy { get { lock (_gate) return _isBusy; } }
     public bool HasSession { get { lock (_gate) return _publication is not null; } }
     public WccTextAtomicReplaceResult? Recovery => _coordinator.Recovery;
-    public IReadOnlyList<WccSourceSaveDiagnostics> LastBatchSaveDiagnostics
-    { get { lock (_gate) return _lastBatchSaveDiagnostics; } }
+    internal WccProjectSourceEditResult? ProjectRecovery => _coordinator.ProjectRecovery;
 
     public void Publish(WccScenarioFieldEditSessionState state)
     {
@@ -88,65 +85,6 @@ public sealed class WccScenarioFieldEditSession
     public Task<WccScenarioFieldEditResult> CommitAsync(WccScenarioFieldEditDraft draft,
         CancellationToken cancellationToken = default) =>
         ExecuteAsync(draft, draft.Operation, draft.RequestedValue, true, cancellationToken);
-
-    /// <summary>Checks one composed source candidate and writes it once.</summary>
-    public async Task<WccScenarioFieldBatchEditResult> SaveBatchAsync(WccScenarioFieldEditSessionState state,
-        IReadOnlyList<WccScenarioFieldEditProposal> proposals, CancellationToken cancellationToken = default)
-    {
-        Publication publication;
-        lock (_gate)
-        {
-            if (_isBusy)
-                return new(WccScenarioFieldEditStatus.InvalidRequest, "A WCC field operation is already running.");
-            if (Recovery is not null)
-                return new(WccScenarioFieldEditStatus.RecoveryRequired, "A previous save requires source recovery.", Save: Recovery);
-            ClearDraft();
-            _coordinator.SetSession(state);
-            publication = new(state);
-            _publication = publication;
-            _isBusy = true;
-            _lastBatchSaveDiagnostics = Array.Empty<WccSourceSaveDiagnostics>();
-        }
-        Notify();
-        var diagnostics = new List<WccSourceSaveDiagnostics>();
-        var previousDiagnostics = _coordinator.LastDiagnostics;
-        void CaptureDiagnostics()
-        {
-            if (_coordinator.LastDiagnostics is { } current && !ReferenceEquals(current, previousDiagnostics))
-            { diagnostics.Add(current); previousDiagnostics = current; }
-        }
-        try
-        {
-            var prepared = await Task.Run(async () => await _coordinator.PrepareBatchAsync(proposals, cancellationToken));
-            CaptureDiagnostics();
-            if (!prepared.IsPrepared || prepared.Ticket is null)
-                return prepared with { Ticket = null };
-            lock (_gate)
-            {
-                if (!ReferenceEquals(_publication, publication))
-                    return new(WccScenarioFieldEditStatus.StaleSession,
-                        "The source or editing context changed while checking. Your drafts are retained.");
-            }
-            var result = await Task.Run(async () => await _coordinator.CommitBatchAsync(prepared.Ticket, cancellationToken));
-            CaptureDiagnostics();
-            return result with { Ticket = null };
-        }
-        finally
-        {
-            CaptureDiagnostics();
-            lock (_gate)
-            {
-                _lastBatchSaveDiagnostics = Array.AsReadOnly(diagnostics.ToArray());
-                if (ReferenceEquals(_publication, publication))
-                {
-                    _publication = null;
-                    _coordinator.InvalidateSession();
-                }
-                _isBusy = false;
-            }
-            Notify();
-        }
-    }
 
     private async Task<WccScenarioFieldEditResult> ExecuteAsync(WccScenarioFieldEditDraft draft,
         WmlFieldOperation operation, string? requestedValue, bool commit, CancellationToken cancellationToken)

@@ -6,8 +6,7 @@ namespace Wcc.Core.Wml.Checking;
 /// </summary>
 public static class WmlCheckCampaignReferences
 {
-    private const string BlockingImpact = "\nWCC cannot fully read this captured context; initial values or checked editing may be unavailable until it is resolved. " +
-        "Error severity describes the WCC reading limitation, not a claim that Wesnoth cannot run the campaign.";
+    private const string BlockingImpact = "\nWCC has partial coverage in this context. Some values and checks depend on resolving this source.";
     private static readonly StringComparer PathComparer = OperatingSystem.IsWindows()
         ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
     private static readonly HashSet<string> LexicalCodes = new(StringComparer.Ordinal)
@@ -52,6 +51,9 @@ public static class WmlCheckCampaignReferences
         // Error severity describes a captured WCC read blocker, not whether a
         // similarly named lexical candidate is malformed or Wesnoth can run it.
         var blockingCalls = new Dictionary<EvaluationCall, int>();
+        var causalRoots = new Dictionary<WmlCheckLocation, (int Order, HashSet<string> Labels)>();
+        var causalRootIndices = new HashSet<(WmlCheckCampaignEvaluation Evaluation, int Index)>();
+        var causalCounts = new Dictionary<WmlCheckLocation, int>();
         var unmapped = new Dictionary<string, List<WmlStaticSourceRange>>(PathComparer);
         var visits = new Dictionary<string, List<WmlCheckCampaignEvaluation>>(PathComparer);
         foreach (var evaluation in context.Evaluations)
@@ -59,14 +61,25 @@ public static class WmlCheckCampaignReferences
             cancellationToken.ThrowIfCancellationRequested();
             var invalid = evaluation.Evaluation.Sources.Where(source => source.IsAuthored &&
                 !MatchesCaptured(source, captured)).Select(source => KeyPath(source.Path)).ToHashSet(PathComparer);
-            foreach (var diagnostic in evaluation.Evaluation.Diagnostics)
+            for (var diagnosticIndex = 0; diagnosticIndex < evaluation.Evaluation.Diagnostics.Count; diagnosticIndex++)
             {
+                var diagnostic = evaluation.Evaluation.Diagnostics[diagnosticIndex];
                 cancellationToken.ThrowIfCancellationRequested();
                 if (!diagnostic.IsBlocking || diagnostic.Origin is not { Source.IsAuthored: true } origin || !ValidRange(origin)
                     || !MatchesCaptured(origin.Source, captured) || invalid.Contains(KeyPath(origin.Source.Path))) continue;
                 var call = new EvaluationCall(evaluation, KeyPath(origin.Source.Path), origin.StartOffset);
                 if (!blockingCalls.TryGetValue(call, out var length) || origin.Length < length)
                     blockingCalls[call] = origin.Length;
+                if (diagnostic.DefinitionFailureDiagnosticIndex is null && !mismatchedTargets.Contains(KeyPath(origin.Source.Path)) &&
+                    (diagnostic.IsLocalInvocationFailure || (diagnostic.InvalidatesDefinitionEnvironment && IsCausalRoot(evaluation, diagnosticIndex))))
+                {
+                    causalRootIndices.Add((evaluation, diagnosticIndex));
+                    var location = locations.Locate(origin);
+                    if (!causalRoots.TryGetValue(location, out var evidence))
+                        evidence = (diagnosticIndex, new(StringComparer.Ordinal));
+                    evidence.Labels.Add(evaluation.Label);
+                    causalRoots[location] = (Math.Min(evidence.Order, diagnosticIndex), evidence.Labels);
+                }
             }
             foreach (var source in evaluation.Evaluation.Sources.Where(source => source.IsAuthored))
             {
@@ -152,6 +165,7 @@ public static class WmlCheckCampaignReferences
         var inferredParameters = new Dictionary<WmlCheckLocation, IReadOnlyList<string>?>();
         var reconciled = new HashSet<WmlCheckLocation>();
         var deferredLexical = new HashSet<WmlCheckLocation>();
+        var visitedAllActiveSources = context.HasVisitedWholeCampaign && problems.Count == 0;
         foreach (var document in documents)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -159,6 +173,12 @@ public static class WmlCheckCampaignReferences
             if (mismatchedTargets.Contains(path)) continue;
             if (outsideTargets.Contains(path) || !visits.TryGetValue(path, out var applicable) || applicable.Count == 0)
             {
+                if (visitedAllActiveSources && !outsideTargets.Contains(path))
+                {
+                    foreach (var reference in document.Analysis.References)
+                        deferredLexical.Add(document.Locate(reference.StartOffset, reference.Length));
+                    continue;
+                }
                 diagnostics.Add(Diagnostic("refs.campaign.target-unvisited", WmlCheckSeverity.Information, document.Locate(0),
                     "This checked source was not visited by the captured campaign evaluations.",
                     "Its lexical candidates and findings remain unchanged. The file may not be included by the selected entry or may belong to a different environment.\n\n" + context.Details));
@@ -171,11 +191,12 @@ public static class WmlCheckCampaignReferences
                 var key = new InvocationKey(path, reference.StartOffset, reference.Length);
                 observations.TryGetValue(key, out var observed);
                 observed ??= [];
-                var partialUnobserved = applicable.Any(item => !item.Evaluation.IsComplete &&
+                var partialUnobserved = applicable.Any(item => !item.Evaluation.IsComplete && !item.Evaluation.HasOnlyLocalInvocationFailures &&
                     !observed.Any(observation => ReferenceEquals(observation.Evaluation, item)));
                 var ambiguousOrigins = unmapped.TryGetValue(path, out var ranges) && ranges.Any(range =>
                     range.StartOffset < reference.StartOffset + reference.Length && reference.StartOffset < range.StartOffset + range.Length);
-                var provenInactive = observed.Count == 0 && !ambiguousOrigins && applicable.All(item => item.Evaluation.IsComplete) &&
+                var provenInactive = observed.Count == 0 && !ambiguousOrigins &&
+                    applicable.All(item => item.Evaluation.IsComplete || item.Evaluation.HasOnlyLocalInvocationFailures) &&
                     problems.Count == 0;
                 var location = document.Locate(reference.StartOffset, reference.Length);
                 // Unobserved catalog candidates cannot identify an executed
@@ -217,12 +238,11 @@ public static class WmlCheckCampaignReferences
                     if (!inferredParameters.TryGetValue(declaration, out var parameters))
                     {
                         var definitionDocument = locations.Get(declaration.Path);
-                        var words = declaration.Length > 0 && definitionDocument is not null &&
+                        parameters = declaration.Length > 0 && definitionDocument is not null &&
                             declaration.StartOffset + declaration.Length <= definitionDocument.DiagnosticEndOffset
-                            ? WmlReferenceCheckModule.ReadDirectiveWords(first.Trace.Definition!.Source.Text.AsSpan(declaration.StartOffset, declaration.Length))
-                            : [];
-                        parameters = words.Count >= 2 && words[0] == "define" && words[1] == first.Trace.Name &&
-                            words.Skip(2).All(WmlPreprocessorToken.IsLiteralName) ? words.Skip(2).ToArray() : null;
+                            ? WmlMacroArgumentSignature.ReadRequiredParameters(
+                                first.Trace.Definition!.Source.Text.AsSpan(declaration.StartOffset, declaration.Length), first.Trace.Name)
+                            : null;
                         inferredParameters.Add(declaration, parameters);
                     }
                     if (parameters is null) continue;
@@ -238,18 +258,22 @@ public static class WmlCheckCampaignReferences
                             "\nThis wmlscope-style hint is inferred from the active formal parameter's name, not a declared WML type. " +
                             "The literal may be intentional. No invocation, edit or save is rejected by this advisory. " +
                             "Grouped WML, code, substitutions, expressions, optional defaults and game semantics are not validated.") with
-                        { RelatedLocations = Array.AsReadOnly(new[] { declaration, location }) });
+                        {
+                            AffectedContexts = WmlCheckDiagnosticContexts.From(group.Select(item => item.Evaluation)),
+                            RelatedLocations = Array.AsReadOnly(new[] { declaration, location })
+                        });
                     }
                 }
                 var failed = observed.Where(item => IsFailed(item.Trace.Outcome) &&
-                    !IsDeferredFailure(item, key, deferred)).ToArray();
+                    !IsDeferredFailure(item, key, deferred) &&
+                    !IsCausallyDependent(item.Evaluation, item.Trace.DefinitionFailureDiagnosticIndex, item.Trace.InvocationOrigins)).ToArray();
                 if (failed.Length == 0) continue;
                 foreach (var failure in failed) failedCalls[new(failure.Evaluation, key.Path, key.Start)] = key.Length;
                 foreach (var group in failed.Where(IsComputedExtraArgument).GroupBy(item =>
                              ArgumentFailureDetails(item.Trace.ArgumentBindingFailure!)))
                 {
                     var binding = group.First().Trace.ArgumentBindingFailure!;
-                    diagnostics.Add(Diagnostic("refs.campaign.invocation", Severity(group, key), location,
+                    diagnostics.Add(Diagnostic("refs.campaign.invocation", WmlCheckSeverity.Information, location,
                         $"Invocation '{reference.Name}' supplies {binding.SuppliedArgumentCount} argument(s) for {binding.RequiredParameters.Count} required positional slot(s); extra argument {(binding.ArgumentIndex ?? 0) + 1} has no resolved optional-parameter binding.",
                         "Evaluation contexts: " + string.Join(", ", Labels(group.Select(item => item.Evaluation.Label))) +
                         "\n" + group.Key +
@@ -257,6 +281,8 @@ public static class WmlCheckCampaignReferences
                         "so its expanded optional name is not proven. It may be ignored by Wesnoth instead of contributing the intended value or WML. " +
                         "Review this call against the related active declaration; this finding does not establish that the campaign cannot run." + Impact(group, key)) with
                     {
+                        SuggestedAction = "Check what the extra argument expands to and compare it with the optional names in the active declaration.",
+                        AffectedContexts = WmlCheckDiagnosticContexts.From(group.Select(item => item.Evaluation)),
                         RelatedLocations = Array.AsReadOnly(group.Where(item => item.Trace.Definition is { Source.IsAuthored: true })
                             .Select(item => locations.Locate(item.Trace.Definition!, headerOnly: true)).Distinct().ToArray())
                     });
@@ -265,28 +291,62 @@ public static class WmlCheckCampaignReferences
                              ArgumentFailureDetails(item.Trace.ArgumentBindingFailure!)))
                 {
                     var binding = group.First().Trace.ArgumentBindingFailure!;
-                    diagnostics.Add(Diagnostic("refs.campaign.invocation", Severity(group, key), location,
-                        $"Invocation '{reference.Name}' has incompatible arguments: expected {binding.RequiredParameters.Count} required positional argument(s); received {binding.SuppliedArgumentCount} total argument(s).",
+                    var missing = binding.Kind == WmlStaticArgumentBindingFailureKind.MissingRequired
+                        ? $" Missing {string.Join(", ", binding.RequiredParameters.Skip(binding.SuppliedArgumentCount))}."
+                        : "";
+                    var (severity, gameImpact) = ArgumentImpact(binding, parsedInvocation);
+                    diagnostics.Add(Diagnostic("refs.campaign.invocation", severity, location,
+                        $"Invocation '{reference.Name}' has incompatible arguments: expected {binding.RequiredParameters.Count} required positional argument(s); received {binding.SuppliedArgumentCount} total argument(s).{missing}",
                         "Evaluation contexts: " + string.Join(", ", Labels(group.Select(item => item.Evaluation.Label))) +
                         "\nThe active invocation arguments are unsupported by this captured definition.\n" + group.Key +
-                        "\nThis is a binding-count/name check. Formal-name type hints are separate advisories; other environments are not inferred." + Impact(group, key)) with
+                        "\n" + gameImpact + "\nCompare the call with the related active declaration and supply each required argument in order." +
+                        " Use declared optional names for overrides." + Impact(group, key)) with
                     {
                         Confidence = WmlCheckConfidence.Proven,
+                        SuggestedAction = binding.Kind switch
+                        {
+                            WmlStaticArgumentBindingFailureKind.MissingRequired => "Supply the missing argument(s): " +
+                                string.Join(", ", binding.RequiredParameters.Skip(binding.SuppliedArgumentCount)) + ".",
+                            WmlStaticArgumentBindingFailureKind.UnknownNamed => $"Correct or remove the undeclared optional name '{binding.ParameterName}'.",
+                            WmlStaticArgumentBindingFailureKind.DuplicateNamed => $"Keep the intended override of '{binding.ParameterName}'.",
+                            _ => "Remove the extra positional argument or use a declared optional name."
+                        },
+                        AffectedContexts = WmlCheckDiagnosticContexts.From(group.Select(item => item.Evaluation)),
                         RelatedLocations = Array.AsReadOnly(group.Where(item => item.Trace.Definition is { Source.IsAuthored: true })
                             .Select(item => locations.Locate(item.Trace.Definition!, headerOnly: true)).Distinct().ToArray())
                     });
                 }
                 failed = failed.Where(item => !IsProvenArgumentFailure(item) && !IsComputedExtraArgument(item)).ToArray();
-                if (failed.Length == 0) continue;
-                diagnostics.Add(Diagnostic("refs.campaign.invocation", Severity(failed, key), location,
-                    $"Invocation '{reference.Name}' could not be fully resolved in the captured campaign context.",
-                    string.Join("\n", failed.GroupBy(item => item.Trace.Outcome).Select(group =>
-                        string.Join(", ", Labels(group.Select(item => item.Evaluation.Label))) + ": " + OutcomeDetails(group.Key))) +
-                    "\nOther environments and runtime behavior have not been inferred." + Impact(failed, key)) with
+                // One physical call can be visited repeatedly in the same difficulty.
+                // A later unknown visit does not create a second cause for a proved missing provider.
+                var missingIn = failed.Where(item => item.Trace.HasProvenMissingProvider).Select(item => item.Evaluation).ToHashSet();
+                foreach (var affected in failed.GroupBy(item => missingIn.Contains(item.Evaluation)))
                 {
-                    RelatedLocations = Array.AsReadOnly(failed.Where(item => item.Trace.Definition is { Source.IsAuthored: true })
-                        .Select(item => locations.Locate(item.Trace.Definition!, headerOnly: true)).Distinct().ToArray())
-                });
+                    diagnostics.Add(Diagnostic("refs.campaign.invocation", affected.Key ? WmlCheckSeverity.Error : WmlCheckSeverity.Information, location,
+                        affected.Key ? $"No active macro or included file supplies '{reference.Name}' at this invocation." :
+                            $"Invocation '{reference.Name}' could not be fully resolved in the captured campaign context.",
+                        (affected.Key ? "Wesnoth stops preprocessing when neither an active macro nor its file fallback exists.\n" :
+                            "WCC could not establish the game outcome for this invocation.\n") +
+                        (affected.Key ? "Affected contexts: " + string.Join(", ", Labels(affected.Select(item => item.Evaluation.Label))) :
+                            string.Join("\n", affected.GroupBy(item => item.Trace.Outcome).Select(group =>
+                                string.Join(", ", Labels(group.Select(item => item.Evaluation.Label))) + ": " + OutcomeDetails(group.Key)))) +
+                        (reference.Kind == WmlEditorReferenceKind.Macro ?
+                            "\nCheck the spelling, and whether the definition or its dependency is loaded before this call in the affected context." : "") +
+                        (reference.Kind == WmlEditorReferenceKind.Macro && affected.Any(item => item.Trace.Outcome is
+                             WmlStaticInvocationOutcome.Unresolved or WmlStaticInvocationOutcome.IncludeUnresolved)
+                            ? " If the definition already exists, check whether a conditional skipped it, it appears later in the include order, or #undef removed it. Add a definition only if this campaign is meant to supply it." : "") +
+                        "\nOther environments and runtime behavior have not been inferred." + Impact(affected, key)) with
+                    {
+                        Confidence = affected.Key ? WmlCheckConfidence.Proven : WmlCheckConfidence.NeedsContext,
+                        MissingMacroName = affected.Key && reference.Kind == WmlEditorReferenceKind.Macro ? reference.Name : null,
+                        SuggestedAction = reference.Kind == WmlEditorReferenceKind.Macro
+                            ? "Check the name and whether its definition loads before this call in the affected difficulty."
+                            : "Check the resolved path and the campaign's declared dependencies.",
+                        AffectedContexts = WmlCheckDiagnosticContexts.From(affected.Select(item => item.Evaluation)),
+                        RelatedLocations = Array.AsReadOnly(affected.Where(item => item.Trace.Definition is { Source.IsAuthored: true })
+                            .Select(item => locations.Locate(item.Trace.Definition!, headerOnly: true)).Distinct().ToArray())
+                    });
+                }
             }
         }
 
@@ -294,7 +354,7 @@ public static class WmlCheckCampaignReferences
         foreach (var diagnostic in diagnostics.Where(item => item.Module == WmlCheckModuleId.References &&
             LexicalCodes.Contains(item.Code) && deferredLexical.Contains(item.Location)).ToArray())
             diagnostics.Remove(diagnostic);
-        var evaluationFindings = new Dictionary<EvaluationDiagnosticKey, List<string>>();
+        var evaluationFindings = new Dictionary<EvaluationDiagnosticKey, List<WmlCheckCampaignEvaluation>>();
         var deprecations = new Dictionary<DeprecationKey, DeprecationEvidence>();
         foreach (var evaluation in context.Evaluations)
         {
@@ -302,6 +362,8 @@ public static class WmlCheckCampaignReferences
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var diagnostic = evaluation.Evaluation.Diagnostics[index];
+                if (IsCausallyDependent(evaluation, diagnostic.DefinitionFailureDiagnosticIndex,
+                        diagnostic.Origin is { } dependentOrigin ? [dependentOrigin] : [], index)) continue;
                 if (deferred.TryGetValue(evaluation, out var deferral) && diagnostic.IsBlocking &&
                     (index > deferral.DiagnosticIndex || index == deferral.DiagnosticIndex &&
                      deferral.Reason == DeferralReason.IncompleteInvocation) &&
@@ -321,16 +383,32 @@ public static class WmlCheckCampaignReferences
                 }
                 var location = diagnostic.Origin is { Source.IsAuthored: true } authored && ValidRange(authored) &&
                     MatchesCaptured(authored.Source, captured) ? locations.Locate(authored) : locations.Entry(context.EntryPath);
-                var key = new EvaluationDiagnosticKey(location, diagnostic.Message, diagnostic.IsBlocking);
+                var severity = diagnostic.IsBlocking ? WmlCheckSeverity.Error : WmlCheckSeverity.Information;
+                if (diagnostic.Kind == WmlStaticDiagnosticKind.InvocationFailure)
+                {
+                    severity = WmlCheckSeverity.Information;
+                    if (diagnostic.Origin is { Source.IsAuthored: true } site && ValidRange(site) &&
+                        observations.TryGetValue(new(KeyPath(site.Source.Path), site.StartOffset, site.Length), out var calls))
+                    {
+                        WmlMacroInvocationSyntaxScanner.TryParseSingle(site.Text, out var invoked);
+                        foreach (var call in calls.Where(call => ReferenceEquals(call.Evaluation, evaluation)))
+                        {
+                            var impact = call.Trace.ArgumentBindingFailure is { } failure ? ArgumentImpact(failure, invoked).Severity :
+                                call.Trace.HasProvenMissingProvider ? WmlCheckSeverity.Error : WmlCheckSeverity.Information;
+                            if (impact > severity) severity = impact;
+                        }
+                    }
+                }
+                var key = new EvaluationDiagnosticKey(location, diagnostic.Message, diagnostic.IsBlocking, severity);
                 if (!evaluationFindings.TryGetValue(key, out var labels)) evaluationFindings.Add(key, labels = []);
-                labels.Add(evaluation.Label);
+                labels.Add(evaluation);
             }
         }
         foreach (var (finding, labels) in evaluationFindings)
-            diagnostics.Add(Diagnostic("refs.campaign.evaluation", finding.IsBlocking ? WmlCheckSeverity.Error : WmlCheckSeverity.Information,
-                finding.Location, finding.Message, "Evaluation contexts: " + string.Join(", ", Labels(labels)) +
+            diagnostics.Add(Diagnostic("refs.campaign.evaluation", finding.Severity,
+                finding.Location, finding.Message, "Evaluation contexts: " + string.Join(", ", Labels(labels.Select(item => item.Label))) +
                 "\nThis is an ordered preprocessor finding, not a game-semantic validation result." +
-                (finding.IsBlocking ? BlockingImpact : "")));
+                (finding.IsBlocking ? BlockingImpact : "")) with { AffectedContexts = WmlCheckDiagnosticContexts.From(labels) });
         foreach (var (finding, evidence) in deprecations)
             diagnostics.Add(Diagnostic("refs.campaign.deprecated", WmlCheckSeverity.Information, finding.Caller,
                 finding.Message, "Evaluation contexts: " + string.Join(", ", Labels(evidence.Labels)) +
@@ -361,7 +439,7 @@ public static class WmlCheckCampaignReferences
                      .GroupBy(item => (item.Value.Location, item.Value.IncludeName)))
         {
             var include = group.First().Value;
-            diagnostics.Add(Diagnostic("refs.campaign.dependency-deferred", WmlCheckSeverity.Error, include.Location,
+            diagnostics.Add(Diagnostic("refs.campaign.dependency-deferred", WmlCheckSeverity.Information, include.Location,
                 "Later campaign context findings were deferred after this unresolved add-on include.",
                 "Evaluation contexts: " + string.Join(", ", Labels(group.Select(item => item.Key.Label))) +
                 "\nThe captured inventory could not resolve '" + include.IncludeName + "'. " +
@@ -376,20 +454,89 @@ public static class WmlCheckCampaignReferences
             { RelatedLocations = Array.AsReadOnly(new[] { locations.Entry(context.EntryPath) }) });
         }
 
-        if (context.Evaluations.Count == 0 || context.Evaluations.Any(item => !item.Evaluation.IsComplete) || unmapped.Count != 0)
+        if (context.Evaluations.Count == 0 || context.Evaluations.Any(item =>
+                !item.Evaluation.IsComplete && !item.Evaluation.HasOnlyLocalInvocationFailures) || unmapped.Count != 0)
             diagnostics.Add(Diagnostic("refs.campaign.coverage", WmlCheckSeverity.Information, locations.Entry(context.EntryPath),
                 "Campaign reference coverage is incomplete.", context.Details + (unmapped.Count == 0 ? "" :
                     "\nSome generated invocations have multiple authored origins. Their lexical references were retained where no exact invocation span was proven.")));
+        foreach (var diagnostic in diagnostics.Where(item => item.Module == WmlCheckModuleId.References &&
+                     item.Code is "refs.campaign.invocation" or "refs.campaign.evaluation").ToArray())
+        {
+            if (!causalRoots.TryGetValue(diagnostic.Location, out var evidence)) continue;
+            diagnostics.Remove(diagnostic);
+            diagnostics.Add(diagnostic with { IsContextRootCause = true, EvaluationOrder = evidence.Order });
+        }
+        foreach (var (location, count) in causalCounts)
+        {
+            var evidence = causalRoots[location];
+            diagnostics.Add(Diagnostic("refs.campaign.cause-deferred", WmlCheckSeverity.Information, location,
+                "Further campaign checks are incomplete until this failure is resolved.",
+                "Evaluation contexts: " + string.Join(", ", Labels(evidence.Labels)) +
+                $"\n{count} dependent observation(s) used definition or symbol facts lost at this failure and were withheld. " +
+                "Independent findings and unaffected contexts remain visible. Fix this source failure and run the checks again.")
+                with { RelatedLocations = Array.AsReadOnly(new[] { locations.Entry(context.EntryPath) }) });
+        }
         if (problems.Count != 0)
             diagnostics.Add(Diagnostic("refs.campaign.context", WmlCheckSeverity.Warning, locations.Entry(context.EntryPath),
                 "The captured campaign context has source or coverage problems.", string.Join("\n", problems.Order(StringComparer.Ordinal))));
         cancellationToken.ThrowIfCancellationRequested();
 
-        WmlCheckSeverity Severity(IEnumerable<Observation> observed, InvocationKey key) =>
-            observed.Any(item => blockingCalls.TryGetValue(new(item.Evaluation, key.Path, key.Start), out var length)
-                && length <= key.Length) ? WmlCheckSeverity.Error : WmlCheckSeverity.Warning;
-        string Impact(IEnumerable<Observation> observed, InvocationKey key) =>
-            Severity(observed, key) == WmlCheckSeverity.Error ? BlockingImpact : "";
+        string Impact(IEnumerable<Observation> observed, InvocationKey key)
+        {
+            var blockers = observed.Where(item => blockingCalls.TryGetValue(new(item.Evaluation, key.Path, key.Start), out var length)
+                && length <= key.Length).ToArray();
+            if (blockers.Length == 0) return "";
+            return blockers.All(item => item.Evaluation.Evaluation.HasOnlyLocalInvocationFailures)
+                ? "\nWCC continued preprocessing after this call and checked independent references."
+                : BlockingImpact;
+        }
+
+        bool IsCausallyDependent(WmlCheckCampaignEvaluation evaluation, int? causeIndex,
+            IReadOnlyList<WmlStaticSourceRange> origins, int? diagnosticIndex = null)
+        {
+            if (causeIndex is not { } index || index < 0 || index >= evaluation.Evaluation.Diagnostics.Count || origins.Count == 0 ||
+                origins.Any(origin => !ValidRange(origin) || !MatchesCaptured(origin.Source, captured) ||
+                    mismatchedTargets.Contains(KeyPath(origin.Source.Path)))) return false;
+            var cause = evaluation.Evaluation.Diagnostics[index];
+            if (!cause.IsBlocking || !cause.InvalidatesDefinitionEnvironment || cause.DefinitionFailureDiagnosticIndex is not null ||
+                cause.Origin is not { Source.IsAuthored: true } root || !ValidRange(root) || !MatchesCaptured(root.Source, captured) ||
+                mismatchedTargets.Contains(KeyPath(root.Source.Path))) return false;
+            var location = locations.Locate(root);
+            if (!causalRootIndices.Contains((evaluation, index))) return false;
+            if (diagnosticIndex is { } current)
+            {
+                if (current <= index) return false;
+            }
+            else if (!evaluation.Evaluation.Diagnostics.Skip(index + 1).Any(finding =>
+                         finding.DefinitionFailureDiagnosticIndex == index && finding.Origin is { } dependent &&
+                         origins.Any(origin => origin == dependent))) return false;
+            causalCounts[location] = causalCounts.GetValueOrDefault(location) + 1;
+            return true;
+        }
+
+        bool IsCausalRoot(WmlCheckCampaignEvaluation evaluation, int diagnosticIndex)
+        {
+            var result = evaluation.Evaluation;
+            if (result.IsComplete || result.Diagnostics[diagnosticIndex].Origin is not { Source.IsAuthored: true } origin ||
+                !ValidRange(origin) || !MatchesCaptured(origin.Source, captured) ||
+                !result.Sources.Contains(origin.Source) ||
+                result.Sources.Where(source => PathComparer.Equals(KeyPath(source.Path), KeyPath(origin.Source.Path)))
+                    .Any(source => source.Text != origin.Source.Text)) return false;
+            var traces = result.Invocations.Where(trace => trace.InvocationOrigins.Any(range => range == origin)).ToArray();
+            if (traces.Length != 0 && traces.All(trace => WmlInvocationReadRecovery.IsDirectAuthoringFailure(trace) &&
+                    trace.Outcome == WmlStaticInvocationOutcome.Unsupported && trace.ArgumentBindingFailure is not null) &&
+                traces.Select(trace => (trace.Name, trace.Definition, ArgumentFailureDetails(trace.ArgumentBindingFailure!)))
+                    .Distinct().Count() == 1) return true;
+            if (traces.Length == 0 || traces.Any(trace => trace.InvocationOrigins.Count != 1 ||
+                    trace.Outcome is not (WmlStaticInvocationOutcome.Unresolved or WmlStaticInvocationOutcome.IncludeUnresolved)) ||
+                traces.Select(trace => (trace.Name, trace.Outcome)).Distinct().Count() != 1) return false;
+            if (traces[0].Outcome == WmlStaticInvocationOutcome.Unresolved) return true;
+            var includes = result.Includes.Where(include => include.InvocationOrigins.Any(range => range == origin)).ToArray();
+            return includes.Length != 0 && includes.All(include => include.InvocationOrigins.Count == 1 &&
+                include.IncludePath == traces[0].Name && include.Resolution.Exists == WmlStaticTruth.Unknown &&
+                include.Resolution.Sources.Count == 0 && !string.IsNullOrEmpty(include.Resolution.MembershipIdentity)) &&
+                includes.Select(include => include.Resolution.MembershipIdentity).Distinct(StringComparer.Ordinal).Count() == 1;
+        }
     }
 
     private static bool IsFailed(WmlStaticInvocationOutcome outcome) => outcome is WmlStaticInvocationOutcome.Unresolved or
@@ -538,7 +685,25 @@ public static class WmlCheckCampaignReferences
     private static bool IsComputedExtraArgument(Observation observation) =>
         observation.Trace is { Outcome: WmlStaticInvocationOutcome.Unsupported, Definition: not null,
             ArgumentBindingFailure.Kind: WmlStaticArgumentBindingFailureKind.ComputedExtra };
-    private static string ArgumentFailureDetails(WmlStaticArgumentBindingFailure failure)
+    // Wesnoth preprocessor.cpp checks the required positional count after processing
+    // optional overrides. Unknown named overrides warn, repeated declared overrides take
+    // the last value. An extra literal with '=' may become an optional argument.
+    private static (WmlCheckSeverity Severity, string Details) ArgumentImpact(WmlStaticArgumentBindingFailure binding,
+        WmlMacroInvocationSyntax? invocation) => binding.Kind switch
+    {
+        WmlStaticArgumentBindingFailureKind.MissingRequired => (WmlCheckSeverity.Error,
+            "Wesnoth stops preprocessing when a required positional argument is missing."),
+        WmlStaticArgumentBindingFailureKind.UnexpectedPositional when binding.ArgumentIndex is { } index &&
+            invocation is not null && index >= 0 && index < invocation.Arguments.Count &&
+            invocation.Arguments[index].RawText.IndexOfAny(['=', '{', '$']) < 0 => (WmlCheckSeverity.Error,
+            "Wesnoth stops preprocessing when the number of positional arguments exceeds the declaration."),
+        WmlStaticArgumentBindingFailureKind.UnknownNamed => (WmlCheckSeverity.Warning,
+            "Wesnoth warns about this undeclared optional name and ignores its override."),
+        WmlStaticArgumentBindingFailureKind.DuplicateNamed => (WmlCheckSeverity.Warning,
+            "Wesnoth uses the last override of a declared optional argument."),
+        _ => (WmlCheckSeverity.Information, "WCC could not establish the game outcome for the expanded argument.")
+    };
+    internal static string ArgumentFailureDetails(WmlStaticArgumentBindingFailure failure)
     {
         var required = failure.RequiredParameters.Count == 0 ? "none" : string.Join(", ", failure.RequiredParameters);
         var optional = failure.OptionalParameters.Count == 0 ? "none" : string.Join(", ", failure.OptionalParameters);
@@ -663,7 +828,7 @@ public static class WmlCheckCampaignReferences
     }
     private sealed record UnresolvedAddonInclude(string Name, string? Diagnostic, string MembershipIdentity, WmlStaticTruth Exists);
     private readonly record struct FailureOffset(int StartOffset, bool HasEarlier, bool HasLater);
-    private sealed record EvaluationDiagnosticKey(WmlCheckLocation Location, string Message, bool IsBlocking);
+    private sealed record EvaluationDiagnosticKey(WmlCheckLocation Location, string Message, bool IsBlocking, WmlCheckSeverity Severity);
     private sealed record DeprecationKey(WmlCheckLocation Caller, string Message, WmlCheckLocation Directive);
     private sealed class DeprecationEvidence
     {

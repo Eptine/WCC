@@ -16,18 +16,19 @@ internal static partial class WccScenarioFieldStaticReviewer
         var newTravel = candidateStory?.Children.SelectMany(part => part.Children).Where(child => child.TravelInvocation is not null)
             .Select(child => child.TravelInvocation!).ToArray() ?? [];
         bool Travel(IReadOnlyList<WmlStaticExpansionFrame> frames, IReadOnlyList<WmlStaticSourceRange> invocations) => frames.Any(frame => frame.InvocationOrigins.Any(origin => invocations.Any(invocation => SameStoryRange(origin, invocation))));
+        var mappedStory = change.MapRange(story);
+        bool InsideMappedStory(WmlStaticSourceRange origin) => mappedStory is not null && SameStoryRangeSource(origin, mappedStory.Source)
+            && origin.StartOffset >= mappedStory.StartOffset && origin.StartOffset + origin.Length <= mappedStory.StartOffset + mappedStory.Length;
         var before = baseline.Evaluation.Segments.Where(segment => Reached(segment.ExpansionStack) && !Travel(segment.ExpansionStack, oldTravel)).ToArray();
-        var after = proposed.Evaluation.Segments.Where(segment => segment.ExpansionStack.Any(frame => frame.InvocationOrigins.Any(origin =>
-            change.MapRange(story) is { } mapped && SameStoryRangeSource(origin, mapped.Source)
-            && origin.StartOffset >= mapped.StartOffset && origin.StartOffset + origin.Length <= mapped.StartOffset + mapped.Length))
+        var after = proposed.Evaluation.Segments.Where(segment => segment.ExpansionStack.Any(frame => frame.InvocationOrigins.Any(InsideMappedStory))
             && !Travel(segment.ExpansionStack, newTravel)).ToArray();
         if (before.Length != after.Length) throw new InvalidOperationException("A retained Story macro changed its expanded output membership.");
         for (var index = 0; index < before.Length; index++)
         {
             var old = before[index]; var candidate = after[index];
             if (old.Text != candidate.Text || old.ExpansionStack.Count != candidate.ExpansionStack.Count
-                || WmlTextDomainCapture.BeforeOffset(baseline.Evaluation.Text, old.OutputOffset)
-                    != WmlTextDomainCapture.BeforeOffset(proposed.Evaluation.Text, candidate.OutputOffset))
+                || baseline.Evaluation.GetTextDomainBeforeOffset(old.OutputOffset, baseline.CancellationToken)
+                    != proposed.Evaluation.GetTextDomainBeforeOffset(candidate.OutputOffset, proposed.CancellationToken))
                 throw new InvalidOperationException("A retained Story macro changed output bytes or invocation ancestry.");
             for (var frameIndex = 0; frameIndex < old.ExpansionStack.Count; frameIndex++)
             {
@@ -48,9 +49,8 @@ internal static partial class WccScenarioFieldStaticReviewer
         }
         var oldCalls = baseline.Evaluation.Invocations.Where(call => call.InvocationOrigins.Any(Inside)
             && !call.InvocationOrigins.Any(origin => oldTravel.Any(invocation => SameStoryRange(origin, invocation)))).ToArray();
-        var mappedStory = change.MapRange(story) ?? throw new InvalidOperationException("The retained Story has no exact source mapping.");
-        var newCalls = proposed.Evaluation.Invocations.Where(call => call.InvocationOrigins.Any(origin => SameStoryRangeSource(origin, mappedStory.Source)
-                && origin.StartOffset >= mappedStory.StartOffset && origin.StartOffset + origin.Length <= mappedStory.StartOffset + mappedStory.Length)
+        if (mappedStory is null) throw new InvalidOperationException("The retained Story has no exact source mapping.");
+        var newCalls = proposed.Evaluation.Invocations.Where(call => call.InvocationOrigins.Any(InsideMappedStory)
             && !call.InvocationOrigins.Any(origin => newTravel.Any(invocation => SameStoryRange(origin, invocation)))).ToArray();
         if (oldCalls.Length != newCalls.Length) throw new InvalidOperationException("A retained silent Story macro changed invocation membership.");
         for (var index = 0; index < oldCalls.Length; index++)

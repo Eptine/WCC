@@ -84,7 +84,7 @@ public static class WccScenarioFieldCandidatePlanner
             var closing = route.Owner.ClosingOrigin ?? throw new InvalidOperationException("The exact containing-tag closing is unavailable.");
             var lineStart = currentSource.Text.LastIndexOf('\n', Math.Max(0, closing.StartOffset - 1)) + 1;
             var indent = currentSource.Text[lineStart..closing.StartOffset];
-            var newline = currentSource.Text.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
+            var newline = lineStart >= 2 && currentSource.Text[lineStart - 2] == '\r' ? "\r\n" : "\n";
             start = lineStart; length = 0; replacement = indent + "    " + route.Key + "=" + sourceValue + newline;
             scalarOffset = indent.Length + 4 + route.Key.Length + 1;
         }

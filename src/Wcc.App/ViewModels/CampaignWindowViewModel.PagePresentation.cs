@@ -137,12 +137,24 @@ public partial class CampaignWindowViewModel
             _otherRightPageGroups = Array.AsReadOnly(CampaignDisplayFieldGroups.Where(group => group.Label is not ("Identity" or "Presentation" or "Rules" or "Dates")).ToArray());
             }
     }
-    // Called by the text buffer as well as ordinary draft publication. It reads no
-    // routes or source projections and only invalidates the affected preview binding.
+    // A keystroke updates only the preview or inherited dates that use the edited field.
     internal void RefreshCampaignMenuPreview(WccCampaignFieldEditorVm field)
     {
         switch (field.Key)
         {
+            case "year":
+            case "start_year":
+                if (field.Key == "year")
+                {
+                    CampaignDateDependency(field.Owner, "start_year", out var usesLegacyYear);
+                    if (!usesLegacyYear) break;
+                }
+                foreach (var date in _campaignFields)
+                    if ((date.Key == "end_year" || date.Key == "start_year" && field.Key == "year") &&
+                        ReferenceEquals(date.Owner, field.Owner) && date.IsUsingDefault &&
+                        !TryGetCampaignTextInput(date, false, out _))
+                        date.RefreshInheritedDate();
+                break;
             case "description": OnPropertyChanged(nameof(CampaignMenuPreviewDescription)); break;
             case "description_alignment": OnPropertyChanged(nameof(CampaignMenuPreviewAlignment)); break;
             case "icon": OnPropertyChanged(nameof(CampaignMenuIconPreview)); SelectedCampaignChapterCard?.RefreshIcon(); break;

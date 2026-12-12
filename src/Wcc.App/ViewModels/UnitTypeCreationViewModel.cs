@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using Wcc.App.ViewModels.Wcc;
+using Wcc.Core.Library;
 using Wcc.Core.Units;
 
 namespace Wcc.App.ViewModels;
@@ -15,6 +16,29 @@ public enum UnitTypeCreationDestination { Campaign, Library }
 public sealed record UnitTypeCopyChoice(WccUnitTypeAuthoredCopySource Source, string? Problem = null)
 {
     public WccUnitTypeMaterializationPlan? Materialization { get; init; }
+    public IReadOnlyList<string> ConditionSymbols { get; init; } = [];
+    public Func<IReadOnlyDictionary<string,bool>, Task<UnitTypeCopyChoice>>? SelectConditions { get; init; }
+}
+
+public sealed class UnitImportCondition : ViewModelBase
+{
+    private readonly Action _changed;
+    internal UnitImportCondition(string label, IReadOnlyList<string> symbols, bool difficulty, Action changed)
+    {
+        Label = label; Symbols = symbols; Difficulty = difficulty; _changed = changed;
+        Choices = difficulty ? ["Default", ..symbols, "Keep condition"] : ["Undefined", "Defined", "Keep condition"];
+        _selected = Choices[0];
+    }
+    public string Label { get; }
+    internal IReadOnlyList<string> Symbols { get; }
+    internal bool Difficulty { get; }
+    public IReadOnlyList<string> Choices { get; }
+    private string _selected;
+    public string Selected
+    {
+        get => _selected;
+        set { if (Choices.Contains(value) && SetField(ref _selected, value)) _changed(); }
+    }
 }
 
 /// <summary>Captured choices and pure validation for either writable creation destination.</summary>
@@ -72,6 +96,8 @@ public sealed class UnitTypeCreationViewModel : ViewModelBase, IDisposable
     private readonly IReadOnlyList<CatalogPickerOptionVm> _copyLibraryOptions;
     private UnitTypeCopyChoice? _coreCopy;
     private UnitTypeCopyChoice? _libraryCopy;
+    private IReadOnlyList<UnitImportCondition> _coreConditions = [], _libraryConditions = [];
+    private long _conditionVersion;
     private bool _copySourceIsCore = true;
     private WccUnitTypeCreationMode _mode;
     private WccUnitTypeCreationBase? _selectedBase;
@@ -154,9 +180,14 @@ public sealed class UnitTypeCreationViewModel : ViewModelBase, IDisposable
     public bool IsCopyCoreMode { get => IsCopyMode && _copySourceIsCore; set { if (value) SelectCopyKind(true); } }
     public bool IsCopyLibraryMode { get => IsCopyMode && !_copySourceIsCore; set { if (value) SelectCopyKind(false); } }
     public bool CanUseLibraryIdentity => IsCopyLibraryMode && _setup.Destination == UnitTypeCreationDestination.Campaign;
+    public string LibraryCopyTitle => _setup.Destination == UnitTypeCreationDestination.Library ? "Copy a Library or add-on unit" : "Copy a WCC Library unit";
+    public IReadOnlyList<UnitImportCondition> CopyConditions => !IsCopyMode ? [] : _copySourceIsCore ? _coreConditions : _libraryConditions;
+    public bool HasCopyConditions => CopyConditions.Count > 0;
     public string LibraryCopyGuidance => _setup.Destination == UnitTypeCreationDestination.Campaign
         ? "Create an editable variation from an owned Library definition, or bring the unchanged type into this campaign."
-        : "Create an editable variation from an owned Library definition with a new ID and name.";
+        : SelectedCopy?.IsLooseFile == true
+            ? "This standalone file uses Core for its helpers and media. Choose the unit's new Library ID and name."
+            : "Give the selected Library or add-on unit a new ID and name.";
     public string StartingPointGuidance => _setup.Destination == UnitTypeCreationDestination.Campaign
         ? "Choices stay in this wizard until Create. Required Library helpers and assets are listed in Review and copied during Save. Source files remain read-only."
         : "Choices stay in this wizard until Create. Library copies can currently reuse Core helpers and assets; other dependencies are explained after selection. Source files remain read-only.";
@@ -220,7 +251,8 @@ public sealed class UnitTypeCreationViewModel : ViewModelBase, IDisposable
     public string ReviewSummary => IsCopyMode
         ? (UseLibraryIdentity ? "Campaign-owned unit type: " : "New editable unit type: ") + Id + "\nName: " + Name +
           "\nAuthored source: " + CopyLabel + "\n" + CopySource +
-          "\nThe selected authored definition is preserved. Existing [base_unit] inheritance remains a reference." +
+          (HasCopyConditions ? "\n" + string.Join(", ", CopyConditions.Select(row => row.Label + " = " + row.Selected)) : "") +
+          "\nExisting [base_unit] inheritance remains a reference." +
           CopyResourceSummary + "\n" + CopyTranslationGuidance
         : IsCoreBaseMode
         ? "New unit type: " + Id + "\nName: " + Name + "\nCore base: " + BaseLabel +
@@ -228,7 +260,9 @@ public sealed class UnitTypeCreationViewModel : ViewModelBase, IDisposable
         : "New unit type: " + Id + "\nName: " + Name + "\nRace: " + Race + "\nMovement type: " + MovementType +
           "\nHitpoints: " + Hitpoints + "; movement: " + Movement + "; level: " + Level +
           "\nCost: " + Cost + "; experience: " + Experience + "; alignment: " + Alignment;
-    public string CompletionGuidance => IsCopyMode
+    public string CompletionGuidance => IsCopyMode && _setup.Destination == UnitTypeCreationDestination.Library
+        ? "Create saves the chosen branches as an editable WCC Library unit. Its Core helpers and media stay linked to Core."
+        : IsCopyMode
         ? "Create copies the selected authored definition into this destination and opens its unit editor. Core definitions and resources remain references; the listed Library helpers and assets are copied during Save."
         : IsCoreBaseMode
         ? "Create saves an editable definition that uses [base_unit]. The unit editor shows inherited values in gray. Editing a field adds a local override; inherited attacks and animations can be inspected."
@@ -286,6 +320,21 @@ public sealed class UnitTypeCreationViewModel : ViewModelBase, IDisposable
         => PickAsync(_baseOptions, SelectedBase is null ? null : _baseOptions[_setup.CoreBases.ToList().IndexOf(SelectedBase)].ToSelection(),
             "Core base unit", "Choose an exact Core unit type. The new definition inherits its values through [base_unit].",
             () => CanPickBase, option => SelectedBase = _setup.CoreBases[_baseOptions.ToList().IndexOf(option)], present);
+
+    public async Task<bool> PickCopyFileAsync(string sourcePath, IReadOnlyCollection<WccSourceFileId> files,
+        Func<CatalogPickerWindowViewModel, Task<CatalogPickerSelection?>> present)
+    {
+        var matches = _copyCoreOptions.Concat(_copyLibraryOptions)
+            .Where(option => option.LibrarySourceFileId is { } file && (files.Contains(file) ||
+                files.Count == 0 && option.ResourceSourceLabel == "Loose unit file" && option.ResourceSourceHint == sourcePath)).ToArray();
+        if (matches.Length == 0) return false;
+        using var picker = new CatalogPickerWindowViewModel(matches, null, false, "Unit from file", "Choose the unit to copy.");
+        var selected = matches.Length == 1 ? matches[0].ToSelection() : await present(picker);
+        if (selected is null || _disposed || !_current()) return false;
+        if (_copyCoreOptions.Any(option => option.ToSelection() == selected)) IsCopyCoreMode = true;
+        else IsCopyLibraryMode = true;
+        return await PickCopySourceAsync(_ => Task.FromResult<CatalogPickerSelection?>(selected));
+    }
     public Task<bool> PickRaceAsync(Func<CatalogPickerWindowViewModel, Task<CatalogPickerSelection?>> present)
         => PickAsync(_setup.Races, CurrentSelection(_setup.Races, Race), "Race", "Choose a Core race for this unit type.",
             () => CanPickRace, option => Race = option.ValueId, present);
@@ -302,7 +351,7 @@ public sealed class UnitTypeCreationViewModel : ViewModelBase, IDisposable
         var options = CopyOptions; var version = _draftVersion; var step = Step;
         var current = SelectedCopy is { } source ? options.FirstOrDefault(option => option.LibraryEntityId == source.EntityId)?.ToSelection() : null;
         var picker = new CatalogPickerWindowViewModel(options, current?.EmittedValue, false, "Authored unit source",
-            "Choose a Core or WCC Library definition. The selected authored WML is copied; inherited values are not flattened.",
+            "Choose an indexed unit definition to copy.",
             currentSelections: current is null ? null : [current]);
         _interactionBusy = true; _pickerProblem = null; RefreshState();
         bool Current() => !_disposed && _current() && _sameContext() && version == _draftVersion && Step == step && ReferenceEquals(options, CopyOptions);
@@ -324,11 +373,50 @@ public sealed class UnitTypeCreationViewModel : ViewModelBase, IDisposable
                  !ReferenceEquals(materialization.OriginalSource, receipt) || !materialization.IsComplete))
             { _pickerProblem = "The captured helper and asset plan does not match this campaign copy. Reopen the wizard."; return false; }
             if (_copySourceIsCore) _coreCopy = choice; else _libraryCopy = choice;
+            var difficulty = choice.ConditionSymbols.Where(symbol => UnitPreprocessorOptions.IsDifficulty(symbol, [])).ToArray();
+            var conditions = new List<UnitImportCondition>();
+            if (difficulty.Length > 0) conditions.Add(new("Difficulty", difficulty, true, OnCopyConditionChanged));
+            conditions.AddRange(choice.ConditionSymbols.Except(difficulty).Select(symbol =>
+                new UnitImportCondition(symbol, [symbol], false, OnCopyConditionChanged)));
+            if (_copySourceIsCore) _coreConditions = conditions; else _libraryConditions = conditions;
             DraftChanged(); return true;
         }
         catch (Exception refusal) when (refusal is ArgumentException or InvalidOperationException or IOException or UnauthorizedAccessException)
         { if (!_disposed) _pickerProblem = refusal.Message; return false; }
         finally { _interactionBusy = false; RefreshState(); }
+    }
+
+    private void OnCopyConditionChanged() => ConditionValidation = ValidateCopyConditionsAsync();
+    public Task ConditionValidation { get; private set; } = Task.CompletedTask;
+    private async Task ValidateCopyConditionsAsync()
+    {
+        if (_disposed || SelectedCopyChoice?.SelectConditions is not { } select) return;
+        var core = _copySourceIsCore;
+        var version = ++_conditionVersion;
+        var choices = new Dictionary<string,bool>(StringComparer.Ordinal);
+        foreach (var row in CopyConditions.Where(row => row.Selected != "Keep condition"))
+            foreach (var symbol in row.Symbols)
+                choices[symbol] = row.Difficulty ? row.Selected == symbol : row.Selected == "Defined";
+        _interactionBusy = true;
+        DraftChanged();
+        try
+        {
+            var choice = await select(choices);
+            if (_disposed || version != _conditionVersion || !_current()) return;
+            if (core) _coreCopy = choice; else _libraryCopy = choice;
+        }
+        catch (Exception error) when (error is ArgumentException or IOException or InvalidOperationException or UnauthorizedAccessException)
+        {
+            if (version == _conditionVersion)
+            {
+                if (core && _coreCopy is not null) _coreCopy = _coreCopy with { Problem = error.Message };
+                if (!core && _libraryCopy is not null) _libraryCopy = _libraryCopy with { Problem = error.Message };
+            }
+        }
+        finally
+        {
+            if (version == _conditionVersion) { _interactionBusy = false; RefreshState(); }
+        }
     }
 
     private async Task<bool> PickAsync(IReadOnlyList<CatalogPickerOptionVm> options, CatalogPickerSelection? selected,
@@ -421,7 +509,7 @@ public sealed class UnitTypeCreationViewModel : ViewModelBase, IDisposable
         foreach (var property in new[]
         {
             nameof(IsScratchMode), nameof(IsCoreBaseMode), nameof(BaseLabel), nameof(BaseSource), nameof(HasBase),
-            nameof(IsCopyMode), nameof(IsCopyCoreMode), nameof(IsCopyLibraryMode), nameof(CanUseLibraryIdentity), nameof(UseLibraryIdentity),
+            nameof(IsCopyMode), nameof(IsCopyCoreMode), nameof(IsCopyLibraryMode), nameof(CanUseLibraryIdentity), nameof(UseLibraryIdentity), nameof(CopyConditions), nameof(HasCopyConditions),
             nameof(CanEditIdentity), nameof(SelectedCopy), nameof(CopyLabel), nameof(CopySource), nameof(CanPickCopy), nameof(Id), nameof(Name), nameof(LibraryCopyGuidance),
             nameof(Step), nameof(IsStartingPointPage), nameof(IsEssentialsPage), nameof(IsReviewPage), nameof(CanInteract),
             nameof(CanGoBack), nameof(CanGoNext), nameof(CanCreate), nameof(CanPickBase), nameof(CanPickRace),

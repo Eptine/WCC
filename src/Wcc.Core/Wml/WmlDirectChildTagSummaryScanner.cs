@@ -20,10 +20,12 @@ public static class WmlDirectChildTagSummaryScanner
         int endExclusive = editable.ClosingTagLineIndex;
 
         int depth = 0;
+        var closingDepth = new WmlClosingLineDepth();
+        var syntaxLines = WmlInvocationLineMask.Create(editable.Lines);
 
         for (int i = start; i < endExclusive; i++)
         {
-            var trimmed = editable.Lines[i].Trim();
+            var trimmed = WmlInlineCommentSplitter.Split(syntaxLines[i]).Value.Trim();
             if (trimmed.Length == 0)
                 continue;
 
@@ -38,8 +40,7 @@ public static class WmlDirectChildTagSummaryScanner
 
             if (TryReadClosingTagName(trimmed, out _))
             {
-                if (depth > 0)
-                    depth--;
+                depth = closingDepth.AfterClose(trimmed, editable.Lines, i, depth);
 
                 continue;
             }

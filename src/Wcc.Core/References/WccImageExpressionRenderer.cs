@@ -33,6 +33,17 @@ public sealed record WccImageExpressionRenderResult(
         WccImageExpressionRenderStatus.Rendered;
 }
 
+/// <summary>One display request identified by the ordinary output cache inputs.</summary>
+public sealed class WccPreparedImageRender
+{
+    internal WccPreparedImageRender(string? key, Func<CancellationToken, Task<WccImageExpressionRenderResult>> render)
+        => (CacheKey, _render) = (key, render);
+
+    private readonly Func<CancellationToken, Task<WccImageExpressionRenderResult>> _render;
+    public string? CacheKey { get; }
+    public Task<WccImageExpressionRenderResult> RenderAsync(CancellationToken token) => _render(token);
+}
+
 /// <summary>
 /// Renders Wesnoth Image Path Functions through the configured game executable.
 /// Rendering is globally serialized because starting multiple engine instances
@@ -68,65 +79,92 @@ public sealed class WccImageExpressionRenderer
         string? resolvedBaseImagePath,
         CancellationToken cancellationToken = default)
     {
-        return await RenderCoreAsync(wesnothInstallPath, rawExpression, resolvedBaseImagePath, cancellationToken, false);
+        return await PreparePreview(wesnothInstallPath, rawExpression, resolvedBaseImagePath).RenderAsync(cancellationToken);
     }
+
+    public WccPreparedImageRender PreparePreview(string? wesnothInstallPath, string? rawExpression,
+        string? resolvedBaseImagePath) => Prepare(wesnothInstallPath, rawExpression, resolvedBaseImagePath, false);
+
+    public WccPreparedImageRender PrepareAnimationPreview(string? install, string? expression,
+        string? basePath, IReadOnlyDictionary<string,string> operands) =>
+        Prepare(install, expression, basePath, false, operands);
 
     /// <summary>Runs a fresh engine process even for identity expressions or an existing cache entry.
     /// Successful review images have distinct owned cache paths; ordinary previews keep their cache behavior.</summary>
-    public Task<WccImageExpressionRenderResult> RenderForReviewAsync(string? wesnothInstallPath,
-        string? rawExpression, string? resolvedBaseImagePath, CancellationToken cancellationToken = default) =>
-        RenderCoreAsync(wesnothInstallPath, rawExpression, resolvedBaseImagePath, cancellationToken, true);
-    private async Task<WccImageExpressionRenderResult> RenderCoreAsync(string? wesnothInstallPath,
-        string? rawExpression, string? resolvedBaseImagePath,
-        CancellationToken cancellationToken, bool forceReview)
+    public async Task<WccImageExpressionRenderResult> RenderForReviewAsync(string? wesnothInstallPath,
+        string? rawExpression, string? resolvedBaseImagePath, CancellationToken cancellationToken = default)
     {
-        if (forceReview) cancellationToken.ThrowIfCancellationRequested();
+        cancellationToken.ThrowIfCancellationRequested();
+        return await Prepare(wesnothInstallPath, rawExpression, resolvedBaseImagePath, true).RenderAsync(cancellationToken);
+    }
+
+    private WccPreparedImageRender Prepare(string? wesnothInstallPath, string? rawExpression,
+        string? resolvedBaseImagePath, bool forceReview, IReadOnlyDictionary<string,string>? operands = null)
+    {
+        static WccPreparedImageRender Complete(WccImageExpressionRenderResult result) =>
+            new(null, _ => Task.FromResult(result));
         var expression = WccImageExpressionParser.TryParse(rawExpression);
         if (expression is null)
         {
-            return new WccImageExpressionRenderResult(
+            return Complete(new(
                 WccImageExpressionRenderStatus.InvalidExpression,
-                Diagnostic: "The image expression is empty or invalid.");
+                Diagnostic: "The image expression is empty or invalid."));
         }
 
         if (string.IsNullOrWhiteSpace(resolvedBaseImagePath) ||
             !File.Exists(resolvedBaseImagePath))
         {
-            return new WccImageExpressionRenderResult(
+            return Complete(new(
                 WccImageExpressionRenderStatus.MissingBaseImage,
                 Diagnostic: "The expression's base image is not resolved on disk.",
-                HasNestedReferenceWarning: expression.MayContainNestedImageReferences);
+                HasNestedReferenceWarning: expression.MayContainNestedImageReferences));
         }
 
         if (!forceReview && !expression.HasModifiers)
         {
-            return new WccImageExpressionRenderResult(
+            return Complete(new(
                 WccImageExpressionRenderStatus.Unmodified,
                 Path.GetFullPath(resolvedBaseImagePath),
-                HasNestedReferenceWarning: false);
+                HasNestedReferenceWarning: false));
         }
 
         var executablePath = WccWesnothExecutableLocator.Resolve(wesnothInstallPath);
         if (executablePath is null)
         {
-            return new WccImageExpressionRenderResult(
+            return Complete(new(
                 WccImageExpressionRenderStatus.MissingExecutable,
                 Diagnostic: "The configured Wesnoth executable could not be found.",
-                HasNestedReferenceWarning: expression.MayContainNestedImageReferences);
+                HasNestedReferenceWarning: expression.MayContainNestedImageReferences));
         }
 
         try
         {
             var renderContext = forceReview
                 ? _contextBuilder.BuildForReview(executablePath, expression, resolvedBaseImagePath)
-                : _contextBuilder.Build(executablePath, expression, resolvedBaseImagePath);
+                : _contextBuilder.Build(executablePath, expression, resolvedBaseImagePath, operands);
 
             var cacheKey = ComputeCacheKey(
                 executablePath,
                 resolvedBaseImagePath,
                 renderContext.ImageExpression,
                 renderContext.CacheIdentity);
+            return new(cacheKey, token => RenderPreparedAsync(executablePath, expression, renderContext, cacheKey, forceReview, operands is not null, token));
+        }
+        catch (Exception ex) when (IsRenderIoFailure(ex))
+        {
+            return Complete(new(WccImageExpressionRenderStatus.IoFailure, Diagnostic: ex.Message,
+                HasNestedReferenceWarning: expression.MayContainNestedImageReferences));
+        }
+    }
+
+    private async Task<WccImageExpressionRenderResult> RenderPreparedAsync(string executablePath,
+        WccImageExpression expression, WccWesnothImageRenderContext renderContext, string cacheKey,
+        bool forceReview, bool animationPreview, CancellationToken cancellationToken)
+    {
+        try
+        {
             Directory.CreateDirectory(_cacheRoot);
+            if (animationPreview) WccWesnothImageRenderContextBuilder.ValidateReviewResources(renderContext.ReviewedResources);
             var cachedPath = Path.Combine(_cacheRoot, forceReview
                 ? "review-" + cacheKey + "-" + Guid.NewGuid().ToString("N") + ".png" : cacheKey + ".png");
             if (!forceReview && IsUsableOutput(cachedPath))
@@ -147,6 +185,7 @@ public sealed class WccImageExpressionRenderer
                     // A preceding queued request may have populated the same key.
                     if (!forceReview && IsUsableOutput(cachedPath))
                     {
+                        if (animationPreview) WccWesnothImageRenderContextBuilder.ValidateReviewResources(renderContext.ReviewedResources);
                         return new WccImageExpressionRenderResult(
                             WccImageExpressionRenderStatus.CacheHit,
                             cachedPath,
@@ -158,25 +197,28 @@ public sealed class WccImageExpressionRenderer
                         $".{cacheKey}.{Guid.NewGuid():N}.wcc-render.png");
                     try
                     {
-                        if (forceReview) WccWesnothImageRenderContextBuilder.ValidateReviewResources(renderContext.ReviewedResources);
+                        if (forceReview || animationPreview) WccWesnothImageRenderContextBuilder.ValidateReviewResources(renderContext.ReviewedResources);
                         var processResult = await _processRunner.RenderAsync(
                             executablePath,
                             renderContext.ImageExpression,
                             temporaryPath,
                             renderContext.UserDataDirectory,
                             timeoutSource.Token).ConfigureAwait(false);
-                        if (forceReview) timeoutSource.Token.ThrowIfCancellationRequested();
-                        if (forceReview) WccWesnothImageRenderContextBuilder.ValidateReviewResources(renderContext.ReviewedResources);
+                        if (forceReview || animationPreview)
+                        {
+                            timeoutSource.Token.ThrowIfCancellationRequested();
+                            WccWesnothImageRenderContextBuilder.ValidateReviewResources(renderContext.ReviewedResources);
+                        }
                         // A missing image may still produce Wesnoth's displayable placeholder
                         // and exit 0/1. That is not the image the user reviewed or requested.
                         // Restrict this refusal to explicit image-open/load diagnostics;
                         // locale/font warnings and the ordinary preview policy are unchanged.
-                        if (forceReview && HasImageLoadFailure(processResult))
+                        if ((forceReview || animationPreview) && HasImageLoadFailure(processResult))
                         {
                             return new WccImageExpressionRenderResult(
                                 WccImageExpressionRenderStatus.ProcessFailed,
                                 Diagnostic: BuildFreshReviewDiagnostic(processResult,
-                                    "Wesnoth could not open or load a requested image. A placeholder PNG cannot be used for image review or export."),
+                                    "Wesnoth could not open or load a requested image. Its placeholder PNG cannot supply these pixels."),
                                 HasNestedReferenceWarning: renderContext.HasUnresolvedNestedReferences);
                         }
                         // Some engine versions return 1 after writing the requested image.
@@ -236,13 +278,7 @@ public sealed class WccImageExpressionRenderer
         {
             throw;
         }
-        catch (Exception ex) when (ex is
-                                       IOException or
-                                       UnauthorizedAccessException or
-                                       ArgumentException or
-                                       NotSupportedException or
-                                       CryptographicException or
-                                       InvalidOperationException)
+        catch (Exception ex) when (IsRenderIoFailure(ex))
         {
             return new WccImageExpressionRenderResult(
                 WccImageExpressionRenderStatus.IoFailure,
@@ -250,6 +286,9 @@ public sealed class WccImageExpressionRenderer
                 HasNestedReferenceWarning: expression.MayContainNestedImageReferences);
         }
     }
+
+    private static bool IsRenderIoFailure(Exception error) => error is IOException or UnauthorizedAccessException
+        or ArgumentException or NotSupportedException or CryptographicException or InvalidOperationException;
 
     private static string ComputeCacheKey(
         string executablePath,

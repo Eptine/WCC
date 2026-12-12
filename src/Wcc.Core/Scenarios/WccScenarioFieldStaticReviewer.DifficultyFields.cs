@@ -5,6 +5,96 @@ namespace Wcc.Core.Scenarios;
 
 internal static partial class WccScenarioFieldStaticReviewer
 {
+    private static string? LoadedDifficultyFieldReviewFallback(WccScenarioFieldEditSessionState state,
+        WccProjectSourceEditRequest request, IReadOnlyDictionary<string, LoadedScenarioView> views,
+        WccStaticSourceCaptureResult capture, CancellationToken token)
+    {
+        var plan = state.Plan!;
+        var footprints = new Dictionary<string, WccScenarioSourceFootprint>(StringComparer.Ordinal);
+        foreach (var context in plan.Contexts)
+            if (views[context.SemanticKey].Projection.SourceEvaluation?.InitialSymbolsUntouched != true)
+                return "The loaded " + context.DisplayName + " evaluation cannot confirm that the initial preprocessor symbols stayed unchanged.";
+        foreach (var edit in request.DifficultyFields)
+        {
+            token.ThrowIfCancellationRequested();
+            var snapshot = edit.Snapshot;
+            var ownerKeys = request.DifficultyFields.Where(other => snapshot.SameOwner(other.Snapshot.Owner))
+                .Select(other => other.Snapshot.Key).ToHashSet(StringComparer.Ordinal);
+            if (snapshot.Layout is not { } layout || snapshot.Owner.TagName is not ("scenario" or "side") ||
+                layout.Assignments.Any(assignment => assignment.CompositeAssignment is not null) ||
+                layout.Groups.Any(group => group.Members.Any(member => member.CompositeAssignment is not null || !ownerKeys.Contains(member.Key))) ||
+                !WccScenarioFieldValueCodec.TryGetDefinition(snapshot.Owner.TagName, snapshot.Key, out var field) ||
+                field.Kind != ScenarioInitialFieldKind.Integer)
+                return "The source layout for the " + snapshot.Owner.TagName + " field '" + snapshot.Key +
+                    "' needs a contextual check of its assignments and neighbouring fields.";
+            if (request.InitialSettings is { Events.Count: > 0 } &&
+                (ownerKeys.Count > 1 || layout.Assignments.Count == 0 || layout.MacroContract is not null))
+                return "The pending event can change the macro or difficulty symbols used by the converted fields.";
+            if (!ReferenceEquals(edit.Source, state.Source) || !WccScenarioDifficultyFieldPlanner.SameSource(snapshot.MainSource, capture.EntrySource!) ||
+                !snapshot.Values.Select(value => value.ContextSemanticKey).SequenceEqual(plan.Contexts.Select(context => context.SemanticKey)))
+                throw new InvalidOperationException("The difficulty field no longer belongs to this source and campaign plan.");
+            for (var index = 0; index < plan.Contexts.Count; index++)
+            {
+                var context = plan.Contexts[index];
+                var view = views[context.SemanticKey];
+                var scenario = view.Scenario;
+                var owner = snapshot.Owner.TagName == "scenario" ? scenario : scenario.DirectChildren.SingleOrDefault(snapshot.SameOwner);
+                if (owner is null || !snapshot.SameOwner(owner))
+                    throw new InvalidOperationException("The converted field has no unique loaded owner in " + context.DisplayName + ".");
+                if (context.SemanticKey == state.Context.SemanticKey)
+                {
+                    var fresh = WccScenarioDifficultyFieldPlanner.Read(capture.EntrySource!, state.Source, owner, snapshot.Key, plan, snapshot.Authoring,
+                        snapshot.InsertionIntent);
+                    if (!WccScenarioDifficultyFieldPlanner.Equivalent(snapshot, fresh))
+                        throw new InvalidOperationException(fresh.CanEdit ? "The direct field's captured source topology changed." : fresh.Diagnostic);
+                }
+                // Grouping can move a statement ahead of a previous contributor.
+                // The contextual reviewer checks that ordering when histories overlap.
+                if ((ownerKeys.Count > 1 || layout.MacroContract is not null) &&
+                    owner.Fields.TryGetValue(snapshot.Key, out var history) && history.Contributions.Count > 1)
+                    return "Grouping the '" + snapshot.Key + "' field needs its assignment history checked in " + context.DisplayName + ".";
+                if (layout.MacroContract is { } macro)
+                {
+                    if (!footprints.TryGetValue(context.SemanticKey, out var footprint))
+                        footprints.Add(context.SemanticKey, footprint = new(view.Projection.SourceEvaluation!, state.Source));
+                    if (!WccScenarioDifficultyFieldPlanner.MatchesMacroContribution(macro, owner, snapshot.Key, context, out _) ||
+                        !MatchesLoadedDifficultyMacroCalls(macro, index, footprint, token))
+                        return "The scalar helper for '" + snapshot.Key + "' needs its active definitions and output checked in " + context.DisplayName + ".";
+                }
+                else if (layout.Assignments.Count == 0)
+                {
+                    _ = WccScenarioDifficultyFieldPlanner.RequireAbsentInsertionRoute(owner, snapshot.Key, state.Source, context);
+                    ValidateConvertedContribution(owner, state.Source, snapshot.Key, null, null);
+                }
+                else
+                {
+                    var slot = snapshot.Mode == WccScenarioDifficultyValueMode.Shared ? 0 : index;
+                    ValidateConvertedContribution(owner, state.Source, snapshot.Key, layout.Assignments[slot], null);
+                }
+            }
+        }
+        return null;
+    }
+
+    // The isolated scalar helper produces exactly one literal assignment. A
+    // different nested call (even one with no output) may change global state.
+    private static bool MatchesLoadedDifficultyMacroCalls(WccScenarioDifficultyMacroContract contract, int slot,
+        WccScenarioSourceFootprint footprint, CancellationToken token)
+    {
+        var expected = contract.Slots[slot].Calls;
+        var position = 0;
+        var roots = 0;
+        foreach (var call in footprint.InvocationCandidates)
+        {
+            token.ThrowIfCancellationRequested();
+            if (call.InvocationOrigins is [var root] && SameRange(root, contract.Invocation)) roots++;
+            else if (!call.ExpansionStack.Any(frame => frame.InvocationOrigins is [var origin] && SameRange(origin, contract.Invocation))) continue;
+            if (position == expected.Count || call.Outcome is not (WmlStaticInvocationOutcome.Expanded or WmlStaticInvocationOutcome.Parameter) ||
+                !expected[position++].Matches(call.Name, call.Definition)) return false;
+        }
+        return roots == 1 && position == expected.Count;
+    }
+
     private static void ValidateDifficultyFieldBinding(WccScenarioDifficultyFieldEdit edit,
         WccScenarioFieldEditSessionState state, WmlStaticScalarOwner scenario, WmlStaticScalarOwner owner,
         WccStaticSourceCaptureResult capture, WmlStaticScalarOwner? campaign)
@@ -20,10 +110,8 @@ internal static partial class WccScenarioFieldStaticReviewer
         while (root.Parent is not null) root = root.Parent;
         if (!WccScenarioDifficultyFieldPlanner.SameOwner(root, scenario))
             throw new InvalidOperationException("The converted field is outside its exact captured scenario session.");
-        // The full captured MENU and each declared gameplay context were already
-        // verified by ReviewProjectAsync. Direct field conversion requires that
-        // exact context topology, not a particular creator main-file layout.
-        // Imported literal owners retain the same fresh source and field proofs.
+        // The project review already verified the captured menu and each declared
+        // gameplay context. Imported literal owners use the same conversion proof.
         var fresh = WccScenarioDifficultyFieldPlanner.Read(snapshot.MainSource, state.Source, owner,
             snapshot.Key, state.Plan, snapshot.Authoring, snapshot.InsertionIntent);
         if (!WccScenarioDifficultyFieldPlanner.Equivalent(snapshot, fresh))
@@ -71,7 +159,7 @@ internal static partial class WccScenarioFieldStaticReviewer
             {
                 if (!WccScenarioDifficultyFieldPlanner.MatchesMacroContribution(macroContract, before,
                     edit.Snapshot.Key, context, out var contribution))
-                    throw new InvalidOperationException("The macro field does not reproduce its exact sole captured contribution and active definition chain in this declared context.");
+                    throw new InvalidOperationException("The macro field does not reproduce its exact winning captured contribution and active definition chain in this declared context.");
                 allowedMacroBefore.Add((before, edit.Snapshot.Key, contribution));
             }
             else
@@ -88,29 +176,14 @@ internal static partial class WccScenarioFieldStaticReviewer
                 throw new InvalidOperationException("The candidate changed the fixed declared difficulty contexts.");
             var current = WccScenarioDifficultyFieldPlanner.Read(candidateMain, file.Candidate.CandidateSource,
                 after, edit.Snapshot.Key, candidatePlan, edit.Snapshot.Authoring);
-            if (!current.CanEdit || current.Mode != edit.Mode || current.Values.Count != edit.Values.Count
-                || current.Layout!.MacroContract is not null)
-                throw new InvalidOperationException(current.CanEdit ? "The candidate does not reproduce the requested difficulty mode." : current.Diagnostic);
-            WccScenarioFieldValueCodec.TryGetDefinition(after.TagName, edit.Snapshot.Key, out var definition);
-            for (var slot = 0; slot < edit.Values.Count; slot++)
-            {
-                var assignment = current.Layout!.Assignments[current.Mode == WccScenarioDifficultyValueMode.Shared ? 0 : slot];
-                if (current.Values[slot].Define != edit.Values[slot].Define
-                    || current.Values[slot].ContextSemanticKey != edit.Values[slot].ContextSemanticKey
-                    || assignment.Literal != edit.EncodedValues[slot]
-                    || !WccScenarioFieldValueCodec.Equivalent(definition!, assignment.Literal, edit.Values[slot].ValueText))
-                    throw new InvalidOperationException("The generated source does not contain every intended literal and its exact translation encoding.");
-                var oldSlot = edit.Snapshot.Layout.Assignments.Count == 0 ? null
-                    : edit.Snapshot.Layout.Assignments[edit.Snapshot.Mode == WccScenarioDifficultyValueMode.Shared ? 0 : slot];
-                ValidateConvertedTextdomain(file.Request.Source, oldSlot?.Assignment.StartOffset ?? edit.Snapshot.Layout.InsertionOffset,
-                    file.Candidate.CandidateSource, assignment);
-            }
+            ValidateConvertedValues(file, edit, current);
             var newAssignment = current.Layout!.Assignments[current.Mode == WccScenarioDifficultyValueMode.Shared ? 0 : index];
             ValidateConvertedContribution(after, file.Candidate.CandidateSource, edit.Snapshot.Key, newAssignment, variants[0].value.ValueText);
+            ValidateConvertedEarlierContributions(before, after, edit.Snapshot.Key, baseline, proposed, change);
             allowedAfter.Add((after, edit.Snapshot.Key, newAssignment.Assignment));
             converted.Add((edit, before, after, current));
         }
-        ValidateRetainedDifficultyGroupFields(file, converted, context,
+        ValidateRetainedDifficultyGroupFields(file, converted, context, baseline, proposed, change,
             allowedBefore, allowedAfter);
         ValidateSharedCompositeCompanions(file, converted, context, change, allowedBefore, allowedAfter);
         ValidateConvertedFootprints(baseline, file.Regions.Where(region => region.Kind == "DifficultyField").Select(region => region.Before),
@@ -118,10 +191,33 @@ internal static partial class WccScenarioFieldStaticReviewer
         ValidateConvertedFootprints(proposed, file.Regions.Where(region => region.Kind == "DifficultyField").Select(region => region.After), allowedAfter);
     }
 
+    private static void ValidateConvertedValues(WccProjectComposedFile file, WccScenarioDifficultyFieldEdit edit,
+        WccScenarioDifficultyFieldSnapshot current)
+    {
+        if (!current.CanEdit || current.Mode != edit.Mode || current.Values.Count != edit.Values.Count
+            || current.Layout!.MacroContract is not null)
+            throw new InvalidOperationException(current.CanEdit ? "The candidate does not reproduce the requested difficulty mode." : current.Diagnostic);
+        WccScenarioFieldValueCodec.TryGetDefinition(current.Owner.TagName, edit.Snapshot.Key, out var definition);
+        var previous = edit.Snapshot.Layout!;
+        for (var slot = 0; slot < edit.Values.Count; slot++)
+        {
+            var assignment = current.Layout.Assignments[current.Mode == WccScenarioDifficultyValueMode.Shared ? 0 : slot];
+            if (current.Values[slot].Define != edit.Values[slot].Define
+                || current.Values[slot].ContextSemanticKey != edit.Values[slot].ContextSemanticKey
+                || assignment.Literal != edit.EncodedValues[slot]
+                || !WccScenarioFieldValueCodec.Equivalent(definition!, assignment.Literal, edit.Values[slot].ValueText))
+                throw new InvalidOperationException("The generated source does not contain every intended literal and its exact translation encoding.");
+            var oldSlot = previous.Assignments.Count == 0 ? null
+                : previous.Assignments[edit.Snapshot.Mode == WccScenarioDifficultyValueMode.Shared ? 0 : slot];
+            ValidateConvertedTextdomain(file.Request.Source, oldSlot?.Assignment.StartOffset ?? previous.InsertionOffset,
+                file.Candidate.CandidateSource, assignment);
+        }
+    }
+
     private static void ValidateRetainedDifficultyGroupFields(WccProjectComposedFile file,
         IReadOnlyList<(WccScenarioDifficultyFieldEdit Edit, WmlStaticScalarOwner Before,
             WmlStaticScalarOwner After, WccScenarioDifficultyFieldSnapshot Current)> converted,
-        WmlEvaluationContext context,
+        WmlEvaluationContext context, PairedEvaluation baseline, PairedEvaluation proposed, WccScenarioFieldSourceChange change,
         List<(WmlStaticScalarOwner Owner, string Key, WmlStaticSourceRange Assignment)> allowedBefore,
         List<(WmlStaticScalarOwner Owner, string Key, WmlStaticSourceRange Assignment)> allowedAfter)
     {
@@ -189,6 +285,7 @@ internal static partial class WccScenarioFieldStaticReviewer
                         old.Assignment, old.Value, old.Assignment, old.Literal);
                     ValidatePreservedDifficultyContribution(item.Before, file.Request.Source, key, before);
                     ValidatePreservedDifficultyContribution(item.After, file.Candidate.CandidateSource, key, after);
+                    ValidateConvertedEarlierContributions(item.Before, item.After, key, baseline, proposed, change);
                     allowedBefore.Add((item.Before, key, old.Assignment));
                     allowedAfter.Add((item.After, key, after.Assignment));
                 }
@@ -246,15 +343,38 @@ internal static partial class WccScenarioFieldStaticReviewer
             return;
         }
         if (resolution.State != WmlStaticScalarResolutionState.Known || !owner.Fields.TryGetValue(key, out var field)
-            || field.Contributions.Count != 1
-            || !WccScenarioDifficultyFieldPlanner.ExactInitialComponentContribution(field.Contributions[0], key, source, out var assignment, out var value)
+            || field.WinningContribution is not { } winning
+            || field.Contributions.Count > 1 && owner.HasUnresolvedContributions
+            || !WccScenarioDifficultyFieldPlanner.ExactInitialComponentContribution(winning, key, source, out var assignment, out var value)
             || !WccScenarioDifficultyFieldPlanner.SameRange(expected.Assignment, assignment!)
             || !WccScenarioDifficultyFieldPlanner.SameRange(expected.Value, value!) || resolution.ValueText != expected.Literal)
-            throw new InvalidOperationException("The converted field is not exactly its one expected direct contribution; an earlier, generated or overriding assignment remains.");
+            throw new InvalidOperationException("The converted field is not exactly its expected winning direct contribution.");
         WccScenarioFieldValueCodec.TryGetDefinition(owner.TagName, key, out var definition);
         if (!WccScenarioFieldValueCodec.IsSupportedResolvedValue(definition!, resolution.ValueText)
             || intended is not null && !WccScenarioFieldValueCodec.Equivalent(definition!, resolution.ValueText, intended))
             throw new InvalidOperationException("The converted field does not resolve to its intended supported literal.");
+    }
+
+    private static void ValidateConvertedEarlierContributions(WmlStaticScalarOwner before, WmlStaticScalarOwner after,
+        string key, PairedEvaluation baseline, PairedEvaluation proposed, WccScenarioFieldSourceChange change)
+    {
+        var previous = before.Fields.TryGetValue(key, out var oldField)
+            ? oldField.Contributions.Take(oldField.Contributions.Count - 1).ToArray() : [];
+        var current = after.Fields[key].Contributions.Take(after.Fields[key].Contributions.Count - 1).ToArray();
+        if (previous.Length != current.Length)
+            throw new InvalidOperationException("Difficulty conversion changed an earlier assignment history.");
+        for (var index = 0; index < previous.Length; index++)
+        {
+            var old = previous[index]; var next = current[index];
+            if (old.ValueMappingIsExact != next.ValueMappingIsExact
+                || !old.CompositeAssignmentKeys.SequenceEqual(next.CompositeAssignmentKeys, StringComparer.Ordinal)
+                || !SameAssignmentOutput(old, next, baseline.Evaluation.Text, proposed.Evaluation.Text)
+                || !SameMappedOrigins(old.AssignmentOrigins, next.AssignmentOrigins, change)
+                || !SameMappedOrigins(old.ValueOrigins, next.ValueOrigins, change)
+                || !SameMappedFrames(old.ExpansionStack, next.ExpansionStack, change)
+                || !SameMappedFrames(old.ValueExpansionStack, next.ValueExpansionStack, change))
+                throw new InvalidOperationException("Difficulty conversion changed an earlier assignment's exact value, origins or expansion ancestry.");
+        }
     }
 
     private static void ValidateConvertedFootprints(PairedEvaluation evaluated, IEnumerable<WmlStaticSourceRange> regions,
@@ -354,13 +474,14 @@ internal static partial class WccScenarioFieldStaticReviewer
         string key, WccScenarioDifficultyFieldAssignment expected)
     {
         if (owner.ResolveField(key).State != WmlStaticScalarResolutionState.Known
-            || !owner.Fields.TryGetValue(key, out var field) || field.Contributions.Count != 1
-            || !WccScenarioDifficultyFieldPlanner.ExactInitialComponentContribution(field.Contributions[0], key,
+            || !owner.Fields.TryGetValue(key, out var field) || field.WinningContribution is not { } winning
+            || field.Contributions.Count > 1 && owner.HasUnresolvedContributions
+            || !WccScenarioDifficultyFieldPlanner.ExactInitialComponentContribution(winning, key,
                 source, out var assignment, out var value)
             || !WccScenarioDifficultyFieldPlanner.SameRange(assignment, expected.Assignment)
             || !WccScenarioDifficultyFieldPlanner.SameRange(value, expected.Value)
             || field.ValueText != expected.Literal || value.Text != expected.Literal
             || !WccScenarioFieldValueCodec.IsSupportedLiteralWml(expected.Literal))
-            throw new InvalidOperationException("A retained difficulty companion changed its sole exact literal contribution.");
+            throw new InvalidOperationException("A retained difficulty companion changed its exact winning literal contribution.");
     }
 }

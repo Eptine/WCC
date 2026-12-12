@@ -49,8 +49,15 @@ public static partial class WccScenarioDifficultyFieldPlanner
             var containing = candidates.Where(group => group.Members.Any(member => member.Key == key)).ToArray();
             var defines = containing.Select(group => group.Define).ToHashSet(StringComparer.Ordinal);
             if (containing.Length != plan.Difficulties.Count || defines.Count != containing.Length
-                || !defines.SetEquals(plan.Difficulties.Select(row => row.Define))
-                || owner.Fields[key].Contributions.Count != containing.Length) continue;
+                || !defines.SetEquals(plan.Difficulties.Select(row => row.Define))) continue;
+            var firstGroup = containing.Min(group => group.Region.StartOffset);
+            if (owner.Fields[key].Contributions.Where(contribution => !containing.Any(group =>
+                    group.Members.Any(member => member.Key == key && contribution.AssignmentOrigin is { } assignment
+                        && SameRange(member.Assignment, assignment))))
+                .Any(contribution => !ExactInitialComponentContribution(contribution, key, source, out var assignment, out var value)
+                    || assignment.StartOffset >= firstGroup
+                    || conditions.Any(condition => condition.Start < assignment.StartOffset && condition.End > assignment.StartOffset)
+                    || !WccScenarioFieldValueCodec.IsSupportedLiteralWml(value.Text))) continue;
             var firstKeys = containing[0].Members.Select(member => member.Key).Order(StringComparer.Ordinal).ToArray();
             if (!containing.All(group => group.Members.Select(member => member.Key).Order(StringComparer.Ordinal).SequenceEqual(firstKeys, StringComparer.Ordinal))) continue;
             validKeys.Add(key);
@@ -104,7 +111,7 @@ public static partial class WccScenarioDifficultyFieldPlanner
                     throw new InvalidOperationException("Grouped difficulty edits require one exact source, owner and fixed context plan.");
             }
             var source = ownerEdits[0].Source;
-            var analysis = WmlEditorAnalysis.Build(source.Text);
+            var analysis = SyntaxFor(source).Editor.Value;
             var childConditions = ChildConditionalDirectiveOffsets(source, ownerEdits[0].Snapshot.Owner, analysis);
             foreach (var batch in PartitionOwnerGroups(ownerEdits, analysis, childConditions))
                 ComposeGroup(batch.Edits, batch.Groups, analysis, childConditions);
@@ -168,6 +175,13 @@ public static partial class WccScenarioDifficultyFieldPlanner
                 absorbed.Add(scalar!.Patches.Single(patch => patch.Start == scalarEdit.ReplacementStart && patch.Length == scalarEdit.ReplacementLength));
             }
             var builder = new StringBuilder();
+            foreach (var paired in ownerEdits.Where(edit => edit.Snapshot.UsesPairedDifficultyBranches))
+            {
+                var slots = paired.Snapshot.Layout!.Assignments;
+                builder.Append(Comments(slots[0].Region,
+                    slots.Select(slot => slot.Assignment).DistinctBy(range => range.StartOffset).ToArray(),
+                    layout.Newline, layout.Indent));
+            }
             foreach (var assignment in ownerEdits.SelectMany(edit => edit.Snapshot.Layout!.Assignments).Where(assignment => assignment.Define is null)
                          .DistinctBy(assignment => (assignment.Region.StartOffset, assignment.Region.Length)))
                 builder.Append(Comments(assignment, layout.Newline, layout.Indent));
@@ -284,7 +298,7 @@ public static partial class WccScenarioDifficultyFieldPlanner
     private static WmlStaticSourceRange[] GroupCompositionRegions(
         IReadOnlyList<WccScenarioDifficultyFieldEdit> edits, IReadOnlyList<WccScenarioDifficultyFieldGroup> groups) =>
         groups.Select(group => group.Region).Concat(edits.SelectMany(edit => edit.Snapshot.Layout!.Assignments)
-                .Where(assignment => assignment.Define is null).Select(assignment => assignment.Region))
+                .Where(assignment => assignment.Define is null || assignment.PairedBranch).Select(assignment => assignment.Region))
             .Concat(edits.Where(edit => edit.Snapshot.Layout!.MacroContract is not null)
                 .Select(edit => edit.Snapshot.Layout!.MacroContract!.StatementRegion))
             .DistinctBy(region => (region.StartOffset, region.Length)).OrderBy(region => region.StartOffset).ToArray();
@@ -365,8 +379,9 @@ public static partial class WccScenarioDifficultyFieldPlanner
         WmlStaticScalarOwner owner, WmlEditorAnalysis analysis)
     {
         var result = new HashSet<int>();
-        var scan = WmlAuthoredStructureScanner.Scan(source.Text);
-        var owners = ProjectLiteral(source, scan).Owners.Where(candidate => SamePhysicalLiteralOwner(owner, candidate)).ToArray();
+        var syntax = SyntaxFor(source);
+        var scan = syntax.Scan;
+        var owners = syntax.Projection.Value.Owners.Where(candidate => SamePhysicalLiteralOwner(owner, candidate)).ToArray();
         if (scan.Problem is not null || owners.Length != 1) return result;
         var children = owners[0].DirectChildren.Where(child => !child.IsAmended
             && child.OpeningOutputOffset is not null && child.ClosingOutputOffset is not null
@@ -376,7 +391,7 @@ public static partial class WccScenarioDifficultyFieldPlanner
             .Select(child => (Start: child.OpeningOrigin!.StartOffset + child.OpeningOrigin.Length,
                 End: child.ClosingOrigin!.StartOffset)).ToArray();
         if (children.Length == 0) return result;
-        var conditions = Conditions(source, scan);
+        var conditions = syntax.Blocks.Value;
         foreach (var directive in scan.Directives.Where(directive => directive.DefinitionDepth == 0
                      && (WmlAuthoredStructureScanner.IsConditionalStart(directive.Name) || directive.Name is "else" or "endif")))
         {

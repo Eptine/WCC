@@ -52,7 +52,9 @@ public partial class ScenarioWindowViewModel
     {
         if (_externalSourceChangesPending == pending)
             return;
-        CancelStaticInitialValues();
+        // A sibling editor's dirty flag revokes scenario editing authority. Its
+        // draft has not changed the published package sources or resolved images.
+        CancelStaticInitialValues(reuseStaticSources: pending && _sourceHostSession.Scope == WccEditorSessionScope.Project);
         InvalidateSourceEditingSession();
         _externalSourceChangesPending = pending;
         RaiseInitialScalarFieldsChanged();
@@ -151,8 +153,8 @@ public partial class ScenarioWindowViewModel
             asset.Documents.AddRange(freshDocuments);
             asset.MacroDefinitions.Clear();
             asset.MacroDefinitions.AddRange(WmlMacroDefinitionScanner.Scan(text));
-            LoadFromExistingScenarioAsset(asset);
-            SelectedScenario = Scenarios.ElementAtOrDefault(scenarioIndex) ?? Scenarios.FirstOrDefault();
+            var selectedDocument = freshDocuments.ElementAtOrDefault(scenarioIndex) ?? freshDocuments.FirstOrDefault();
+            LoadScenarioAsset(asset, selectedDocument?.InternalId, fromSave: true);
             SelectedSide = Sides.FirstOrDefault(side => GetAuthoredSideIndex(side) == sideIndex) ?? Sides.FirstOrDefault();
         });
         RefreshMapPreview();

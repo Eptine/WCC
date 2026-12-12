@@ -70,12 +70,13 @@ public partial class MainWindowViewModel
         }
     }
     public string? UnitEffectiveDisplayInfo => _unitEffectiveDisplay is null
-        ? UnitInheritancePreviewStatus ?? "Resolving inherited values..."
+        ? !ConditionMatchesCapture() ? "Base-unit values are unavailable for this combination of conditions."
+            : UnitInheritancePreviewStatus ?? "Resolving inherited values..."
         : "Inherited values are gray. Editing a scalar creates a local override; inherited children are read-only." +
           (string.IsNullOrWhiteSpace(_unitEffectiveDisplayContext) ? "" : " Context: " + _unitEffectiveDisplayContext + ".") +
           (_unitEffectiveDisplay.Diagnostics.Count == 0 ? "" : "\n" + string.Join("\n", _unitEffectiveDisplay.Diagnostics));
     public bool HasUnitInheritancePreviewWarning => UnitHasBaseUnit &&
-        (_unitEffectiveDisplay is { IsComplete: false } || !string.IsNullOrWhiteSpace(UnitInheritancePreviewStatus));
+        (!ConditionMatchesCapture() || _unitEffectiveDisplay is { IsComplete: false } || !string.IsNullOrWhiteSpace(UnitInheritancePreviewStatus));
     public string AddAttackButtonText => UnitHasBaseUnit ? "Add Local Attack" : "Add Attack";
     public string AddAnimationButtonText => UnitHasBaseUnit ? "Add Local Animation" : "Add Animation";
     public string AddAttackHelp => UnitHasBaseUnit
@@ -88,6 +89,20 @@ public partial class MainWindowViewModel
     public void ConfigureUnitEffectiveDisplayResolver(
         Func<UnitTypeDocument, WccUnitTypeEffectiveDisplay?>? resolver, string? contextLabel = null)
     {
+        _pendingAmlaDisplay = null;
+        _projectedAmlas = null;
+        if (resolver is null)
+        {
+            PreviewAmlaDraft = null;
+            AmlaDisplayForContext = null;
+            AmlaRegisteredSymbols = null;
+            CompleteAmlaCampaignPlan = null;
+        }
+        // A literal campaign unit can publish a fresh resource lookup after every
+        // draft edit. Its absent inheritance overlay already describes the form.
+        if (resolver is null && _unitEffectiveDisplayResolver is null && _unitEffectiveDisplay is null &&
+            _unitEffectiveDraftCandidate is null && !_unitEffectiveChildStructureDirty &&
+            _unitEffectiveDisplayContext == contextLabel) return;
         _unitEffectiveDisplayResolver = resolver;
         if (resolver is null) SetUnitEffectiveDraftCandidate(null);
         _unitEffectiveDisplayContext = contextLabel;
@@ -99,7 +114,11 @@ public partial class MainWindowViewModel
         _effectiveVisualPreview = null;
         _effectiveVisualPreviewSource = null;
         _effectiveVisualPreviewKey = default;
-        _unitEffectiveDisplay = SelectedUnit is null ? null : _unitEffectiveDisplayResolver?.Invoke(SelectedUnit.Document);
+        _unitRegistryDisplay = SelectedUnit is null ? null : _unitEffectiveDisplayResolver?.Invoke(SelectedUnit.Document);
+        if (_pendingPresetRegistry is { } pending && (_unitRegistryDisplay is not null ||
+            !ReferenceEquals(SelectedUnit?.Document,pending.Document) || !pending.Current())) _pendingPresetRegistry = null;
+        if (_unitEffectiveDisplayResolver is null && _pendingPresetRegistry is null) UnitPresetRegistryScopeCurrent = null;
+        _unitEffectiveDisplay = ConditionMatchesCapture() ? _unitRegistryDisplay : null;
         _unitEffectiveChildStructureDirty = false;
         _effectiveAttackDocuments.Clear();
         _effectiveAttackNodes.Clear();
@@ -138,12 +157,25 @@ public partial class MainWindowViewModel
     // A new display or selection can change a getter while its authored backing field stays null.
     private void NotifyEffectiveDisplayFields()
     {
+        if (IsSavedUnitPresentationPending) return;
+        OnPropertyChanged(nameof(AttackParameters));
+        OnPropertyChanged(nameof(UnitBaseId));
+        OnPropertyChanged(nameof(UnitAmlas));
+        OnPropertyChanged(nameof(CanInsertUnitAmla));
+        OnPropertyChanged(nameof(UnitAmlaInsertProblem));
+        OnPropertyChanged(nameof(UnitHasBaseUnit));
+        OnPropertyChanged(nameof(UnitConditionNotice));
+        OnPropertyChanged(nameof(HasUnitConditionNotice));
+        foreach (var key in NumericRootKeys) OnPropertyChanged(UnitProperty(key) + "ConditionHint");
         foreach (var field in UnitResolvedValueFields)
         {
             OnPropertyChanged(UnitProperty(field.Key));
             OnPropertyChanged(UnitProperty(field.Key) + "IsInherited");
         }
         OnPropertyChanged(nameof(DisplayUnitId));
+        OnPropertyChanged(nameof(VisualImagePath));
+        OnPropertyChanged(nameof(VisualProfilePath));
+        OnPropertyChanged(nameof(VisualSmallProfilePath));
         foreach (var field in VariantResolvedValueFields)
         {
             OnPropertyChanged(VisualProperty(field.Key));
@@ -170,6 +202,7 @@ public partial class MainWindowViewModel
         "gender" => nameof(UnitGender), "hitpoints" => nameof(UnitHitpoints), "movement_type" => nameof(UnitMovementType),
         "movement" => nameof(UnitMovement), "experience" => nameof(UnitExperience), "level" => nameof(UnitLevel),
         "alignment" => nameof(UnitAlignment), "advances_to" => nameof(UnitAdvancesTo), "cost" => nameof(UnitCost),
+        UnitRecallCostSource.Key => nameof(UnitRecallCost),
         "usage" => nameof(UnitUsage), "description" => nameof(UnitDescriptionWml), _ => key
     };
     private static string VisualProperty(string key) => key switch
@@ -197,18 +230,32 @@ public partial class MainWindowViewModel
     private string? RootDisplayValue(string? direct, string key)
     {
         if (RootTouched(key)) return direct;
-        if (direct is not null && !(IsReadOnly && IsUsingLibraryContextPreview)) return direct;
+        if (TryGetNumericMacroValue(key, out var number)) return number;
+        if (direct is not null && (!(IsReadOnly && IsUsingLibraryContextPreview) ||
+            SelectedUnit is { } selected && _conditionStates.ContainsKey(selected.Document.InternalId))) return direct;
         var value = _unitEffectiveDisplay?.Root.GetKnownValue(key);
         if (value is null) return direct;
-        return key is "hitpoints" or "movement" or "experience" or "level" or "cost"
+        return key is "hitpoints" or "movement" or "experience" or "level" or "cost" or UnitRecallCostSource.Key
             && WmlResourceValueTextDecoder.TryDecode(value, out var decoded, out _) ? decoded : value;
     }
+    private string? _localUnitScalarProperty;
+    private bool SetUnitDisplayScalar(ref string? field, string? value, string key, string? property)
+    {
+        var previous = _localUnitScalarProperty;
+        // A bounded literal changes only this assignment. Identity and gender can change
+        // registration or variant mapping, and WML expressions require evaluation.
+        _localUnitScalarProperty = key is not ("id" or "gender") && value is not null &&
+            value.IndexOfAny(['{','}','$','#','\r','\n']) < 0 ? property : null;
+        try { return SetField(ref field, value, property); }
+        finally { _localUnitScalarProperty = previous; }
+    }
+
     private bool SetRootDisplayValue(ref string? direct, string? value, string key,
         [CallerMemberName] string? property = null)
     {
         if (!IsSynchronizingUi && string.Equals(RootDisplayValue(direct, key), value, StringComparison.Ordinal)) return false;
         if (!IsSynchronizingUi) TouchRoot(key);
-        var changed = SetField(ref direct, value, property);
+        var changed = SetUnitDisplayScalar(ref direct, value, key, property);
         if (changed) OnPropertyChanged(property + "IsInherited");
         return changed;
     }
@@ -241,9 +288,10 @@ public partial class MainWindowViewModel
                 touched.Add(key);
             }
         }
-        var changed = SetField(ref direct, value, property);
+        var changed = SetUnitDisplayScalar(ref direct, value, key, property);
         if (changed) OnPropertyChanged(property + "IsInherited");
-        if (changed && !IsSynchronizingUi && SelectedVisualVariant is { IsDefault: true } &&
+        if (changed && !IsSynchronizingUi && (_unitEffectiveDisplay is null || !HasCurrentCapturedImageResourceContext) &&
+            SelectedVisualVariant is { IsDefault: true } &&
             key is "image" or "profile" or "small_profile")
             RefreshUnitPreview();
         return changed;
@@ -274,7 +322,10 @@ public partial class MainWindowViewModel
                 _attackEffectiveTouched[selected.Attack] = touched = new(StringComparer.Ordinal);
             touched.Add(key);
         }
-        var changed = SetField(ref direct, value, property);
+        // The animation picker and opponent preview also consume the resolved
+        // weapon name/range. Refresh their shared input when either changes.
+        var changed = key is "name" or "range" ? SetField(ref direct, value, property) :
+            SetUnitDisplayScalar(ref direct, value, key, property);
         if (changed) OnPropertyChanged(property + "IsInherited");
         return changed;
     }
@@ -331,6 +382,7 @@ public partial class MainWindowViewModel
                 row.PreviewDocument.TagName == selectedAnimation.PreviewDocument.TagName && row.Ordinal == selectedAnimation.Ordinal) ?? Animations.FirstOrDefault();
         RefreshEffectiveSelectedAttackSpecials();
         OnPropertyChanged(nameof(HasEffectiveAbilityDefinitions));
+        InvalidateApplicationOverview(false);
         OnPropertyChanged(nameof(HasEffectiveSelectedAttackSpecials));
     }
     private void RefreshEffectiveSelectedAttackSpecials()
@@ -344,6 +396,7 @@ public partial class MainWindowViewModel
                 EffectiveSelectedAttackSpecials.Add("Registry ID: " + id);
         }
         OnPropertyChanged(nameof(HasEffectiveSelectedAttackSpecials));
+        InvalidateApplicationOverview(true);
     }
     private int FindLocalAttackIndex(WmlStaticScalarOwner? owner)
     {

@@ -40,6 +40,7 @@ public sealed class WccManagedMacroCopySource
 /// <summary>Immutable selected definition, pure helper and exact byte copy recipe.</summary>
 public sealed class WccManagedMacroCopyPlan
 {
+    internal WccTransferResourceReads? ResourceReads { get; init; }
     internal WccManagedMacroCopyPlan(WccManagedMacroCopySource source, WccStaticSourceCaptureResult capture,
         string root, WccPackageId package, WccPackageRevisionId revision, WccManagedLibraryFileKind kind,
         string raw, IEnumerable<WmlStaticSource> sources, IEnumerable<WccContentHelperReceipt> helpers,
@@ -105,6 +106,7 @@ public static class WccManagedMacroCopyPlanner
         WccStaticSourceCaptureResult capture, string destinationRoot, WccManagedLibraryFileKind managedKind,
         string candidateRawText)
     {
+        using var reads = new WccTransferResourceReads();
         ArgumentNullException.ThrowIfNull(source); ArgumentNullException.ThrowIfNull(capture);
         ArgumentNullException.ThrowIfNull(candidateRawText);
         ValidateSource(source.Snapshot, source);
@@ -279,7 +281,8 @@ public static class WccManagedMacroCopyPlanner
         }).ToArray();
         if (sources.Length > 8 || sources.Length + binaries.Count > 64 || binaries.Sum(item => item.SourceRevision.RawByteLength) > 64L * 1024 * 1024)
             issues.Add("The macro copy exceeds the checked eight text files or 64-file/64-MiB mixed batch limit.");
-        return new(source, capture, root, targets[0].Id, currentRevision.Id, managedKind, candidateRawText, sources, helpers, binaries, issues);
+        return new(source, capture, root, targets[0].Id, currentRevision.Id, managedKind, candidateRawText, sources, helpers, binaries, issues)
+            { ResourceReads = reads };
     }
 
     internal static WmlStaticEvaluationResult Evaluate(WccStaticSourceCaptureResult capture,

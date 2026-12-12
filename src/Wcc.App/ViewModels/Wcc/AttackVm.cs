@@ -28,6 +28,8 @@ public sealed class AttackVm : ViewModelBase, IDisposable
         => WccWmlPlainTextCodec.TryReadLiteral(raw, out var text, out _) && !string.IsNullOrWhiteSpace(text) ? text : null;
 
     private Bitmap? _iconBitmap;
+    private Bitmap? _decodedIcon;
+    private string? _iconHash;
     public Bitmap? IconBitmap
     {
         get => _iconBitmap;
@@ -55,12 +57,19 @@ public sealed class AttackVm : ViewModelBase, IDisposable
     {
         if (resolution is null) throw new ArgumentNullException(nameof(resolution));
 
-        var bitmap = BitmapFileLoader.TryLoad(resolution.ResolvedAbsolutePath);
-        if (!ReferenceEquals(_iconBitmap, bitmap))
+        Bitmap? bitmap = null;
+        if (resolution.IsResolved)
         {
-            _iconBitmap?.Dispose();
-            IconBitmap = bitmap;
+            var loaded = BitmapFileLoader.LoadOrReuse(resolution.ResolvedAbsolutePath, _iconHash);
+            if (loaded.Hash is null || loaded.Bitmap is not null)
+            {
+                _decodedIcon?.Dispose();
+                _decodedIcon = loaded.Bitmap;
+            }
+            _iconHash = loaded.Hash;
+            bitmap = _decodedIcon;
         }
+        IconBitmap = bitmap;
 
         IconResolvedPath = resolution.ResolvedAbsolutePath;
         IconStatus = resolution switch
@@ -83,7 +92,9 @@ public sealed class AttackVm : ViewModelBase, IDisposable
 
     public void Dispose()
     {
-        _iconBitmap?.Dispose();
+        _decodedIcon?.Dispose();
+        _decodedIcon = null;
+        _iconHash = null;
         _iconBitmap = null;
     }
 }

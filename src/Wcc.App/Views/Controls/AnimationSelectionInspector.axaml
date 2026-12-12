@@ -1,0 +1,169 @@
+<UserControl xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="using:Wcc.App.Views.Controls" xmlns:vm="using:Wcc.App.ViewModels"
+             x:DataType="vm:AnimationEditorWindowViewModel" x:Class="Wcc.App.Views.Controls.AnimationSelectionInspector">
+<UserControl.Styles>
+  <Style Selector="Expander.fieldCategory"><Setter Property="MinHeight" Value="30"/></Style>
+  <Style Selector="TextBlock.caption"><Setter Property="VerticalAlignment" Value="Center"/></Style>
+  <Style Selector="TextBox.milliseconds"><Setter Property="Width" Value="66"/><Setter Property="HorizontalAlignment" Value="Left"/></Style>
+</UserControl.Styles>
+<StackPanel Spacing="6">
+  <TextBlock Text="{Binding SelectionLabel}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding SelectionReason}" IsVisible="{Binding !HasTimelineMultiSelection}"/>
+  <TextBlock Text="{Binding TimelineSelectionLabel}" FontWeight="SemiBold" IsVisible="{Binding HasTimelineMultiSelection}"/>
+  <StackPanel Spacing="4" IsVisible="{Binding ShowInspectorImage}">
+    <TextBlock Text="Image"/>
+    <TextBox x:Name="FrameImagePathField" Text="{Binding FrameImagePath, Mode=TwoWay}" IsEnabled="{Binding CanEditClipImage}" Watermark="{Binding FrameImageHint}" LostFocus="FieldLostFocus"/>
+  </StackPanel>
+  <StackPanel Spacing="4" IsVisible="{Binding ShowInspectorSound}">
+    <TextBlock Text="Sound variations"/>
+    <TextBox x:Name="SoundVariationFiles" Text="{Binding SoundFiles, Mode=TwoWay}" IsReadOnly="{Binding !CanEditSoundFiles}" Watermark="One filename per line" AcceptsReturn="True" MinHeight="52" TextWrapping="Wrap" ToolTip.Tip="Wesnoth picks one filename for each cue." LostFocus="FieldLostFocus"/>
+  </StackPanel>
+  <StackPanel Spacing="4" IsVisible="{Binding CanSetSelectionSoundFiles}">
+    <TextBlock Text="Sound variations"/>
+    <TextBox x:Name="SelectionSoundFilesField" Text="{Binding SelectionSoundFiles, Mode=TwoWay}" AcceptsReturn="True" MinHeight="52" Watermark="One filename per line" TextWrapping="Wrap" LostFocus="FieldLostFocus"/>
+  </StackPanel>
+  <TextBlock Text="The selection has no shared editable fields." IsVisible="{Binding HasNoSharedTimelineFields}" TextWrapping="Wrap"/>
+  <Expander x:Name="InspectorTiming" Classes="fieldCategory" Header="Timing" ToolTip.Tip="{Binding ClipTimingNotice}" IsExpanded="{Binding Preview.AnimationCanvasSettings.InspectorTimingExpanded, Mode=TwoWay}" IsVisible="{Binding ShowInspectorTiming}">
+    <StackPanel Spacing="4">
+      <StackPanel Spacing="4" IsVisible="{Binding !HasTimelineMultiSelection}">
+        <Grid ColumnDefinitions="95,*" ColumnSpacing="5" IsEnabled="{Binding CanEditClipStart}">
+          <TextBlock Text="Start (ms)" Classes="caption"/>
+          <TextBox Grid.Column="1" x:Name="StartField" Text="{Binding FrameStart, Mode=TwoWay}" Classes="milliseconds" LostFocus="FieldLostFocus"/>
+        </Grid>
+        <Grid ColumnDefinitions="95,*" ColumnSpacing="5" IsVisible="{Binding IsVisualClipSelected}" IsEnabled="{Binding CanEditClipDuration}">
+          <TextBlock Text="Duration (ms)" Classes="caption"/>
+          <TextBox Grid.Column="1" x:Name="DurationField" Text="{Binding FrameDuration, Mode=TwoWay}" Classes="milliseconds" LostFocus="FieldLostFocus"/>
+        </Grid>
+      </StackPanel>
+      <Grid ColumnDefinitions="95,*" ColumnSpacing="5" IsVisible="{Binding CanSetSelectionStart}">
+        <TextBlock Text="Start (ms)" Classes="caption"/>
+        <TextBox Grid.Column="1" x:Name="GroupStart" Text="{Binding SelectionStart, Mode=TwoWay}" Classes="milliseconds" LostFocus="FieldLostFocus"/>
+      </Grid>
+      <Grid ColumnDefinitions="95,*" ColumnSpacing="5" IsVisible="{Binding CanSetSelectionDuration}">
+        <TextBlock Text="Per pose (ms)" Classes="caption"/>
+        <TextBox Grid.Column="1" x:Name="BatchDuration" Text="{Binding SelectionDuration, Mode=TwoWay}" Classes="milliseconds" Watermark="Mixed" LostFocus="FieldLostFocus"/>
+      </Grid>
+      <Grid ColumnDefinitions="95,*" ColumnSpacing="5" IsVisible="{Binding HasSelectionAppearance}" IsEnabled="{Binding CanEditAppearance}">
+        <TextBlock Text="Frame (ms)" Classes="caption"/>
+        <TextBox Grid.Column="1" Text="{Binding SharedFrameDuration, Mode=TwoWay}" Classes="milliseconds" Watermark="Mixed" ToolTip.Tip="Duration of each complete source frame." LostFocus="FieldLostFocus"/>
+      </Grid>
+    </StackPanel>
+  </Expander>
+  <Expander x:Name="InspectorPositioning" Classes="fieldCategory" Header="Positioning" IsExpanded="{Binding Preview.AnimationCanvasSettings.InspectorPositioningExpanded, Mode=TwoWay}" IsVisible="{Binding ShowInspectorPositioning}">
+    <StackPanel Spacing="4">
+      <StackPanel Spacing="4" IsVisible="{Binding ShowInspectorImage}" IsEnabled="{Binding CanEditSelectedFrame}">
+        <Grid ColumnDefinitions="95,*" ColumnSpacing="5">
+          <TextBlock Text="Target offset" Classes="caption"/>
+          <controls:AnimationValueEditor Grid.Column="1" x:Name="FrameTargetOffset" Text="{Binding FrameOffset, Mode=TwoWay}" Watermark="{Binding FrameOffsetHint}" ToolTip.Tip="0 is the acting unit. 1 is its target." LostFocus="FieldLostFocus" DialogApplied="ValueDialogApplied"/>
+        </Grid>
+        <Grid ColumnDefinitions="95,*" ColumnSpacing="5" IsVisible="{Binding !IsHaloClipSelected}">
+          <TextBlock Text="Layer" Classes="caption"/>
+          <controls:AnimationValueEditor Grid.Column="1" x:Name="FrameDrawingLayer" Text="{Binding FrameLayer, Mode=TwoWay}" Watermark="{Binding FrameLayerHint}" ToolTip.Tip="Higher layers draw in front." LostFocus="FieldLostFocus" DialogApplied="ValueDialogApplied"/>
+        </Grid>
+        <StackPanel Spacing="4" IsVisible="{Binding !IsHaloClipSelected}">
+          <Grid ColumnDefinitions="95,*" ColumnSpacing="5">
+            <TextBlock Text="X (px)" Classes="caption"/>
+            <controls:AnimationValueEditor Grid.Column="1" Text="{Binding FrameX, Mode=TwoWay}" Watermark="{Binding FrameXHint}" LostFocus="FieldLostFocus" DialogApplied="ValueDialogApplied"/>
+          </Grid>
+          <Grid ColumnDefinitions="95,*" ColumnSpacing="5">
+            <TextBlock Text="Y (px)" Classes="caption"/>
+            <controls:AnimationValueEditor Grid.Column="1" Text="{Binding FrameY, Mode=TwoWay}" Watermark="{Binding FrameYHint}" LostFocus="FieldLostFocus" DialogApplied="ValueDialogApplied"/>
+          </Grid>
+        </StackPanel>
+        <StackPanel Spacing="4" IsVisible="{Binding IsHaloClipSelected}">
+          <Grid ColumnDefinitions="95,*" ColumnSpacing="5">
+            <TextBlock Text="Halo X (px)" Classes="caption"/>
+            <controls:AnimationValueEditor Grid.Column="1" Text="{Binding FrameHaloX, Mode=TwoWay}" Watermark="{Binding FrameHaloXHint}" LostFocus="FieldLostFocus" DialogApplied="ValueDialogApplied"/>
+          </Grid>
+          <Grid ColumnDefinitions="95,*" ColumnSpacing="5">
+            <TextBlock Text="Halo Y (px)" Classes="caption"/>
+            <controls:AnimationValueEditor Grid.Column="1" Text="{Binding FrameHaloY, Mode=TwoWay}" Watermark="{Binding FrameHaloYHint}" LostFocus="FieldLostFocus" DialogApplied="ValueDialogApplied"/>
+          </Grid>
+        </StackPanel>
+      </StackPanel>
+      <StackPanel Spacing="4" IsVisible="{Binding HasSelectionAppearance}" IsEnabled="{Binding CanEditAppearance}">
+        <Grid ColumnDefinitions="95,*" ColumnSpacing="5">
+          <TextBlock Text="Target offset" Classes="caption"/>
+          <controls:AnimationValueEditor Grid.Column="1" Text="{Binding AppearanceOffset, Mode=TwoWay}" Watermark="{Binding AppearanceOffsetHint}" LostFocus="FieldLostFocus" DialogApplied="ValueDialogApplied"/>
+        </Grid>
+        <Grid ColumnDefinitions="95,*" ColumnSpacing="5">
+          <TextBlock Text="Layer" Classes="caption"/>
+          <controls:AnimationValueEditor Grid.Column="1" Text="{Binding AppearanceLayer, Mode=TwoWay}" Watermark="{Binding AppearanceLayerHint}" LostFocus="FieldLostFocus" DialogApplied="ValueDialogApplied"/>
+        </Grid>
+        <Grid ColumnDefinitions="95,*" ColumnSpacing="5">
+          <TextBlock Text="X (px)" Classes="caption"/>
+          <controls:AnimationValueEditor Grid.Column="1" Text="{Binding SharedFrameX, Mode=TwoWay}" Watermark="{Binding SharedFrameXHint}" LostFocus="FieldLostFocus" DialogApplied="ValueDialogApplied"/>
+        </Grid>
+        <Grid ColumnDefinitions="95,*" ColumnSpacing="5">
+          <TextBlock Text="Y (px)" Classes="caption"/>
+          <controls:AnimationValueEditor Grid.Column="1" Text="{Binding SharedFrameY, Mode=TwoWay}" Watermark="{Binding SharedFrameYHint}" LostFocus="FieldLostFocus" DialogApplied="ValueDialogApplied"/>
+        </Grid>
+      </StackPanel>
+      <StackPanel Spacing="4" IsVisible="{Binding ShowSelectionPosition}">
+        <Grid ColumnDefinitions="95,*" ColumnSpacing="5">
+          <TextBlock Text="X (px)" Classes="caption"/>
+          <TextBox Grid.Column="1" Text="{Binding SelectionX, Mode=TwoWay}" Classes="milliseconds" Watermark="Mixed" LostFocus="FieldLostFocus"/>
+        </Grid>
+        <Grid ColumnDefinitions="95,*" ColumnSpacing="5">
+          <TextBlock Text="Y (px)" Classes="caption"/>
+          <TextBox Grid.Column="1" Text="{Binding SelectionY, Mode=TwoWay}" Classes="milliseconds" Watermark="Mixed" LostFocus="FieldLostFocus"/>
+        </Grid>
+      </StackPanel>
+      <TextBlock Text="{Binding SelectionPositionNotice}" IsVisible="{Binding HasSelectionPositionNotice}" TextWrapping="Wrap"/>
+      <StackPanel IsVisible="{Binding ShowInspectorImage}">
+        <Button Name="AlignPrevious" Content="Align with previous frame" Click="AlignClicked" IsEnabled="{Binding CanAlignWithPreviousFrame}" IsVisible="{Binding !IsHaloClipSelected}" ToolTip.Tip="{Binding AlignWithPreviousFrameHint}"/>
+      </StackPanel>
+    </StackPanel>
+  </Expander>
+  <Expander x:Name="InspectorEffects" Classes="fieldCategory" Header="Effects" IsExpanded="{Binding Preview.AnimationCanvasSettings.InspectorEffectsExpanded, Mode=TwoWay}" IsVisible="{Binding ShowInspectorEffects}">
+    <StackPanel Spacing="4">
+      <StackPanel Spacing="4" IsVisible="{Binding ShowInspectorImage}">
+        <TextBlock Text="Image effects"/>
+        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="3">
+          <TextBox x:Name="FrameEffectsField" Text="{Binding FrameImageEffects, Mode=TwoWay}" Watermark="No modifiers" IsEnabled="{Binding CanEditFrameEffects}" LostFocus="FieldLostFocus"/>
+          <Button Grid.Column="1" Content="Image Editor" controls:WccButtonIcon.Action="ImageEditor" ToolTip.Tip="Open Image Editor" IsEnabled="{Binding CanOpenImageEditor}" Click="EditImageClicked"/>
+        </Grid>
+      </StackPanel>
+      <StackPanel Spacing="4" IsVisible="{Binding CanSetSelectionEffects}">
+        <TextBlock Text="Image effects"/>
+        <Grid ColumnDefinitions="*,Auto">
+          <TextBox x:Name="BatchEffects" Text="{Binding SelectionEffects, Mode=TwoWay}" Watermark="No modifiers" LostFocus="FieldLostFocus"/>
+          <Button Grid.Column="1" Content="Clear" Click="ClearEffectsClicked"/>
+        </Grid>
+      </StackPanel>
+      <StackPanel Spacing="4" IsVisible="{Binding ShowFrameAppearance}" IsEnabled="{Binding CanEditAppearance}">
+        <Grid ColumnDefinitions="95,*" ColumnSpacing="5">
+          <TextBlock Text="Opacity" Classes="caption"/>
+          <controls:AnimationValueEditor Grid.Column="1" x:Name="FrameAlpha" Text="{Binding AppearanceAlpha, Mode=TwoWay}" Watermark="{Binding AppearanceAlphaHint}" ToolTip.Tip="1 is full opacity. 0 is transparent." LostFocus="FieldLostFocus" DialogApplied="ValueDialogApplied"/>
+        </Grid>
+        <Grid ColumnDefinitions="95,*" ColumnSpacing="5">
+          <TextBlock Text="Blend color" Classes="caption"/>
+          <controls:AnimationValueEditor Grid.Column="1" x:Name="FrameBlendColor" Kind="Color" Text="{Binding AppearanceBlendColor, Mode=TwoWay}" Watermark="{Binding AppearanceBlendColorHint}" LostFocus="FieldLostFocus" DialogApplied="ValueDialogApplied"/>
+        </Grid>
+        <Grid ColumnDefinitions="95,*" ColumnSpacing="5">
+          <TextBlock Text="Blend amount" Classes="caption"/>
+          <controls:AnimationValueEditor Grid.Column="1" x:Name="FrameBlendRatio" Text="{Binding AppearanceBlendRatio, Mode=TwoWay}" Watermark="{Binding AppearanceBlendRatioHint}" LostFocus="FieldLostFocus" DialogApplied="ValueDialogApplied"/>
+        </Grid>
+        <Grid ColumnDefinitions="95,*" ColumnSpacing="5">
+          <TextBlock Text="Submerge" Classes="caption"/>
+          <controls:AnimationValueEditor Grid.Column="1" x:Name="FrameSubmerge" Text="{Binding AppearanceSubmerge, Mode=TwoWay}" Watermark="{Binding AppearanceSubmergeHint}" ToolTip.Tip="0 uses the terrain depth. −1 keeps the sprite dry." LostFocus="FieldLostFocus" DialogApplied="ValueDialogApplied"/>
+        </Grid>
+      </StackPanel>
+    </StackPanel>
+  </Expander>
+  <Expander x:Name="InspectorAdvanced" Classes="fieldCategory" Header="Advanced" IsExpanded="{Binding Preview.AnimationCanvasSettings.InspectorAdvancedExpanded, Mode=TwoWay}" IsVisible="{Binding ShowInspectorAdvanced}">
+    <StackPanel Spacing="4">
+      <StackPanel Spacing="4" IsVisible="{Binding ShowFrameAppearance}" IsEnabled="{Binding CanEditAppearance}">
+        <TextBlock Text="Frame modifiers"/>
+        <TextBox Text="{Binding AppearanceImageMod, Mode=TwoWay}" Watermark="{Binding AppearanceImageModHint}" ToolTip.Tip="Applies to every pose in this source frame." LostFocus="FieldLostFocus"/>
+      </StackPanel>
+      <StackPanel Spacing="4" IsVisible="{Binding ShowInspectorSingleSource}" IsEnabled="{Binding CanEditSelectedFrame}">
+        <TextBlock Text="Halo image or sequence"/>
+        <TextBox Text="{Binding FrameHalo, Mode=TwoWay}" Watermark="{Binding FrameHaloHint}" LostFocus="FieldLostFocus"/>
+        <TextBlock Text="Sound on this frame"/>
+        <TextBox Text="{Binding FrameSound, Mode=TwoWay}" Watermark="{Binding FrameSoundHint}" LostFocus="FieldLostFocus"/>
+      </StackPanel>
+    </StackPanel>
+  </Expander>
+  <Button Content="Inspect WML" Name="InspectWml" Click="InspectClicked" HorizontalAlignment="Left" ToolTip.Tip="Open the selected source in the read-only WML editor."/>
+</StackPanel>
+</UserControl>

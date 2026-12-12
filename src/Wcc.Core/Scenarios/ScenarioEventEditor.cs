@@ -27,16 +27,15 @@ public static class ScenarioEventEditor
     {
         if (document is null) throw new ArgumentNullException(nameof(document));
 
-        var tree = WmlProjectionTreeParser.Parse(document.EditableBlock.ToRawText());
+        var tree = WmlProjectionTreeParser.ParseAuthored(document.EditableBlock.ToRawText());
         var scenario = tree.Roots.FirstOrDefault(x =>
             string.Equals(x.TagName, "scenario", StringComparison.OrdinalIgnoreCase));
-        if (scenario is null)
+        if (scenario is not { HasClosingTag: true })
             return [];
 
         return scenario.Children
-            .Where(x => string.Equals(x.TagName, "event", StringComparison.OrdinalIgnoreCase))
-            .Where(x => !WmlInlineCommentSplitter.Split(x.SourceLines[x.StartLine]).Value.Trim()
-                .StartsWith("[+event", StringComparison.OrdinalIgnoreCase))
+            .Where(x => x.HasStandaloneClosingLine && string.Equals(x.TagName, "event", StringComparison.OrdinalIgnoreCase))
+            .Where(x => x.HasLiteralOpening)
             .Select(x => new WmlLineBlockSpan("event", x.StartLine, x.EndLineExclusive))
             .ToArray();
     }
@@ -129,7 +128,7 @@ public static class ScenarioEventEditor
         var spans = FindDirectEventSpans(document);
         var eventCount = spans.Count;
         var insertLine = spans.Count == 0
-            ? document.EditableBlock.ClosingTagLineIndex
+            ? document.EditableBlock.GetClosingLineInsertionIndex()
             : WmlPreprocessorScanner.FindEnclosingDirectChildRegion(
                     document.EditableBlock,
                     spans[^1].StartLineIndex)?.EndLineIndexExclusive ??

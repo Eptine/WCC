@@ -1,4 +1,6 @@
+using System;
 using System.IO;
+using System.Security.Cryptography;
 using Avalonia.Media.Imaging;
 using SkiaSharp;
 using Wcc.Core.References;
@@ -7,6 +9,22 @@ namespace Wcc.App.Preview;
 
 public static class BitmapFileLoader
 {
+    // Hash the same opened bytes that are decoded. A changed path, timestamp
+    // or difficulty alone cannot establish whether the displayed pixels changed.
+    internal static (Bitmap? Bitmap, string? Hash) LoadOrReuse(string? path, string? previousHash)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return default;
+        try
+        {
+            using var stream = File.OpenRead(path);
+            var hash = Convert.ToHexString(SHA256.HashData(stream));
+            if (hash == previousHash) return (null, hash);
+            stream.Position = 0;
+            return (new Bitmap(stream), hash);
+        }
+        catch { return default; }
+    }
+
     /// <summary>Reuses the ordinary decoder unless the complete expression has
     /// a supported, fully in-bounds literal crop chain. No engine process or files.</summary>
     public static Bitmap? TryLoad(string? absolutePath, string? imageExpression)

@@ -1,5 +1,7 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
+using Wcc.Core.Instrumentation;
 using Wcc.Core.Scenarios;
 using Wcc.Core.Wml;
 
@@ -33,18 +35,21 @@ public partial class ScenarioWindowViewModel
                 document.BlockSpan.EndIndexExclusive - document.BlockSpan.StartIndex) : null;
 
     private ScenarioInitialMusicProjection ProjectWccMusicAuthoring(string raw,
-        IReadOnlyList<WmlMacroExpansionDefinition> definitions)
+        IReadOnlyList<WmlMacroExpansionDefinition> definitions, ScenarioInitialMusicProjection? captured)
     {
+        using var measurement = WccResolverPerformance.Measure("scenario.music-schedule.planner", "music");
         var ordinary = ScenarioInitialMusicEditor.Project(raw, definitions);
-        var captured = CapturedMusicAuthoring(_musicScheduleCapturedProjection, raw, definitions);
         _musicUsesCapturedAuthoring = PreferCapturedMusic(ordinary, captured);
         return _musicUsesCapturedAuthoring ? captured! : ordinary;
     }
 
     private ScenarioInitialMusicProjection? CapturedMusicAuthoring(WmlStaticScalarProjection? projection, string? raw,
-        IReadOnlyList<WmlMacroExpansionDefinition> definitions) => projection is not null &&
-        MusicScheduleOriginalRange is { } range && range.Text == raw
-            ? ScenarioInitialMusicEditor.Project(range, projection, definitions) : null;
+        IReadOnlyList<WmlMacroExpansionDefinition> definitions)
+    {
+        if (projection is null || MusicScheduleOriginalRange is not { } range || range.Text != raw) return null;
+        using var measurement = WccResolverPerformance.Measure("scenario.music-schedule.captured-music");
+        return ScenarioInitialMusicEditor.Project(range, projection, definitions);
+    }
 
     private static bool PreferCapturedMusic(ScenarioInitialMusicProjection ordinary, ScenarioInitialMusicProjection? captured) =>
         captured is not null && (!ordinary.CanEdit || captured.HasCapturedUnrepresentedMusic ||
@@ -56,11 +61,13 @@ public partial class ScenarioWindowViewModel
         IReadOnlyList<WmlMacroExpansionDefinition> definitions) => SelectWccScheduleAuthoring(raw, definitions).Projection;
 
     private (ScenarioInitialScheduleProjection Projection, bool UsesCaptured) SelectWccScheduleAuthoring(string raw,
-        IReadOnlyList<WmlMacroExpansionDefinition> definitions)
+        IReadOnlyList<WmlMacroExpansionDefinition> definitions, Lazy<WccCapturedScenarioSchedulePreview?>? capturedSchedule = null)
     {
+        using var measurement = WccResolverPerformance.Measure("scenario.music-schedule.planner", "schedule");
         var ordinary = ScenarioInitialScheduleEditor.Project(raw, definitions, GetWccScenarioTextDomain());
-        var usesCaptured = (!ordinary.CanCompose ||
-                CapturedScheduleDiffers(_musicScheduleCapturedProjection, raw, ordinary)) &&
+        var usesCaptured = (!ordinary.CanCompose || (capturedSchedule is null
+                ? CaptureAuthoringScheduleTimeline(_musicScheduleCapturedProjection, raw) : capturedSchedule.Value)
+                is { } timeline && !SameScheduleTimeline(timeline.Schedule, ordinary)) &&
             _musicScheduleCapturedProjection is not null && MusicScheduleOriginalRange is { } range && range.Text == raw;
         var projection = usesCaptured
             ? ScenarioInitialScheduleEditor.Project(MusicScheduleOriginalRange!, _musicScheduleCapturedProjection!, definitions,
@@ -69,11 +76,12 @@ public partial class ScenarioWindowViewModel
         return (projection, usesCaptured);
     }
 
-    private bool CapturedScheduleDiffers(WmlStaticScalarProjection? projection, string? raw,
-        ScenarioInitialScheduleProjection? ordinary) => projection is not null && ordinary is not null &&
-        MusicScheduleOriginalRange is { } range && range.Text == raw &&
-        WccCapturedScenarioSchedulePreview.Create(range, projection) is { } captured &&
-        !SameScheduleTimeline(captured.Schedule, ordinary);
+    private WccCapturedScenarioSchedulePreview? CaptureAuthoringScheduleTimeline(WmlStaticScalarProjection? projection, string? raw)
+    {
+        if (projection is null || MusicScheduleOriginalRange is not { } range || range.Text != raw) return null;
+        using var measurement = WccResolverPerformance.Measure("scenario.music-schedule.captured-schedule", "compare");
+        return WccCapturedScenarioSchedulePreview.Create(range, projection);
+    }
 
     private WccScenarioInitialSettingsEdit CreateWccMusicScheduleSettings(WmlStaticSourceRange range)
     {

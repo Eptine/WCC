@@ -21,9 +21,8 @@ public static class WccInstalledResourceRootDiscovery
         ArgumentException.ThrowIfNullOrWhiteSpace(coreDataRoot);
         cancellationToken.ThrowIfCancellationRequested();
         var core = System.IO.Path.TrimEndingDirectorySeparator(System.IO.Path.GetFullPath(coreDataRoot));
-        var data = System.IO.Path.GetDirectoryName(core);
-        if (System.IO.Path.GetFileName(core) != "core" || data is null || System.IO.Path.GetFileName(data) != "data" ||
-            System.IO.Path.GetDirectoryName(data) is not { } game || !IsOrdinary(core)) return [];
+        if (GetInstallationRoot(core) is not { } game || !IsOrdinary(core)) return [];
+        var data = System.IO.Path.GetDirectoryName(core)!;
         var roots = new List<WccInstalledResourceRoot>();
         foreach (var folder in WmlResourceLookupPaths.SupportedInstallationResourceFolders)
             Add(System.IO.Path.Combine(game, folder), WmlResourceLookupPaths.InstallationResourceMountPrefix + folder,
@@ -61,6 +60,13 @@ public static class WccInstalledResourceRootDiscovery
             cancellationToken.ThrowIfCancellationRequested();
             if (IsOrdinary(path)) roots.Add(new(path, mount, name));
         }
+    }
+
+    internal static string? GetInstallationRoot(string core)
+    {
+        var data = System.IO.Path.GetDirectoryName(core);
+        return System.IO.Path.GetFileName(core) == "core" && data is not null && System.IO.Path.GetFileName(data) == "data"
+            ? System.IO.Path.GetDirectoryName(data) : null;
     }
 
     private static bool IsOrdinary(string path)

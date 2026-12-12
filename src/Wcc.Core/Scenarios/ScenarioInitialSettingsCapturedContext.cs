@@ -2,15 +2,21 @@ using Wcc.Core.Wml;
 
 namespace Wcc.Core.Scenarios;
 
-/// <summary>Planning evidence from the real ordered evaluation. It is deliberately
-/// private to the editors: the source reviewer reconstructs it for every context.</summary>
+/// <summary>Connects initial settings to their source ranges in one ordered scenario evaluation.</summary>
 internal sealed class ScenarioInitialSettingsCapturedContext
 {
     private ScenarioInitialSettingsCapturedContext(WmlStaticSourceRange range,
         WmlStaticScalarProjection projection, WmlStaticEvaluationResult evaluation,
         WmlStaticScalarOwner scenario)
-    { Range = range; Projection = projection; Evaluation = evaluation; Scenario = scenario; }
+    {
+        Range = range;
+        Projection = projection;
+        Evaluation = evaluation;
+        Scenario = scenario;
+        _footprint = new(evaluation, range.Source);
+    }
 
+    private readonly WccScenarioSourceFootprint _footprint;
     internal WmlStaticSourceRange Range { get; }
     internal WmlStaticScalarProjection Projection { get; }
     internal WmlStaticEvaluationResult Evaluation { get; }
@@ -22,11 +28,13 @@ internal sealed class ScenarioInitialSettingsCapturedContext
         ArgumentNullException.ThrowIfNull(range);
         ArgumentNullException.ThrowIfNull(projection);
         if (!range.Source.IsAuthored || range.Length > 4 * 1024 * 1024 ||
-            projection.SourceEvaluation is not { IsComplete: true } evaluation || evaluation.OutputLimitExceeded ||
-            evaluation.Diagnostics.Any(item => item.IsBlocking) || projection.Diagnostics.Count != 0 ||
+            projection.SourceEvaluation is not { } evaluation || evaluation.OutputLimitExceeded ||
+            (!evaluation.IsComplete || evaluation.Diagnostics.Any(item => item.IsBlocking)) && !projection.HasOnlyLocalInvocationFailures ||
+            projection.Diagnostics.Count != 0 ||
             !evaluation.Sources.Any(source => SameSource(source, range.Source)) ||
             WccCapturedScenarioPreview.FindLiteralOwner(range, projection) is not { StructureKnown: true } scenario ||
-            !WithinPlanningBounds(scenario))
+            !WithinPlanningBounds(scenario) || !evaluation.IsComplete && (scenario.HasUnresolvedDirectContents ||
+                scenario.DirectChildren.Any(child => child.TagName is "music" or "time" && child.HasUnresolvedContributions)))
             return null;
         return new(range, projection, evaluation, scenario);
     }
@@ -66,23 +74,24 @@ internal sealed class ScenarioInitialSettingsCapturedContext
         if (entry.StartOffset < 0 || entry.EndOffsetExclusive < entry.StartOffset || entry.EndOffsetExclusive > Range.Length) return null;
         var range = new WmlStaticSourceRange(Range.Source, Range.StartOffset + entry.StartOffset,
             entry.EndOffsetExclusive - entry.StartOffset);
-        var spans = WccScenarioFieldStaticReviewer.ProjectRegionSpans(Evaluation, range);
         WmlStaticInvocationTrace? invocation = null;
         if (entry.Kind == ScenarioContentSourceKind.MacroInvocation)
         {
-            var calls = Evaluation.Invocations.Where(call => call.Name == entry.Name &&
+            var calls = _footprint.InvocationCandidates.Where(call => call.Name == entry.Name &&
                 call.InvocationOrigins.Count == 1 && SameRange(call.InvocationOrigins[0], range)).Take(2).ToArray();
             if (calls.Length != 1 || calls[0].Outcome is not
                 (WmlStaticInvocationOutcome.Expanded or WmlStaticInvocationOutcome.Include)) return null;
             invocation = calls[0];
         }
-        return new(this, range, spans, invocation);
+        return new(this, range, _footprint.ProjectRegionSpans(range), invocation);
     }
 
     internal sealed class CapturedFragment(ScenarioInitialSettingsCapturedContext context,
         WmlStaticSourceRange range, IReadOnlyList<(int Start, int End)> spans,
         WmlStaticInvocationTrace? invocation)
     {
+        private readonly int _firstOutput = spans.Count == 0 ? int.MaxValue : spans.Min(span => span.Start);
+        private readonly int _lastOutput = spans.Count == 0 ? int.MinValue : spans.Max(span => span.End);
         internal WmlStaticInvocationTrace? Invocation => invocation;
         internal IReadOnlyList<(int Start, int End)> Spans => spans;
 
@@ -92,11 +101,19 @@ internal sealed class ScenarioInitialSettingsCapturedContext
         internal bool Touches(WmlStaticScalarContribution contribution) =>
             Intersects(contribution.AssignmentOutputOffset, contribution.AssignmentOutputLength);
 
-        internal bool Touches(WmlStaticScalarOwner owner) =>
-            owner.OpeningOutputOffset is { } opening && Intersects(opening, owner.OpeningOrigin!.Length) ||
-            owner.ClosingOutputOffset is { } closing && Intersects(closing, owner.ClosingOrigin!.Length) ||
-            owner.Fields.Values.SelectMany(field => field.Contributions).Any(Touches) ||
-            owner.DirectChildren.Any(Touches);
+        internal bool Touches(WmlStaticScalarOwner owner)
+        {
+            // The parser's closing offset includes later amendments to this owner.
+            // Mapped tag origins alone need not enclose its fields and children.
+            if (spans.Count == 0 || owner.StructureKnown && owner.ParsedOpeningOffset is { } first &&
+                owner.ParsedClosingOffset is { } last && owner.ParsedClosingLength > 0 &&
+                (first >= _lastOutput || (long)last + owner.ParsedClosingLength <= _firstOutput))
+                return false;
+            return owner.OpeningOutputOffset is { } opening && Intersects(opening, owner.OpeningOrigin!.Length) ||
+                owner.ClosingOutputOffset is { } closing && Intersects(closing, owner.ClosingOrigin!.Length) ||
+                owner.Fields.Values.SelectMany(field => field.Contributions).Any(Touches) ||
+                owner.DirectChildren.Any(Touches);
+        }
 
         internal bool Owns(WmlStaticScalarOwner owner) => !owner.IsAmended && owner.StructureKnown &&
             owner.OpeningOutputOffset is { } opening && owner.OpeningOrigin is { } openingOrigin &&
@@ -112,7 +129,7 @@ internal sealed class ScenarioInitialSettingsCapturedContext
         internal bool HasStatefulEffects => DirectiveNames(range.Text).Any(name => name is "define" or "undef" ||
                 name == "textdomain" && !HasBalancedLiteralTimeDomains) ||
             invocation?.Outcome == WmlStaticInvocationOutcome.Include ||
-            context.Evaluation.Invocations.Where(Belongs).Any(call => call.Outcome is
+            context._footprint.InvocationCandidates.Where(Belongs).Any(call => call.Outcome is
                 WmlStaticInvocationOutcome.Include or WmlStaticInvocationOutcome.IncludeUnresolved ||
                 call.Definition is { } definition && DefinitionMutates(definition.Text));
 

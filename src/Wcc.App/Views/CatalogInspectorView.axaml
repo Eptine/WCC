@@ -15,33 +15,37 @@
     <TabItem Header="Unit Types">
       <Grid ColumnDefinitions="360,*" ColumnSpacing="12">
         <Grid Grid.Column="0"
-              RowDefinitions="Auto,Auto,Auto,*"
+              RowDefinitions="Auto,Auto,*"
               RowSpacing="8">
-          <TextBlock Grid.Row="0" Text="Unit Catalog" FontWeight="Bold"/>
+          <Grid Grid.Row="0" ColumnDefinitions="Auto,Auto,Auto,*,Auto" ColumnSpacing="6">
+            <Button Content="Add unit" controls:WccButtonIcon.Action="Add" IsEnabled="{Binding CanCreateLibraryUnitType}"
+                    AutomationProperties.Name="Add a Library unit" ToolTip.Tip="Add a Library unit">
+              <Button.Flyout><MenuFlyout>
+                <MenuItem Header="Create a new unit…" Click="CreateLibraryUnitTypeClicked"/>
+                <MenuItem Header="Copy from Core…" Tag="Core" Click="CreateLibraryUnitTypeClicked"/>
+                <MenuItem Header="Copy from Library or add-on…" Tag="Library" Click="CreateLibraryUnitTypeClicked"/>
+                <MenuItem Header="From a unit file…" Click="ChooseLibraryUnitFileClicked"/>
+              </MenuFlyout></Button.Flyout>
+            </Button>
+            <Button Grid.Column="1" Content="Remove unit" controls:WccButtonIcon.Action="Delete" ToolTip.Tip="Remove the selected WCC-owned Library unit"
+                    Click="DeleteLibraryUnitClicked" IsEnabled="{Binding CanDeleteLibraryUnit}"/>
+            <Button Grid.Column="2" Content="Clone to WCC" controls:WccButtonIcon.Action="Copy" ToolTip.Tip="Clone this unit into the WCC Library"
+                    Click="CloneLibraryUnitClicked" IsEnabled="{Binding CanCloneLibraryUnit}"/>
+            <Button Grid.Column="4" Content="Manage races" controls:WccButtonIcon.Action="Manage" ToolTip.Tip="Manage Library races" Click="ManageLibraryRacesClicked"/>
+          </Grid>
           <TextBox Grid.Row="1"
-                   Watermark="Search units"
-                   Text="{Binding CatalogInspectorUnitSearchText}"/>
-          <StackPanel Grid.Row="2" Spacing="8">
-            <Button Content="New in WCC…" controls:WccButtonIcon.Action="Add" controls:WccButtonIcon.ShowLabel="True" Click="CreateLibraryUnitTypeClicked" IsEnabled="{Binding CanCreateLibraryUnitType}" HorizontalAlignment="Left"/>
-            <StackPanel Orientation="Horizontal" Spacing="8">
-            <Button Content="Clone to WCC"
-                    controls:WccButtonIcon.Action="Copy" ToolTip.Tip="Clone the selected unit type into the WCC Library"
-                    Click="CloneLibraryUnitClicked"
-                    IsEnabled="{Binding CanCloneLibraryUnit}"/>
-            <Button Content="Delete WCC Unit"
-                    controls:WccButtonIcon.Action="Delete" ToolTip.Tip="Delete the selected WCC Library unit type"
-                    Click="DeleteLibraryUnitClicked"
-                    IsEnabled="{Binding CanDeleteLibraryUnit}"/>
-            </StackPanel>
-          </StackPanel>
-
-          <ScrollViewer Grid.Row="3" HorizontalScrollBarVisibility="Disabled">
+                   Watermark="Search by name, ID or add-on"
+                   Text="{Binding CatalogInspectorUnitSearchText, Delay=100}"/>
+          <controls:UnitResultsScrollViewer Grid.Row="2" HorizontalScrollBarVisibility="Disabled" SearchText="{Binding CatalogInspectorUnitSearchText}">
             <ItemsControl ItemsSource="{Binding CatalogInspectorUnitRaceGroups}"
                           IsVisible="{Binding HasCatalogInspectorUnitRaceGroups}"
                           HorizontalAlignment="Stretch">
+              <ItemsControl.ItemsPanel>
+                <ItemsPanelTemplate><StackPanel/></ItemsPanelTemplate>
+              </ItemsControl.ItemsPanel>
               <ItemsControl.ItemTemplate>
                 <DataTemplate DataType="wccvm:UnitSidebarRaceGroupVm">
-                  <Expander IsExpanded="{Binding IsExpanded}"
+                  <Expander Classes="fieldCategory" IsExpanded="{Binding IsExpanded, Mode=TwoWay}"
                             HorizontalAlignment="Stretch"
                             Margin="0,0,0,6">
                     <Expander.Header>
@@ -49,14 +53,8 @@
                                  Loaded="UnitSidebarAnchorLoaded" Unloaded="UnitSidebarAnchorUnloaded"
                                  FontWeight="SemiBold"/>
                     </Expander.Header>
-                    <ItemsControl ItemsSource="{Binding Units}"
-                                  HorizontalAlignment="Stretch">
-                      <ItemsControl.ItemsPanel>
-                        <ItemsPanelTemplate>
-                          <UniformGrid Columns="3"/>
-                        </ItemsPanelTemplate>
-                      </ItemsControl.ItemsPanel>
-                      <ItemsControl.ItemTemplate>
+                    <controls:UnitTileGrid Units="{Binding Units}" RowHeight="128" HorizontalAlignment="Stretch">
+                      <controls:UnitTileGrid.TileTemplate>
                         <DataTemplate DataType="wccvm:UnitTypeCatalogEntryVm">
                           <Button Click="LibraryUnitTileClicked"
                                   Loaded="UnitSidebarAnchorLoaded" Unloaded="UnitSidebarAnchorUnloaded"
@@ -98,13 +96,13 @@
                             </Border>
                           </Button>
                         </DataTemplate>
-                      </ItemsControl.ItemTemplate>
-                    </ItemsControl>
+                      </controls:UnitTileGrid.TileTemplate>
+                    </controls:UnitTileGrid>
                   </Expander>
                 </DataTemplate>
               </ItemsControl.ItemTemplate>
             </ItemsControl>
-          </ScrollViewer>
+          </controls:UnitResultsScrollViewer>
         </Grid>
 
         <Grid Grid.Column="1">
@@ -113,17 +111,6 @@
                      VerticalAlignment="Center"
                      IsVisible="{Binding HasNoLibraryUnitDocument}"/>
           <DockPanel IsVisible="{Binding HasLibraryUnitDocument}">
-            <Border DockPanel.Dock="Top"
-                    Padding="8"
-                    Margin="10,0,10,6"
-                    BorderThickness="1">
-              <StackPanel Spacing="2">
-                <TextBlock Text="{Binding LibraryUnitSessionLabel}" TextWrapping="Wrap"/>
-                <TextBlock Text="{Binding LibraryUnitEditor.LoadedPath}"
-                           TextWrapping="Wrap"
-                           Opacity="0.72"/>
-              </StackPanel>
-            </Border>
             <controls:UnitEditorView DataContext="{Binding LibraryUnitEditor}"
                                      ShowNavigationPane="False"
                                      ShowFileButtons="False"/>

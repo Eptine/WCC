@@ -151,7 +151,7 @@
             <Button x:Name="ViewSourceButton" Grid.Row="1" Content="{Binding SourceActionText}" Click="ViewSourceClicked"
                     icons:WccButtonIcon.Action="{Binding CanEditSelectedSource, Converter={x:Static icons:WccEditorIconConverters.CodeAction}}" icons:WccButtonIcon.ShowLabel="True"
                     HorizontalAlignment="Right" IsEnabled="{Binding CanOpenSelectedSource}"
-                    ToolTip.Tip="Selected input files can be edited and saved. Captured context sources open read-only. Apply reruns checks."/>
+                    ToolTip.Tip="Open the full checked file at this finding. Saving an editable source reruns the checks."/>
           </Grid>
         </Border>
       </Grid>

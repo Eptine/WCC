@@ -137,7 +137,7 @@ public partial class CampaignWindowViewModel
                 _changingCampaignPresets = true;
                 try
                 {
-                    _campaignFieldSession.Invalidate(); CollectedSaveAuthorityChanging?.Invoke();
+                    _campaignSaveCoordinator.InvalidateSession(); CollectedSaveAuthorityChanging?.Invoke();
                     if (!Current()) return false;
                     _campaignDraftBinding ??= binding;
                     _campaignPresetMigrationPending = true; _campaignPresetDraftVersion++;

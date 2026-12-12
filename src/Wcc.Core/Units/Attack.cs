@@ -3,7 +3,7 @@ using Wcc.Core.Wml;
 namespace Wcc.Core.Units;
 
 /// <summary>
-/// Domain model for a Wesnoth [attack] block. v0.1: keep it basic.
+/// Domain model for a Wesnoth [attack] block.
 /// </summary>
 public sealed class Attack
 {
@@ -17,6 +17,8 @@ public sealed class Attack
     public int? MaxRange { get; set; }
     public int? Damage { get; set; }
     public int? Number { get; set; }
+    // Absent entries retain the exact source spelling. An empty edit clears a local assignment.
+    public Dictionary<string, string> CombatParameterEdits { get; } = new(StringComparer.Ordinal);
 
     public Dictionary<string, WmlFieldSafetyState> FieldStates { get; } =
         new(StringComparer.OrdinalIgnoreCase);

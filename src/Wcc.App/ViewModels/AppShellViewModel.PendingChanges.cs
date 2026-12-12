@@ -11,6 +11,7 @@ namespace Wcc.App.ViewModels;
 public partial class AppShellViewModel
 {
     private Task<bool>? _pendingNavigationDecisionTask;
+    private bool _pendingDecisionIsLibraryOnly;
     private bool _isPendingNavigationDecision;
     private bool _isDiscardingPendingEditorChanges;
     private bool _isGlobalSaveBusy;
@@ -22,7 +23,8 @@ public partial class AppShellViewModel
     public bool IsGlobalSaveBusy => _isGlobalSaveBusy;
     public string GlobalSaveStatus => _globalSaveStatus;
     public bool HasGlobalSaveError => _hasGlobalSaveError;
-    public bool HasPendingEditorChanges => CampaignEditor.IsCampaignDependencySourceRefreshing || HasPackageScenarioRawDraft || _campaignEditorDirty || _scenarioEditorDirty || _unitEditorDirty ||
+    public bool HasPendingEditorChanges => _unitEditorDirty || HasPendingChangesOutsideUnitEditor;
+    private bool HasPendingChangesOutsideUnitEditor => CampaignEditor.IsCampaignDependencySourceRefreshing || HasPackageScenarioRawDraft || _campaignEditorDirty || HasScenarioWorkingCopyChanges ||
         _libraryUnitEditorDirty || CampaignEditor.HasCampaignSourceDrafts || CampaignEditor.HasCampaignSourceChanges ||
         ScenarioEditor.HasWccInlineDrafts || ScenarioEditor.HasWccMusicScheduleDrafts || ScenarioEditor.HasWccSourceRecipeDrafts;
 
@@ -59,7 +61,7 @@ public partial class AppShellViewModel
                 new PendingEditorChange("Scenario", "Initial unit / " + row.Title, row.Summary)));
             changes.AddRange(ScenarioEditor.WccStoryPendingChanges.Select(draft =>
                 new PendingEditorChange("Scenario", draft.Label, draft.Summary)));
-            if (_scenarioEditorDirty)
+            if (HasScenarioWorkingCopyChanges)
                 changes.Add(new("Scenario", "Source and structured changes", ScenarioEditor.LoadedPath ?? ""));
             if (_unitEditorDirty) changes.Add(new("Unit", "Source and structured changes", UnitEditor.LoadedPath ?? ""));
             if (_libraryUnitEditorDirty) changes.Add(new("Library unit", "Source and structured changes", LibraryUnitEditor.LoadedPath ?? ""));
@@ -102,55 +104,67 @@ public partial class AppShellViewModel
         OnPropertyChanged(nameof(CanSaveCurrentContext));
     }
 
-    public Task<bool> ConfirmSourceNavigationAsync(CancellationToken cancellationToken = default)
+    public Task<bool> ConfirmSourceNavigationAsync(CancellationToken cancellationToken = default) =>
+        ConfirmSourceNavigationAsync(false, cancellationToken);
+
+    private Task<bool> ConfirmSourceNavigationAsync(bool libraryOnly, CancellationToken cancellationToken)
     {
         if (_isDiscardingPendingEditorChanges) return Task.FromResult(false);
-        if (!CampaignEditor.CommitCampaignTextInputs(out var inputProblem))
+        if (!libraryOnly && !CampaignEditor.CommitCampaignTextInputs(out var inputProblem))
         { Status = inputProblem; return Task.FromResult(false); }
         if (_pendingNavigationDecisionTask is { IsCompleted: false } pending)
-            return pending.WaitAsync(cancellationToken);
+            return _pendingDecisionIsLibraryOnly == libraryOnly ? pending.WaitAsync(cancellationToken)
+                : ConfirmAfterPendingAsync(pending, libraryOnly, cancellationToken);
         var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _pendingDecisionIsLibraryOnly = libraryOnly;
         _pendingNavigationDecisionTask = completion.Task;
-        _ = CompleteNavigationDecisionAsync(completion, cancellationToken);
+        _ = CompleteNavigationDecisionAsync(completion, libraryOnly, cancellationToken);
         return completion.Task;
     }
 
-    private async Task CompleteNavigationDecisionAsync(TaskCompletionSource<bool> completion, CancellationToken cancellationToken)
+    private async Task<bool> ConfirmAfterPendingAsync(Task<bool> pending, bool libraryOnly, CancellationToken cancellationToken) =>
+        await pending.WaitAsync(cancellationToken) && await ConfirmSourceNavigationAsync(libraryOnly, cancellationToken);
+
+    private async Task CompleteNavigationDecisionAsync(TaskCompletionSource<bool> completion, bool libraryOnly, CancellationToken cancellationToken)
     {
         var accepted = false;
         var identity = CapturePendingEditorIdentity();
+        bool StillCurrent() => libraryOnly ? identity.IsLibraryCurrent(this) : identity.IsCurrent(this);
+        bool HasChanges() => libraryOnly ? _libraryUnitEditorDirty : HasPendingEditorChanges;
+        string Stamp() => libraryOnly ? LibraryUnitEditor.EditVersion.ToString() : CapturePendingEditorStamp();
         await Task.Yield();
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (_globalSaveTask is { IsCompleted: false } saving)
             {
-                if (!await saving.WaitAsync(cancellationToken) || !identity.IsCurrent(this))
+                if (!await saving.WaitAsync(cancellationToken) || !StillCurrent())
                 { return; }
             }
-            else if (CampaignEditor.IsCampaignFieldSaveBusy || ScenarioEditor.IsWccInlineSaveBusy)
+            else if (!libraryOnly && (CampaignEditor.IsCampaignFieldSaveBusy || ScenarioEditor.IsWccInlineSaveBusy))
             {
                 if (!await SavePendingEditorChangesAsync(cancellationToken) || !identity.IsCurrent(this))
                 { return; }
             }
-            if (!HasPendingEditorChanges) { accepted = true; return; }
-            var before = CapturePendingEditorStamp();
+            if (!HasChanges()) { accepted = true; return; }
+            var before = Stamp();
+            var librarySnapshot = LibrarySnapshot;
             _isPendingNavigationDecision = true;
             OnPropertyChanged(nameof(IsPendingNavigationDecision));
             // Programmatic hosts retain the former safe save barrier. The real
             // window installs the one shared Save/Discard/Cancel prompt.
             var decision = PendingNavigationDecisionAsync is { } decide
-                ? await decide(new(PendingEditorChanges)).WaitAsync(cancellationToken)
+                ? await decide(new(libraryOnly ? [new("Library unit", "Source and structured changes", LibraryUnitEditor.LoadedPath ?? "")] : PendingEditorChanges)).WaitAsync(cancellationToken)
                 : PendingNavigationDecision.Save;
-            if (!identity.IsCurrent(this) || before != CapturePendingEditorStamp())
+            if (!StillCurrent() || before != Stamp() || !HasChanges() || libraryOnly && !ReferenceEquals(librarySnapshot, LibrarySnapshot))
             { Status = "The source or pending changes changed. The requested navigation was cancelled."; return; }
-            accepted = decision switch
+            accepted = libraryOnly ? ResolveLibraryUnitDecision(decision) : decision switch
             {
                 PendingNavigationDecision.Save => await SavePendingEditorChangesAsync(cancellationToken),
                 PendingNavigationDecision.Discard => DiscardPendingEditorChanges(),
                 _ => false
             };
-            accepted = accepted && identity.IsCurrent(this) && !HasPendingEditorChanges;
+            accepted = accepted && StillCurrent() && !HasChanges();
         }
         catch (OperationCanceledException) { accepted = false; }
         catch (Exception exception)
@@ -162,8 +176,26 @@ public partial class AppShellViewModel
             RefreshPendingEditorChanges();
             // Enabling the UI can synchronously create a new edit. A close or
             // source switch must still retain that edit after the notification.
-            completion.TrySetResult(accepted && identity.IsCurrent(this) && !HasPendingEditorChanges);
+            completion.TrySetResult(accepted && StillCurrent() && !HasChanges());
         }
+    }
+
+    private bool ResolveLibraryUnitDecision(PendingNavigationDecision decision)
+    {
+        if (decision == PendingNavigationDecision.Save)
+        {
+            // Opening the destination joins the owned-package refresh before checking its occurrence.
+            if (!SaveLibraryUnitIfDirty()) { SetGlobalSaveError(true); return false; }
+        }
+        else if (decision == PendingNavigationDecision.Discard)
+        {
+            var restore = LibraryUnitEditor.PreparePendingChangesDiscard(true, out var problem);
+            if (restore is null || !restore()) { Status = problem ?? "The Library unit changed. Its edits remain open."; return false; }
+            ClearLibraryUnitDirty();
+        }
+        else return false;
+        if (!HasPendingEditorChanges) SetGlobalSaveError(false);
+        return true;
     }
 
     public bool DiscardPendingEditorChanges()
@@ -176,7 +208,7 @@ public partial class AppShellViewModel
             // baseline must never turn into simply clearing a dirty flag.
             var campaign = CampaignEditor.PreparePendingChangesDiscard(_campaignEditorDirty || CampaignEditor.HasCampaignSourceChanges, out var problem);
             if (campaign is null) { Status = problem; return false; }
-            var scenario = ScenarioEditor.PreparePendingChangesDiscard(_scenarioEditorDirty, out problem);
+            var scenario = ScenarioEditor.PreparePendingChangesDiscard(HasScenarioWorkingCopyChanges, out problem);
             if (scenario is null) { Status = problem; return false; }
             var unit = UnitEditor.PreparePendingChangesDiscard(_unitEditorDirty, out problem);
             if (unit is null) { Status = problem; return false; }
@@ -204,7 +236,7 @@ public partial class AppShellViewModel
         finally { _isDiscardingPendingEditorChanges = false; RefreshPendingEditorChanges(); }
     }
 
-    private string CapturePendingEditorStamp() => string.Join("\u001e", _campaignEditorDirty, _scenarioEditorDirty,
+    private string CapturePendingEditorStamp() => string.Join("\u001e", _campaignEditorDirty, HasScenarioWorkingCopyChanges,
         _unitEditorDirty, _libraryUnitEditorDirty, CampaignEditor.EditVersion, ScenarioEditor.EditVersion,
         UnitEditor.EditVersion, LibraryUnitEditor.EditVersion, CampaignEditor.GetPendingSourceChangeStamp(),
         string.Join("\u001f", CampaignEditor.CampaignFieldDrafts.Select(draft => draft.GroupIdentity + "=" + draft.Summary)),
@@ -216,7 +248,8 @@ public partial class AppShellViewModel
         LibraryUnitEditor.CurrentUnitAsset, LibraryUnitSession)
         {
             CampaignEntryIdentity = CampaignEditor.RequiresSelectedCampaignAdapter ? CampaignEditor.SelectedCampaignEntry?.Identity : null,
-            PackageEditIdentity = CampaignEditor.CampaignPackageEditDraftIdentity
+            PackageEditIdentity = CampaignEditor.CampaignPackageEditDraftIdentity,
+            RawPublicationVersion = HasPackageScenarioRawDraft ? _packageRawNavigationPublicationVersion : null
         };
 
     private sealed record PendingEditorIdentity(WccProject? Project, WccEditorSessionContext CampaignSession,
@@ -225,6 +258,9 @@ public partial class AppShellViewModel
     {
         public string? CampaignEntryIdentity { get; init; }
         public string? PackageEditIdentity { get; init; }
+        public long? RawPublicationVersion { get; init; }
+        public bool IsLibraryCurrent(AppShellViewModel shell) =>
+            ReferenceEquals(LibraryUnit, shell.LibraryUnitEditor.CurrentUnitAsset) && LibraryUnitSession == shell.LibraryUnitSession;
         public bool IsCurrent(AppShellViewModel shell) => ReferenceEquals(Project, shell.CampaignEditor.CurrentProject) &&
             (CampaignEntryIdentity == (shell.CampaignEditor.RequiresSelectedCampaignAdapter ? shell.CampaignEditor.SelectedCampaignEntry?.Identity : null) ||
                 CampaignEntryIdentity is not null && shell.CampaignEditor.ResolveCheckedCampaignEntryIdentity(CampaignEntryIdentity) is { } committedIdentity &&
@@ -232,7 +268,13 @@ public partial class AppShellViewModel
                 PackageEditIdentity is not null && shell.CampaignEditor.MatchesCheckedPackageAuthoringPublication(PackageEditIdentity)) &&
             CampaignSession == shell.ProjectSession &&
             (PackageEditIdentity is null || !shell.IsCheckedPackageWorkspacePublicationRevoked(PackageEditIdentity)) &&
-            (ReferenceEquals(Scenario, shell.ScenarioEditor.CurrentScenarioAsset) && ScenarioSession == shell.ScenarioSession ||
+            (ReferenceEquals(Scenario, shell.ScenarioEditor.CurrentScenarioAsset) &&
+                (ScenarioSession == shell.ScenarioSession ||
+                    RawPublicationVersion is { } previous && shell._packageRawNavigationPublication is { } receipt &&
+                    receipt.Version == previous + 1 && ReferenceEquals(receipt.EditedAsset, Scenario) &&
+                    ReferenceEquals(receipt.AfterSnapshot, shell.ProjectSourceSnapshot) &&
+                    ReferenceEquals(receipt.AfterCatalog, shell.CampaignEditor.CampaignEntryCatalog) &&
+                    ScenarioSession with { DisplayLabel = shell.ScenarioSession.DisplayLabel } == shell.ScenarioSession) ||
                 PackageEditIdentity is not null && shell.MatchesCheckedPackageWorkspacePublication(PackageEditIdentity, Scenario, ScenarioSession)) &&
             ReferenceEquals(Unit, shell.UnitEditor.CurrentUnitAsset) &&
             UnitSession == shell.UnitSession && ReferenceEquals(LibraryUnit, shell.LibraryUnitEditor.CurrentUnitAsset) &&

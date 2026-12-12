@@ -3,9 +3,11 @@ param(
     [ValidateSet('win-x64', 'linux-x64')]
     [string[]] $RuntimeIdentifiers = @('win-x64', 'linux-x64'),
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9.+-]{0,63}$')]
-    [string] $Version = '0.2',
+    [string] $Version = '0.3',
     [string] $OutputRoot,
     [string] $NuGetConfig,
+    [ValidatePattern('^10\.0\.[0-9]+$')]
+    [string] $RuntimeFrameworkVersion,
     [switch] $NoArchive
 )
 
@@ -46,6 +48,38 @@ function Invoke-NativeChecked([string] $file, [string[]] $arguments, [string] $o
     }
     finally { $ErrorActionPreference = $previousPreference }
     if ($nativeExitCode -ne 0) { throw "$operation failed with exit code $nativeExitCode. Partial staging output was retained." }
+}
+
+function Get-PortableRuntimeOverride {
+    if ($RuntimeFrameworkVersion) { return $RuntimeFrameworkVersion }
+    # Self-contained SDK publishes use the SDK's latest known patch. Raise
+    # older .NET 10 SDKs to the serviced runtime without pinning newer SDKs.
+    $sdkJson = & dotnet msbuild $project -nologo -getProperty:TargetFramework -getItem:KnownFrameworkReference
+    if ($LASTEXITCODE -ne 0) { throw 'Could not determine the SDK runtime for portable publishing.' }
+    $sdk = ($sdkJson -join [Environment]::NewLine) | ConvertFrom-Json
+    if ($sdk.Properties.TargetFramework -ne 'net10.0') { return }
+    $framework = @($sdk.Items.KnownFrameworkReference | Where-Object {
+        $_.Identity -eq 'Microsoft.NETCore.App' -and $_.TargetFramework -eq $sdk.Properties.TargetFramework
+    })
+    if ($framework.Count -ne 1) { throw 'Could not identify the SDK servicing version of Microsoft.NETCore.App.' }
+    if ([version]$framework[0].LatestRuntimeFrameworkVersion -lt [version]'10.0.16') { return '10.0.16' }
+}
+
+function Write-WindowsArchive([string] $directory, [string] $archive, [string] $leaf) {
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $stream = [IO.File]::Open($archive, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try {
+        $zip = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Create)
+        try {
+            foreach ($file in Get-ChildItem -LiteralPath $directory -Recurse -File -Force | Sort-Object FullName) {
+                # Windows PowerShell's Compress-Archive can emit backslashes in ZIP member names.
+                $relative = $file.FullName.Substring($directory.Length + 1).Replace('\', '/')
+                [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                    $zip, $file.FullName, "$leaf/$relative", [IO.Compression.CompressionLevel]::Optimal) | Out-Null
+            }
+        } finally { $zip.Dispose() }
+    } finally { $stream.Dispose() }
 }
 
 function Copy-PackageNotices([string] $destination, [string] $assetsPath, [string] $rid) {
@@ -164,6 +198,7 @@ foreach ($rid in $rids) {
 
 Push-Location $repository
 try {
+    $runtimeOverride = Get-PortableRuntimeOverride
     foreach ($rid in $rids) {
         $leaf = "WCC-$Version-$rid"
         $stagingParent = Join-Path $output ('.wcc-publish-' + [Guid]::NewGuid().ToString('N'))
@@ -176,6 +211,7 @@ try {
             '--output', $staging, '-p:PublishTrimmed=false', '-p:PublishSingleFile=false', '-p:PublishAot=false',
             '-p:WccPortablePublish=true', "-p:CustomAfterMicrosoftCommonTargets=$hostTargets", "-p:WccPortableHostPath=$nativeHost")
         if ($null -ne $nugetConfigPath) { $publishArguments += "-p:RestoreConfigFile=$nugetConfigPath" }
+        if ($runtimeOverride) { $publishArguments += "-p:RuntimeFrameworkVersion=$runtimeOverride" }
         Invoke-NativeChecked 'dotnet' $publishArguments "Publish $rid"
         Copy-PackageNotices $staging (Join-Path $repository 'src/Wcc.App/obj/project.assets.json') $rid
         $executable = Set-PortableLayout $staging $nativeHost $rid
@@ -200,6 +236,10 @@ old Library/ folder and settings.json beside the new executable, including the h
 Library/.wcc-location.json file, owned content, resources and notices. Cache/ can be
 omitted. Keep the old installation until you have checked the copied data.
 Keep campaign folders, their assets and their complete .wcc/ directories together.
+WCC locates your copied v0.2 Library on startup and upgrades its analysis as it loads.
+WCC 0.3 upgrades a campaign's existing .wcc metadata when you open the campaign
+and keeps a backup of the original metadata. To keep using that campaign in v0.2,
+open a separate copy of the complete campaign folder in v0.3.
 External Wesnoth, add-on and campaign paths stay unchanged; reconfigure paths if those
 folders also moved. Updating WCC does not change a campaign's exact Core pin.
 
@@ -225,7 +265,7 @@ https://learn.microsoft.com/en-us/dotnet/core/install/linux-ubuntu-install
 Checked saving needs a filesystem supporting statx identities and renameat2 atomic
 exchange/no-replace operations. Source routes with symbolic links are refused.
 Extended POSIX access ACLs are refused until exact preservation is supported.
-Use an ordinary local case-sensitive filesystem for Linux testing. File locks are
+Use an ordinary local case-sensitive filesystem for campaign editing. File locks are
 advisory: other processes can still rename directory entries. Detected namespace
 interference retains recovery evidence instead of attempting automatic rollback.
 
@@ -253,7 +293,7 @@ Close WCC and back up the campaign before manually inspecting/removing old stage
         Assert-DistributionChild $output $published
         [IO.Directory]::Move($staging, $published)
         if (-not $NoArchive) {
-            if ($rid -eq 'win-x64') { Compress-Archive -LiteralPath $published -DestinationPath (Join-Path $output "$leaf.zip") }
+            if ($rid -eq 'win-x64') { Write-WindowsArchive $published (Join-Path $output "$leaf.zip") $leaf }
             elseif ($isLinuxHost) {
                 Invoke-NativeChecked 'tar' @('--sort=name', '--mtime=@0', '--owner=0', '--group=0', '--numeric-owner', '-czf',
                     (Join-Path $output "$leaf.tar.gz"), '-C', $output, $leaf) 'Archive Linux distribution'

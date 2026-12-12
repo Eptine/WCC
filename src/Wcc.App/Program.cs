@@ -13,6 +13,11 @@ sealed class Program
     [STAThread]
     public static void Main(string[] args)
     {
+        if (args is [CampaignProblemsWorker.Switch, ..])
+        {
+            Environment.ExitCode = args.Length == 1 ? CampaignProblemsWorker.Run() : 2;
+            return;
+        }
         var request = WccFileOpenArguments.Parse(args, Environment.CurrentDirectory);
         foreach (var diagnostic in request.Diagnostics) Console.Error.WriteLine(diagnostic);
         if (request.Diagnostics.Count > 0 && request.Files.Count == 0)

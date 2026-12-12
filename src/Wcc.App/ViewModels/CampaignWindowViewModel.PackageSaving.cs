@@ -76,7 +76,7 @@ public partial class CampaignWindowViewModel
                 RaiseCampaignFieldsChanged();
             }
         }
-        return new(state, new(source) { PackageEdit = edit }, Current, _campaignFieldSession.Invalidate,
+        return new(state, new(source) { PackageEdit = edit }, Current, _campaignSaveCoordinator.InvalidateSession,
             Begin, Publish, _ => { }, End);
     }
 }

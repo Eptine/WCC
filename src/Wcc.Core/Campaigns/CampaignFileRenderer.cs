@@ -8,25 +8,27 @@ public static class CampaignFileRenderer
     {
         if (document is null) throw new ArgumentNullException(nameof(document));
 
-        CampaignPatcher.Apply(document.Campaign, document.CampaignEditableBlock);
+        var campaignBlock = document.CampaignEditableBlock.Clone();
+        CampaignPatcher.Apply(document.Campaign, campaignBlock);
 
         var replacements = new List<(int Start, int End, string Replacement)>
         {
             (
                 document.CampaignBlockSpan.StartIndex,
                 document.CampaignBlockSpan.EndIndexExclusive,
-                document.CampaignEditableBlock.ToRawText()
+                campaignBlock.ToRawText()
             )
         };
 
         if (document.TextDomain is not null && document.TextDomainBlockSpan is not null && document.TextDomainEditableBlock is not null)
         {
-            CampaignTextDomainPatcher.Apply(document.TextDomain, document.TextDomainEditableBlock);
+            var textDomainBlock = document.TextDomainEditableBlock.Clone();
+            CampaignTextDomainPatcher.Apply(document.TextDomain, textDomainBlock);
             replacements.Add(
                 (
                     document.TextDomainBlockSpan.StartIndex,
                     document.TextDomainBlockSpan.EndIndexExclusive,
-                    document.TextDomainEditableBlock.ToRawText()
+                    textDomainBlock.ToRawText()
                 )
             );
         }

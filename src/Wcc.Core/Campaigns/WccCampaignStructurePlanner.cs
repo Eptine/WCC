@@ -150,13 +150,24 @@ public static class WccCampaignStructurePlanner
             || !rows.Select(row => row.Define).SequenceEqual(fresh.DifficultyRows.Select(row => row.Define), StringComparer.Ordinal)
             || rows.Count(row => row.IsDefault) != 1)
             throw new InvalidOperationException("Keep the fixed difficulty count, order and symbols, and select one default.");
+        var layout = fresh.Layout!;
         rows = rows.Select((row, index) =>
         {
             if (string.IsNullOrWhiteSpace(row.Label)) throw new InvalidOperationException("Every difficulty needs a label.");
             foreach (var issue in new[] { WccCreationSourceWriter.ValidateText(row.Label),
                          WccCreationSourceWriter.ValidateText(row.Description, true), WccCreationSourceWriter.ValidateText(row.Image) })
                 if (issue is not null) throw new InvalidOperationException(issue);
-            return row.Image == fresh.DifficultyRows[index].Image ? row
+            var original = fresh.DifficultyRows[index];
+            if (row.Description != original.Description && row.Description.AsSpan().IndexOfAny('\r', '\n') >= 0)
+            {
+                // A pasted line break belongs inside the WML string. Match this
+                // card's source even when another card uses different line endings.
+                var input = NormalizeBreaks(row.Description);
+                var description = input == NormalizeBreaks(original.Description) ? original.Description :
+                    input.Replace("\n", LineEndingAt(fresh.Source.Text, layout.Difficulties[index].Start), StringComparison.Ordinal);
+                row = row with { Description = description };
+            }
+            return row.Image == original.Image ? row
                 : row with { Image = CampaignPresentationImagePolicy.Fit(row.Image, CampaignPresentationImagePurpose.DifficultyIcon) };
         }).ToArray();
         if (references.Length > 128 || references.Any(row => row is null)) throw new InvalidOperationException("The Paths table exceeds its bounded source scope.");
@@ -170,7 +181,6 @@ public static class WccCampaignStructurePlanner
             .Select(row => row.Key).ToArray();
         if (!fresh.PathRows.Where(row => retained.Contains(row.Key)).Select(row => row.Key).SequenceEqual(retained))
             throw new InvalidOperationException("Existing path references cannot be borrowed or reordered. Add a new row or change its value.");
-        var layout = fresh.Layout!;
         references = references.Select((row, index) => (Row: row, Index: index,
             Offset: row.Key is not null && layout.Paths.Single(item => item.Row.Key == row.Key).Row.Kind == row.Kind
                 ? layout.Paths.Single(item => item.Row.Key == row.Key).Range.StartOffset
@@ -206,7 +216,8 @@ public static class WccCampaignStructurePlanner
                     var contribution = field.Contributions.Single();
                     patches.Add((contribution.ValueOutputOffset, contribution.ValueOutputLength, value));
                 }
-                else if (key != "description" || after.Description.Length != 0) insert += "        " + key + "=" + value + newline;
+                else if (key != "description" || after.Description.Length != 0)
+                    insert += "        " + key + "=" + value + LineEndingAt(source.Text, node.Start);
             }
             if (insert.Length != 0) patches.Add((LineStart(source.Text, node.Close) - node.Start, 0, insert));
             var raw = source.Text[node.Start..node.End];
@@ -256,7 +267,7 @@ public static class WccCampaignStructurePlanner
         return owners[0];
     }
 
-    private static string Encode(string key, string value, string? old) => WccScenarioFieldValueCodec.EncodeLiteral(new(
+    internal static string Encode(string key, string value, string? old) => WccScenarioFieldValueCodec.EncodeLiteral(new(
         key, key, "Difficulty", ScenarioInitialFieldKind.TranslatableText,
         new(ScenarioInitialFieldDefaultKind.None, null, ""), []), value, old);
     internal static string Decode(WmlStaticScalarOwner owner, string key)
@@ -271,7 +282,7 @@ public static class WccCampaignStructurePlanner
         && field.Contributions[0].ExpansionStack.Count == 0 && field.Contributions[0].ValueMappingIsExact
         && (field.Contributions[0].CompositeAssignmentKeys.Count == 0
             || field.Contributions[0].CompositeAssignmentKeys.SequenceEqual(new[] { field.Key }, StringComparer.Ordinal))
-        && (humanText ? WccWmlPlainTextCodec.TryReadLiteral(field.ValueText, out _, out _)
+        && (humanText ? WccWmlPlainTextCodec.TryReadAuthoringLiteral(field.ValueText, out _, out _)
             : WccScenarioFieldValueCodec.IsSupportedLiteralWml(field.ValueText));
     private static string Key(WccCampaignPathKind kind, int start, int length) => $"{kind}:{start}:{length}";
     private static string Relative(string path, string prefix, string? addon)
@@ -298,6 +309,13 @@ public static class WccCampaignStructurePlanner
     private static bool Symbol(string? value) => !string.IsNullOrEmpty(value) && (value[0] == '_' || char.IsAsciiLetter(value[0]))
         && value.Skip(1).All(character => character == '_' || char.IsAsciiLetterOrDigit(character));
     private static int LineStart(string text, int offset) { while (offset > 0 && text[offset - 1] is not ('\r' or '\n')) offset--; return offset; }
+    private static string NormalizeBreaks(string text) => text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
+    internal static string LineEndingAt(string text, int offset)
+    {
+        var end = text.IndexOfAny(['\r', '\n'], offset);
+        if (end < 0 || text[end] == '\n') return "\n";
+        return end + 1 < text.Length && text[end + 1] == '\n' ? "\r\n" : "\r";
+    }
     private static IReadOnlyList<WccCampaignStructureNode> Nodes(string masked)
     {
         var roots = new List<WccCampaignStructureNode>(); var stack = new Stack<WccCampaignStructureNode>();

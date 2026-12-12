@@ -1,3 +1,4 @@
+using Wcc.Core.Instrumentation;
 using Wcc.Core.Library;
 using Wcc.Core.Wml;
 
@@ -76,6 +77,7 @@ public static partial class WccCampaignScenarioCatalog
     public static WccCampaignScenarioNavigationProjection ProjectNavigation(WccStaticSourceCaptureResult capture,
         WccCampaignEntry entry, CancellationToken cancellationToken = default)
     {
+        using var navigation = WccResolverPerformance.Measure("campaign.scenario-navigation.unselected");
         ArgumentNullException.ThrowIfNull(capture); ArgumentNullException.ThrowIfNull(entry);
         var contexts = new List<WccCampaignScenarioNavigationContext>();
         var diagnostics = new List<string>();
@@ -121,7 +123,10 @@ public static partial class WccCampaignScenarioCatalog
         ArgumentNullException.ThrowIfNull(catalog);
         return DetachNavigation(catalog.Entry,
             catalog.Contexts.Select(context => new WccCampaignScenarioNavigationContext(context.Context,
-                context.IsComplete, context.Diagnostics)), catalog.Scenarios, catalog.Diagnostics, catalog.IsComplete);
+                context.IsComplete, context.Diagnostics)), catalog.Scenarios, catalog.Diagnostics, catalog.IsComplete,
+            allowUnresolvedScenarioSource: catalog.HasCompleteMembershipInventory && !catalog.HasOutputLimitFailure,
+            locallyReadable: catalog.Contexts.Where(context => context.Projection.HasOnlyLocalInvocationFailures)
+                .Select(context => context.Context).ToHashSet());
     }
 
     /// <summary>Detaches read-only inspection membership without upgrading it to ordinary evaluation.</summary>
@@ -135,20 +140,38 @@ public static partial class WccCampaignScenarioCatalog
 
     private static WccCampaignScenarioNavigationProjection DetachNavigation(WccCampaignEntry entry,
         IEnumerable<WccCampaignScenarioNavigationContext> contextResults,
-        IEnumerable<WccCampaignScenarioMembership> memberships, IReadOnlyList<string> diagnostics, bool inventoryComplete)
+        IEnumerable<WccCampaignScenarioMembership> memberships, IReadOnlyList<string> diagnostics, bool inventoryComplete,
+        bool allowUnresolvedScenarioSource = false, IReadOnlySet<WmlEvaluationContext>? locallyReadable = null)
     {
+        using var detach = WccResolverPerformance.Measure("campaign.scenario-display.detach-navigation");
         var contexts = contextResults.ToArray();
         var completeContexts = contexts.Where(context => context.IsComplete).Select(context => context.Context).ToHashSet();
         var scenarios = new List<WccCampaignScenarioNavigationMembership>();
+        var reusedRows = 0;
         foreach (var membership in memberships)
         {
-            var occurrences = membership.Owners.Where(occurrence => completeContexts.Contains(occurrence.Context)).ToArray();
+            var occurrences = membership.Owners.Where(occurrence => completeContexts.Contains(occurrence.Context) ||
+                (locallyReadable?.Contains(occurrence.Context) == true && occurrence.Owner.StructureKnown &&
+                    membership.DisplayScenarioSpan is not null) ||
+                allowUnresolvedScenarioSource && CanInspectUnresolvedScenarioSource(occurrence, membership.DisplayScenarioSpan)).ToArray();
             if (occurrences.Length == 0) continue;
             var first = occurrences[0];
+            // When the first occurrence remains eligible, keep the membership label
+            // and physical span, including a label recovered from a healthy difficulty.
+            if (ReferenceEquals(first, membership.Owners[0]))
+            {
+                var span = membership.DisplayScenarioSpan;
+                scenarios.Add(new(membership.Identity, membership.ScenarioId, membership.Name,
+                    membership.OwnerSource?.Path, membership.OwnerSource?.ContentHash,
+                    span?.StartIndex, span?.EndIndexExclusive, occurrences.Select(occurrence => occurrence.Context)));
+                reusedRows++;
+                continue;
+            }
             var row = DetachNavigationRow(membership.Identity, first.Owner, first.Evaluation);
             row.Contexts.AddRange(occurrences.Select(occurrence => occurrence.Context));
             scenarios.Add(row.Freeze());
         }
+        WccResolverPerformance.Count("campaign.scenario-display.detached-membership-rows", reusedRows);
         return new(entry, contexts, scenarios, diagnostics, inventoryComplete);
     }
 
@@ -159,22 +182,27 @@ public static partial class WccCampaignScenarioCatalog
     {
         var undefined = plan.Difficulties.Select(item => item.Define).Concat(["EDITOR", "MULTIPLAYER"])
             .Where(symbol => !context.DefinedSymbols.Contains(symbol)).ToArray();
-        var inspection = new WmlStaticEvaluator().InspectScenarios(new(root, context,
-            new[] { environment.DefinitionsSource }.Concat(capture.PreludeSources).ToArray(), undefined,
-            true, capture.IncludeResolver, WmlStaticEvaluationLimits.Campaign), cancellationToken);
+        WmlScenarioInspectionResult inspection;
+        using (WccResolverPerformance.Measure("campaign.scenario-navigation.inspection"))
+            inspection = new WmlStaticEvaluator().InspectScenarios(new(root, context,
+                new[] { environment.DefinitionsSource }.Concat(capture.PreludeSources).ToArray(), undefined,
+                true, capture.IncludeResolver, WmlStaticEvaluationLimits.Campaign), cancellationToken);
+        using var detach = WccResolverPerformance.Measure("campaign.scenario-navigation.rows");
         var details = new WccCampaignScenarioInspectionContext(context, inspection);
         var result = new WccCampaignScenarioNavigationContext(context, details.IsComplete, details.Diagnostics);
         var rows = new List<NavigationRow>();
-        if (!result.IsComplete) return (result, rows, true);
+        if (!result.IsComplete && !inspection.HasLocallyReadableFields) return (result, rows, true);
         var ordinals = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (var owner in inspection.Projection.Owners.Where(owner => owner.TagName == "scenario" && owner.Parent is null))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (rows.Count == MaximumScenarios) return (result, rows, false);
             var physical = WccCampaignCapturedOwner.Key(owner);
             var ordinal = ordinals.GetValueOrDefault(physical); ordinals[physical] = ordinal + 1;
             var identity = WccContentHash.ComputeText(entry.Identity + "\u001f" + physical + "\u001f" + ordinal);
-            rows.Add(DetachNavigationRow(identity, owner, inspection.Evaluation));
+            var row = DetachNavigationRow(identity, owner, inspection.Evaluation);
+            if (!result.IsComplete && (!owner.StructureKnown || !row.HasDisplaySpan)) continue;
+            if (rows.Count == MaximumScenarios) return (result, rows, false);
+            rows.Add(row);
         }
         return (result, rows, true);
     }
@@ -194,6 +222,7 @@ public static partial class WccCampaignScenarioCatalog
         string? sourceContentHash, int? start, int? end)
     {
         public string Identity { get; } = identity;
+        public bool HasDisplaySpan => start.HasValue && end.HasValue;
         public List<WmlEvaluationContext> Contexts { get; } = [];
         public WccCampaignScenarioNavigationMembership Freeze() =>
             new(Identity, id, name, sourcePath, sourceContentHash, start, end, Contexts);

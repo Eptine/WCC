@@ -27,7 +27,12 @@ public sealed class WccLibraryRefreshResult
 public sealed record WccPackageRefreshRequest(
     WccPackageRevisionId PackageRevisionId,
     string PackageRoot,
-    string? ProgressLabel = null);
+    string? ProgressLabel = null)
+{
+    /// <summary>Optional exact prior head for source-local raw-analysis rebinding.
+    /// New-head files still receive ordinary discovery and fresh content hashes.</summary>
+    public WccPackageRevisionId? ReuseRawAnalysisFromRevisionId { get; init; }
+}
 
 /// <summary>
 /// Application-facing orchestration boundary. It loads persisted analysis shards in parallel,
@@ -66,6 +71,54 @@ public sealed class WccLibraryCoordinator
         return await BuildSnapshotAsync(manifest, progress, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>Open the recorded WCC Library head without discovering external installations.
+    /// A known managed write reindexes that package against the complete stored manifest.
+    /// The scoped manifest is for displaying the result only.</summary>
+    public async Task<WccLibrarySnapshot?> LoadStoredManagedLibraryAsync(string libraryRoot, CancellationToken cancellationToken = default,
+        bool refreshAfterManagedWrite = false)
+    {
+        var stored = await _store.LoadManifestAsync(cancellationToken).ConfigureAwait(false);
+        var root = WccPackagePlanEditor.NormalizeLocation(libraryRoot);
+        var owned = stored.Packages.Where(package => package.SourceKind == WccPackageSourceKinds.WccManagedLibrary &&
+            package.StorageMode == WccPackageStorageMode.ManagedSnapshot && package.IsAvailable &&
+            WccPackagePlanEditor.LocationsEqual(package.SourceLocation, root)).ToArray();
+        if (owned.Length != 1 || owned[0].CurrentRevisionId is not { } head) return null;
+        var revision = stored.PackageRevisions.SingleOrDefault(row => row.Id == head && row.PackageId == owned[0].Id);
+        if (revision is null) return null;
+        if (refreshAfterManagedWrite)
+        {
+            // Plan this one package against the complete on-disk manifest. Its actual
+            // dependency revision IDs remain authoritative while the game is offline.
+            var package = owned[0];
+            var plan = new WccPackagePlanEditor(stored);
+            var selected = await Task.Run(() => plan.Upsert(package.Name, package.SourceKind, package.ContentKind, package.StorageMode,
+                root, package.ParentPackageId, revision.DependencyRevisionIds, preferredPackageId: package.Id,
+                sourceIdentifier: package.SourceIdentifier), cancellationToken).ConfigureAwait(false);
+            var indexed = await _packageIndexer.IndexAsync(plan.BuildManifest(), selected.Revision.Id, root, progress: null,
+                cancellationToken: cancellationToken, requireComplete: true).ConfigureAwait(false);
+            stored = indexed.Manifest;
+            owned[0] = selected.Package;
+            head = selected.Revision.Id;
+            revision = stored.PackageRevisions.Single(row => row.Id == head);
+        }
+        var files = stored.SourceFiles.Where(file => file.PackageRevisionId == head &&
+            file.StoragePath is not null && File.Exists(file.StoragePath) && IsRecordedManagedSource(file)).ToList();
+        var view = new WccLibraryManifest
+        {
+            FormatVersion = stored.FormatVersion, UpdatedAtUtc = stored.UpdatedAtUtc,
+            Packages = [owned[0]], PackageRevisions = [revision], SourceFiles = files
+        };
+        return await BuildSnapshotAsync(view, null, cancellationToken, rebuildMissingManagedAnalysis: true).ConfigureAwait(false);
+
+        bool IsRecordedManagedSource(WccSourceFileRecord file)
+        {
+            var relative = Path.GetRelativePath(root, file.StoragePath!);
+            return !Path.IsPathRooted(relative) && relative != ".." &&
+                !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) &&
+                WccPackagePlanEditor.PathComparer.Equals(relative.Replace('\\', '/'), file.RelativePath.Replace('\\', '/'));
+        }
+    }
+
     public async Task<WccLibraryRefreshResult> RefreshPackageAsync(
         WccPackageRevisionId packageRevisionId,
         string packageRoot,
@@ -83,11 +136,34 @@ public sealed class WccLibraryCoordinator
     /// campaign packages: consumers never observe a half-refreshed library and the complete
     /// snapshot is not rebuilt once per package.
     /// </summary>
-    public async Task<WccLibraryRefreshResult> RefreshPackagesAsync(
+    public Task<WccLibraryRefreshResult> RefreshPackagesAsync(
         IReadOnlyList<WccPackageRefreshRequest> requests,
         IProgress<WccLibraryProgress>? progress = null,
         CancellationToken cancellationToken = default,
         IEnumerable<WccDiagnosticRecord>? initialDiagnostics = null)
+        => RefreshPackagesCoreAsync(requests, progress, cancellationToken, initialDiagnostics, null);
+
+    /// <summary>Publishes a known local update while preserving unchanged raw inputs
+    /// from the supplied snapshot. This is not external cache/source rediscovery;
+    /// requested package indexing and complete reference resolution still run.</summary>
+    public Task<WccLibraryRefreshResult> RefreshPackagesFromSnapshotAsync(
+        WccLibrarySnapshot publishedSnapshot,
+        IReadOnlyList<WccPackageRefreshRequest> requests,
+        IProgress<WccLibraryProgress>? progress = null,
+        CancellationToken cancellationToken = default,
+        IEnumerable<WccDiagnosticRecord>? initialDiagnostics = null)
+    {
+        ArgumentNullException.ThrowIfNull(publishedSnapshot);
+        return RefreshPackagesCoreAsync(requests, progress, cancellationToken, initialDiagnostics,
+            publishedSnapshot.PublishedAnalysisInputs is { } inputs && inputs.BelongsTo(_store) ? publishedSnapshot : null);
+    }
+
+    private async Task<WccLibraryRefreshResult> RefreshPackagesCoreAsync(
+        IReadOnlyList<WccPackageRefreshRequest> requests,
+        IProgress<WccLibraryProgress>? progress,
+        CancellationToken cancellationToken,
+        IEnumerable<WccDiagnosticRecord>? initialDiagnostics,
+        WccLibrarySnapshot? published)
     {
         if (requests is null) throw new ArgumentNullException(nameof(requests));
         if (requests.Count == 0)
@@ -120,7 +196,9 @@ public sealed class WccLibraryCoordinator
                         value.TotalFiles,
                         FormatCurrentItem(request.ProgressLabel, value.CurrentRelativePath))));
 
-            var packageResult = await _packageIndexer
+            var indexer = request.ReuseRawAnalysisFromRevisionId is { } prior
+                ? _packageIndexer.WithRawAnalysisReuseFrom(prior) : _packageIndexer;
+            var packageResult = await indexer
                 .IndexAsync(
                     manifest,
                     request.PackageRevisionId,
@@ -146,7 +224,9 @@ public sealed class WccLibraryCoordinator
                 progress,
                 cancellationToken,
                 refreshDiagnostics,
-                refreshedAnalyses.Values)
+                refreshedAnalyses.Values,
+                published,
+                requests)
             .ConfigureAwait(false);
 
         return new WccLibraryRefreshResult
@@ -163,10 +243,18 @@ public sealed class WccLibraryCoordinator
         IProgress<WccLibraryProgress>? progress,
         CancellationToken cancellationToken,
         IEnumerable<WccDiagnosticRecord>? initialDiagnostics = null,
-        IEnumerable<WccFileAnalysis>? preloadedAnalyses = null)
+        IEnumerable<WccFileAnalysis>? preloadedAnalyses = null,
+        WccLibrarySnapshot? published = null,
+        IReadOnlyList<WccPackageRefreshRequest>? requests = null,
+        bool rebuildMissingManagedAnalysis = false)
     {
         var analyses = new ConcurrentBag<WccFileAnalysis>();
         var diagnostics = new ConcurrentBag<WccDiagnosticRecord>();
+        var obsolete = new ConcurrentDictionary<WccSourceFileId, WccDiagnosticRecord>();
+        var historical = published?.ObsoleteFileAnalyses.Count > 0 && requests is not null
+            ? HistoricalRevisions(manifest, requests) : null;
+        var unrequestedHistory = new Lazy<Dictionary<WccPackageRevisionId, WccPackageStorageMode>>(
+            () => historical ?? HistoricalRevisions(manifest, requests ?? []));
         var preloadedSourceFileIds = new HashSet<WccSourceFileId>();
 
         if (initialDiagnostics is not null)
@@ -198,9 +286,28 @@ public sealed class WccLibraryCoordinator
         {
             try
             {
-                var analysis = await _store
+                // A normal discovery still reads every shard. A known local edit keeps a
+                // previously observed format warning for an unchanged historical source.
+                WccDiagnosticRecord? priorWarning = null;
+                if (historical is not null && historical.TryGetValue(sourceFile.PackageRevisionId, out var storage))
+                {
+                    priorWarning = published!.FindObsoleteAnalysisWarning(sourceFile);
+                    if (priorWarning is not null && storage == WccPackageStorageMode.ExternalReadOnly)
+                    {
+                        obsolete[sourceFile.Id] = priorWarning;
+                        diagnostics.Add(priorWarning);
+                        return;
+                    }
+                }
+                var cached = priorWarning is null ? published?.PublishedAnalysisInputs?.TryRead(sourceFile) : null;
+                var analysis = cached ?? await _store
                     .LoadFileAnalysisAsync(sourceFile.Id, token)
                     .ConfigureAwait(false);
+                // A pinned dependency or an explicitly opened old revision is active.
+                // Leave other historical records in place without rereading their packages.
+                if (analysis?.FormatVersion != WccLibraryFormat.CurrentFileAnalysisVersion && _store is JsonWccLibraryStore disk &&
+                    !unrequestedHistory.Value.ContainsKey(sourceFile.PackageRevisionId))
+                    analysis = await WccLibraryAnalysisUpgrade.TryUpgradeAsync(disk, sourceFile, analysis, token, rebuildMissingManagedAnalysis).ConfigureAwait(false);
 
                 if (analysis is null)
                 {
@@ -211,6 +318,19 @@ public sealed class WccLibraryCoordinator
                         Severity = WccDiagnosticSeverity.Warning,
                         SourceFileId = sourceFile.Id
                     });
+                }
+                else if (analysis.FormatVersion is > 0 and < WccLibraryFormat.CurrentFileAnalysisVersion &&
+                    analysis.SourceFileId == sourceFile.Id && analysis.ContentHash == sourceFile.ContentHash)
+                {
+                    // The snapshot drops these entities and references on a version mismatch.
+                    // Keep the diagnostic as soon as the store has verified the shard.
+                    var observed = WccLibrarySnapshotBuilder.UnsupportedFileAnalysis(sourceFile, analysis.FormatVersion);
+                    // WCC-owned history is always read from its store. The same verified
+                    // old format and source hash produce the same warning. A second scan of
+                    // current heads cannot repair that historical revision.
+                    if (priorWarning?.Message == observed.Message) observed = priorWarning;
+                    obsolete[sourceFile.Id] = observed;
+                    diagnostics.Add(observed);
                 }
                 else
                 {
@@ -246,7 +366,17 @@ public sealed class WccLibraryCoordinator
             CurrentItem: null));
 
         var snapshot = await Task.Run(
-                () => WccLibrarySnapshotBuilder.Build(manifest, analyses, diagnostics),
+                () =>
+                {
+                    // Copy BEFORE reference resolution; the public snapshot never
+                    // becomes a substitute for the original raw analysis records.
+                    var inputs = WccPublishedAnalysisCache.Create(manifest, analyses, cancellationToken);
+                    inputs.BindToStore(_store);
+                    var built = WccLibrarySnapshotBuilder.Build(manifest, analyses, diagnostics);
+                    built.PublishedAnalysisInputs = inputs;
+                    built.ObsoleteFileAnalyses = obsolete;
+                    return built;
+                },
                 cancellationToken)
             .ConfigureAwait(false);
         progress?.Report(new WccLibraryProgress(
@@ -255,6 +385,35 @@ public sealed class WccLibraryCoordinator
             1,
             CurrentItem: null));
         return snapshot;
+    }
+
+    private static Dictionary<WccPackageRevisionId, WccPackageStorageMode> HistoricalRevisions(WccLibraryManifest manifest,
+        IReadOnlyList<WccPackageRefreshRequest> requests)
+    {
+        var packages = manifest.Packages.ToLookup(package => package.Id);
+        var historical = new Dictionary<WccPackageRevisionId, WccPackageStorageMode>();
+        var dependencies = manifest.PackageRevisions.ToLookup(revision => revision.Id);
+        foreach (var group in dependencies)
+        {
+            if (group.Count() != 1) continue;
+            var owners = packages[group.First().PackageId];
+            if (owners.Count() == 1 && owners.First().CurrentRevisionId.HasValue)
+                historical.Add(group.Key, owners.First().StorageMode);
+        }
+        var pending = new Stack<WccPackageRevisionId>(manifest.Packages.Where(package => package.CurrentRevisionId.HasValue)
+            .Select(package => package.CurrentRevisionId!.Value).Concat(requests.Select(request => request.PackageRevisionId)));
+        // A headless package may be selected by a fallback or an exact pin.
+        var withoutHead = manifest.Packages.Where(package => !package.CurrentRevisionId.HasValue).Select(package => package.Id).ToHashSet();
+        foreach (var revision in manifest.PackageRevisions.Where(row => withoutHead.Contains(row.PackageId))) pending.Push(revision.Id);
+        var visited = new HashSet<WccPackageRevisionId>();
+        while (pending.TryPop(out var id))
+        {
+            if (!visited.Add(id)) continue;
+            historical.Remove(id);
+            foreach (var revision in dependencies[id])
+                foreach (var dependency in revision.DependencyRevisionIds) pending.Push(dependency);
+        }
+        return historical;
     }
 
     /// <summary>

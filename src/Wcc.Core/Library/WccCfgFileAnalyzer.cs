@@ -178,7 +178,7 @@ public sealed class WccCfgFileAnalyzer
                     scenario.NextScenario);
             }
 
-            foreach (var side in scenario.Sides)
+            foreach (var side in GetSideUnitReferences(document))
             {
                 context.AddSymbolReference(entity.Id, WccReferenceTypes.UnitType, side.Type);
                 foreach (var recruitId in ParseLiteralUnitIds(side.Recruit))
@@ -187,6 +187,28 @@ public sealed class WccCfgFileAnalyzer
 
             foreach (var assetReference in document.AssetReferences)
                 context.AddAssetReference(entity.Id, assetReference);
+        }
+    }
+
+    private static IEnumerable<(int Line, string? Type, string? Recruit)> GetSideUnitReferences(ScenarioDocument document)
+    {
+        var sides = document.SideDocuments.Select(side => (Line: side.Span.StartLineIndex, side.Side.Type, side.Side.Recruit));
+        if (!document.BlockSpan.RawText.Contains("[+side]", StringComparison.OrdinalIgnoreCase))
+            return sides;
+
+        // Reference ordinals follow authored order, including an amendment before the first declaration.
+        return sides.Concat(ReadAmendments()).OrderBy(side => side.Line);
+
+        IEnumerable<(int Line, string? Type, string? Recruit)> ReadAmendments()
+        {
+            foreach (var node in ScenarioSideEditor.FindSideNodes(document.EditableBlock))
+            {
+                if (!node.HasClosingTag || !WmlInlineCommentSplitter.Split(node.SourceLines[node.StartLine]).Value
+                        .Equals("[+side]", StringComparison.OrdinalIgnoreCase)) continue;
+                var block = WmlEditableBlockParser.Parse(new WmlBlock("+side", node.RawText), ScenarioSideSchema.KnownKeys);
+                var fields = WmlTopLevelFieldAnalyzer.AnalyzeMany(block, ["type", "recruit"]);
+                yield return (node.StartLine, fields["type"].PlainValue, fields["recruit"].PlainValue);
+            }
         }
     }
 

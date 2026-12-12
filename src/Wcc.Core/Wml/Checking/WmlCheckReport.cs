@@ -12,11 +12,49 @@ public sealed record WmlCheckSource(string Path, string Text);
 /// <summary>One-based display coordinates and exact UTF-16 offsets into the reported input.</summary>
 public sealed record WmlCheckLocation(string Path, int Line, int Column, int StartOffset, int Length);
 
+public sealed record WmlCheckDiagnosticContexts(IReadOnlyList<string> Labels, IReadOnlyList<string> DifficultyDefines)
+{
+    public IReadOnlyList<string> CampaignIds { get; init; } = [];
+
+    internal static WmlCheckDiagnosticContexts From(IEnumerable<WmlCheckCampaignEvaluation> evaluations)
+    {
+        var observed = evaluations.Distinct().ToArray();
+        return new(Array.AsReadOnly(observed.Select(item => item.Label).Distinct(StringComparer.Ordinal)
+                .Order(StringComparer.Ordinal).ToArray()),
+            observed.Any(item => item.Context.DifficultyDefine is null) ? [] :
+                Array.AsReadOnly(observed.Select(item => item.Context.DifficultyDefine!).Distinct(StringComparer.Ordinal)
+                    .Order(StringComparer.Ordinal).ToArray()))
+        {
+            CampaignIds = observed.Any(item => item.CampaignIds.Count == 0) ? [] :
+                Array.AsReadOnly(observed.SelectMany(item => item.CampaignIds).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray())
+        };
+    }
+}
+
 public sealed record WmlCheckDiagnostic(string Code, WmlCheckModuleId Module,
     WmlCheckSeverity Severity, WmlCheckConfidence Confidence, WmlCheckLocation Location,
     string Message, string Details)
 {
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? SuggestedAction { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? MissingMacroName { get; init; }
     public IReadOnlyList<WmlCheckLocation> RelatedLocations { get; init; } = [];
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<WmlFormattingChange>? SuggestedWhitespaceChanges { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public WmlCheckDiagnosticContexts? AffectedContexts { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public IReadOnlyList<string> ContextLabels => AffectedContexts?.Labels ?? [];
+    [System.Text.Json.Serialization.JsonIgnore]
+    public IReadOnlyList<string> DifficultyDefines => AffectedContexts?.DifficultyDefines ?? [];
+    [System.Text.Json.Serialization.JsonIgnore]
+    public IReadOnlyList<string> CampaignIds => AffectedContexts?.CampaignIds ?? [];
+    /// <summary>Reached definition-environment failure; prioritizes its actionable source over dependent symptoms.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool IsContextRootCause { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public int? EvaluationOrder { get; init; }
 }
 
 /// <summary>Captured declaration evidence. EvidenceKind distinguishes a lexical candidate from an observed ordered binding; neither establishes game validity.</summary>
@@ -38,7 +76,7 @@ public sealed record WmlCheckReport(IReadOnlyList<WmlCheckSource> Sources,
             ? " Structure checks include bounded malformed assignment names in authored literal tag bodies; arbitrary custom-key semantics are not validated. Unmatched tags in macro definitions are fragment context notices unless captured expanded pairs explain them. Translation hints are metadata."
             : "") +
         (Modules.Contains(WmlCheckModuleId.References) && CampaignContext is not null
-            ? " References: active macro argument counts and optional-name binding, captured unit/recruit/advancement/base types, race and movement definitions, and campaign first/next scenario links. Captured failures that block WCC reading are errors; confidence still distinguishes contextual limitations from proven source facts. Missing literal names require a complete captured registry for that domain. Adjacent literal guards and finite value choices are observed conservatively; inheritance, stored/array types, runtime links and unvisited files remain unvalidated."
+            ? " References include active macro argument counts and optional-name binding, captured unit/recruit/advancement/base types, race and movement definitions, and campaign first/next scenario links. Explicit unit genders are checked against the active type and its resolved base chain. Macro invocation findings distinguish preprocessor errors, ignored overrides and limits of the captured environment. Missing literal names require a complete captured registry for that domain. Adjacent literal guards and finite value choices are observed conservatively. Stored/array types, runtime links and unvisited files remain unvalidated."
             : "") +
         (Modules.Contains(WmlCheckModuleId.Resources)
             ? " Resources: recognized literal music, sound, image/animation, map and Lua-file references from captured expanded uses. WML quoting/concatenation, captured Core/binary/data/installation paths and PNG/JPG-to-WebP fallback are supported. Unused definitions, dynamic/unsupported paths, lookup precedence, Lua execution, asset decoding, game validity and edit safety remain unvalidated."
@@ -127,16 +165,17 @@ public interface IWmlCheckEvidenceModule : IWmlCheckModule
 
 public sealed class WmlCheckService
 {
-    private readonly IReadOnlyList<IWmlCheckModule> _modules;
+    private readonly IReadOnlyList<IWmlCheckModule>? _modules;
     private readonly WmlCheckReferenceContext? _referenceContext;
+    private readonly WmlCampaignCheckCache.Run? _cache;
 
     public WmlCheckService(IEnumerable<IWmlCheckModule>? modules = null,
-        WmlCheckReferenceContext? referenceContext = null)
+        WmlCheckReferenceContext? referenceContext = null, WmlCampaignCheckCache.Run? cache = null)
     {
         _referenceContext = referenceContext;
-        _modules = (modules ?? [new WmlStructureCheckModule(referenceContext), new WmlReferenceCheckModule(referenceContext),
-            new WmlFormattingCheckModule(), new WmlMusicResourceCheckModule(referenceContext)]).ToArray();
-        if (_modules.Select(module => module.Id).Distinct().Count() != _modules.Count)
+        _cache = cache;
+        _modules = modules?.ToArray();
+        if (_modules is not null && _modules.Select(module => module.Id).Distinct().Count() != _modules.Count)
             throw new ArgumentException("Each check module must have a unique identifier.", nameof(modules));
     }
 
@@ -147,17 +186,39 @@ public sealed class WmlCheckService
         ArgumentNullException.ThrowIfNull(selectedModules);
         cancellationToken.ThrowIfCancellationRequested();
         var selected = selectedModules.Distinct().ToArray();
-        if (selected.Any(id => !_modules.Any(module => module.Id == id)))
+        // References observes the evaluated owners first. Resources consumes the same
+        // projections, then releases each one. Neither reports nor the persistent cache
+        // retain these temporary owner graphs after the check.
+        var projections = new Dictionary<WmlStaticEvaluationResult, WmlStaticScalarProjection>();
+        WmlStaticScalarProjection Project(WmlStaticEvaluationResult evaluation, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (!projections.TryGetValue(evaluation, out var projection))
+                projections.Add(evaluation, projection = WmlStaticScalarProjection.Create(evaluation, token));
+            return projection;
+        }
+        WmlStaticScalarProjection Consume(WmlStaticEvaluationResult evaluation, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            return projections.Remove(evaluation, out var projection) ? projection : WmlStaticScalarProjection.Create(evaluation, token);
+        }
+        var available = _modules ?? [new WmlStructureCheckModule(_referenceContext),
+            new WmlReferenceCheckModule(_referenceContext, _cache, Project), new WmlFormattingCheckModule(),
+            new WmlMusicResourceCheckModule(_referenceContext, Consume)];
+        if (selected.Any(id => !available.Any(module => module.Id == id)))
             throw new ArgumentException("The requested check module is unavailable.", nameof(selectedModules));
         var timer = Stopwatch.StartNew();
         var captured = sources.ToArray();
-        var documents = captured.Select(source => new WmlCheckDocument(source, cancellationToken)).ToArray();
+        var documents = captured.Select(source => _cache?.Document(source, cancellationToken) ??
+            new WmlCheckDocument(source, cancellationToken)).ToArray();
         var diagnostics = new List<WmlCheckDiagnostic>();
         var resolutions = new List<WmlCheckMacroResolution>();
-        foreach (var module in _modules.Where(module => selected.Contains(module.Id)))
+        foreach (var module in available.Where(module => selected.Contains(module.Id)))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (module is IWmlCheckEvidenceModule evidence)
+            if (_cache is not null && module is WmlFormattingCheckModule formatting)
+                foreach (var document in documents) _cache.CheckFormatting(formatting, document, diagnostics, cancellationToken);
+            else if (module is IWmlCheckEvidenceModule evidence)
                 evidence.Check(documents, diagnostics, resolutions, cancellationToken);
             else module.Check(documents, diagnostics, cancellationToken);
         }

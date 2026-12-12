@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using Wcc.Core.Scenarios;
 
 namespace Wcc.Core.References;
 
@@ -6,6 +7,8 @@ public sealed record WccPackageMusicImportResult(string? WmlPath, string? Destin
     bool Copied = false)
 {
     public bool IsSuccess => Problem is null && WmlPath is not null;
+    public string? ImportedSha256 { get; init; }
+    public WccCommittedSourceChangeSet? CommittedChanges { get; init; }
 }
 
 /// <summary>Copies selected music into a writable package without overwriting existing assets.</summary>
@@ -17,7 +20,11 @@ public static class WccPackageMusicImporter
         "*.mid", "*.midi", "*.mod", "*.s3m", "*.xm", "*.it", "*.voc", "*.aac", "*.m4a"
     });
 
-    public static WccPackageMusicImportResult Import(string packageRoot, string sourcePath)
+    public static WccPackageMusicImportResult Import(string packageRoot, string sourcePath) =>
+        new WccProjectSourceEditCoordinator().ImportProjectMusicAsync(packageRoot, sourcePath, static () => true)
+            .GetAwaiter().GetResult();
+
+    internal static WccPackageMusicImportResult Plan(string packageRoot, string sourcePath, bool soundEffect = false)
     {
         if (string.IsNullOrWhiteSpace(packageRoot) || string.IsNullOrWhiteSpace(sourcePath))
             return new(null, null, "Choose a music file and a writable campaign folder.");
@@ -36,13 +43,12 @@ public static class WccPackageMusicImporter
             if (name.IndexOfAny(['{', '}', '$', '\r', '\n']) >= 0)
                 return new(null, null, "The music filename contains WML expression characters.");
 
-            var musicRoot = Path.Combine(root, "music");
+            var musicRoot = Path.Combine(root, soundEffect ? "sounds" : "music");
             var physicalRoot = ResolveDirectory(root);
             if (!IsInside(physicalRoot, ResolveDirectory(musicRoot)))
                 return new(null, null, "The campaign music folder points outside its writable folder.");
             if (IsInside(musicRoot, source) && IsInside(physicalRoot, ResolveFile(source)))
                 return Success(musicRoot, source, false);
-            Directory.CreateDirectory(musicRoot);
             var stem = Path.GetFileNameWithoutExtension(name);
             for (var suffix = 1; ; suffix++)
             {
@@ -54,15 +60,7 @@ public static class WccPackageMusicImporter
                     if (SameBytes(source, destination)) return Success(musicRoot, destination, false);
                     continue;
                 }
-                var temporary = Path.Combine(musicRoot, ".wcc-music-" + Guid.NewGuid().ToString("N") + ".tmp");
-                try
-                {
-                    File.Copy(source, temporary, overwrite: false);
-                    try { File.Move(temporary, destination, overwrite: false); }
-                    catch (IOException) when (File.Exists(destination)) { continue; }
-                    return Success(musicRoot, destination, true);
-                }
-                finally { if (File.Exists(temporary)) File.Delete(temporary); }
+                return Success(musicRoot, destination, true);
             }
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or

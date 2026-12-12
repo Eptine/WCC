@@ -1,0 +1,108 @@
+<UserControl xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="using:Wcc.App.Views.Controls" xmlns:vm="using:Wcc.App.ViewModels"
+             x:Class="Wcc.App.Views.Controls.AnimationTimelineView" x:CompileBindings="False" DragDrop.AllowDrop="True">
+  <UserControl.Styles>
+    <Style Selector="TextBlock.soundTrack"><Setter Property="Foreground" Value="#ECC691"/></Style>
+    <Style Selector=":is(Button).timeline"><Setter Property="MinWidth" Value="28"/><Setter Property="Height" Value="26"/><Setter Property="Padding" Value="4,2"/></Style>
+    <Style Selector=":is(Button).timeline Image"><Setter Property="Width" Value="19"/><Setter Property="Height" Value="19"/></Style>
+    <Style Selector=":is(Button).transport"><Setter Property="Width" Value="36"/><Setter Property="Height" Value="36"/><Setter Property="HorizontalContentAlignment" Value="Center"/><Setter Property="VerticalContentAlignment" Value="Center"/></Style>
+    <Style Selector=":is(Button).transport Image"><Setter Property="Width" Value="24"/><Setter Property="Height" Value="24"/></Style>
+    <Style Selector="Button.modeActive"><Setter Property="BorderBrush" Value="#D9BF85"/><Setter Property="BorderThickness" Value="2"/></Style>
+    <Style Selector="ToggleButton.timeline:checked"><Setter Property="BorderBrush" Value="#D9BF85"/><Setter Property="BorderThickness" Value="2"/></Style>
+    <Style Selector="Border.trackRow"><Setter Property="Background" Value="#222833"/></Style>
+    <Style Selector="Border.trackRow.child"><Setter Property="Background" Value="#242B35"/></Style>
+    <Style Selector="Border.trackRow.child.active"><Setter Property="Background" Value="#25473F"/></Style>
+    <Style Selector="Button.caseLabel"><Setter Property="Background" Value="Transparent"/><Setter Property="BorderThickness" Value="0"/><Setter Property="Padding" Value="4,0"/><Setter Property="HorizontalContentAlignment" Value="Stretch"/></Style>
+  </UserControl.Styles>
+  <DockPanel>
+    <ScrollBar x:Name="TimeScrollBar" DockPanel.Dock="Bottom" Margin="217,0,0,0" Orientation="Horizontal" AllowAutoHide="False"
+               IsVisible="False" AutomationProperties.Name="Timeline time range"
+               ToolTip.Tip="Scroll through time · Alt + wheel. Ctrl + wheel zooms at the pointer."/>
+  <Grid ColumnDefinitions="216,*" RowDefinitions="Auto,Auto,*" RowSpacing="0" ColumnSpacing="1" ClipToBounds="True">
+    <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="4" Margin="4,0">
+      <TextBlock Text="Tracks" FontWeight="SemiBold" VerticalAlignment="Center"/>
+      <Button Grid.Column="1" Classes="timeline" Content="+" IsEnabled="{Binding CanEdit}" Click="AddTrackClicked" ToolTip.Tip="Add an empty track"/>
+      <Button Grid.Column="2" Classes="timeline" Content="++" IsEnabled="{Binding CanEdit}" Click="ImportTrackClicked" ToolTip.Tip="Add a track from a file or series"/>
+    </Grid>
+    <Grid Grid.Column="1" ColumnDefinitions="*,Auto" Margin="4,1">
+      <StackPanel Orientation="Horizontal" Spacing="4">
+        <Button Classes="timeline transport" controls:WccButtonIcon.IsCompact="False" x:Name="Restart" Click="RestartClicked" ToolTip.Tip="Restart animation" AutomationProperties.Name="Restart"><Image Source="/Assets/Wcc/Icons/AnimationEditor/play_startover.png"/></Button>
+        <Button Classes="timeline transport" controls:WccButtonIcon.IsCompact="False" Content="Previous" controls:WccButtonIcon.Action="Previous" controls:WccButtonIcon.ShowLabel="False" Click="PreviousClicked" ToolTip.Tip="Previous frame"/>
+        <Button Classes="timeline transport" controls:WccButtonIcon.IsCompact="False" x:Name="PlayPause" Content="{Binding Preview.AnimationPreviewPlayPauseLabel}" controls:WccButtonIcon.ShowLabel="False"
+                Click="PlayClicked" ToolTip.Tip="{Binding Preview.AnimationPreviewPlayPauseLabel}"/>
+        <Button Classes="timeline transport" controls:WccButtonIcon.IsCompact="False" Content="Next" controls:WccButtonIcon.Action="Next" controls:WccButtonIcon.ShowLabel="False" Click="NextClicked" ToolTip.Tip="Next frame"/>
+        <Button x:Name="AddVariation" Classes="timeline" Margin="8,0,0,0" VerticalAlignment="Center"
+                Content="Create variation…" IsEnabled="{Binding CanOpenVariation}" Click="CreateVariationClicked"
+                ToolTip.Tip="Vary the selected clips, whole track, or an appearance property."/>
+      </StackPanel>
+      <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4">
+        <Button Classes="timeline transport" controls:WccButtonIcon.IsCompact="False" Content="0" Click="CentreClicked" ToolTip.Tip="Center the timeline on zero"/>
+        <Button Classes="timeline transport" controls:WccButtonIcon.IsCompact="False" x:Name="NormalMode" Click="NormalClicked" ToolTip.Tip="Select · Shift-click extends a range in one row. Ctrl-click toggles individual elements." AutomationProperties.Name="Select"><Image Source="/Assets/Wcc/Icons/AnimationEditor/select.png"/></Button>
+        <Button Classes="timeline transport" controls:WccButtonIcon.IsCompact="False" x:Name="BoxMode" Click="BoxClicked" ToolTip.Tip="Box selection · drag to select elements on any track" AutomationProperties.Name="Box selection"><Image Source="/Assets/Wcc/Icons/AnimationEditor/select_group.png"/></Button>
+        <ToggleButton Classes="timeline transport" controls:WccButtonIcon.IsCompact="False" x:Name="MagnetMode" IsChecked="False" Click="MagnetClicked" ToolTip.Tip="Snap moves and duration changes to nearby edges" AutomationProperties.Name="Snap to edges"><Image Source="/Assets/Wcc/Icons/AnimationEditor/select_magnet.png"/></ToggleButton>
+      </StackPanel>
+    </Grid>
+    <ScrollViewer x:Name="RulerScroll" Grid.Column="1" Grid.Row="1" Height="26" HorizontalContentAlignment="Left" VerticalContentAlignment="Top" HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Disabled">
+      <controls:AnimationTimelineControl x:Name="Ruler" RulerOnly="True" HorizontalAlignment="Left" VerticalAlignment="Top"/>
+    </ScrollViewer>
+    <ScrollViewer x:Name="LabelScroll" Grid.Row="2" VerticalContentAlignment="Top" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Hidden">
+      <ItemsControl x:Name="TrackLabels" VerticalAlignment="Top" ItemsSource="{Binding TimelineLanes}">
+        <ItemsControl.ItemTemplate><DataTemplate>
+          <Border Height="38" Classes="trackRow" Classes.child="{Binding IsVariationChild}" Classes.active="{Binding IsVariationActive}"
+                  BorderBrush="#47515D" BorderThickness="0,0,0,1" ContextRequested="TrackContextRequested">
+            <Grid>
+            <Grid IsVisible="{Binding !IsVariationChild}" ColumnDefinitions="Auto,Auto,*,Auto" ColumnSpacing="3" Margin="3,0">
+              <Button x:Name="ExpandVariations" Classes="timeline" IsVisible="{Binding HasVariations}" VerticalAlignment="Center"
+                      Click="ToggleVariationsClicked" AutomationProperties.Name="{Binding DisclosureLabel}" ToolTip.Tip="{Binding DisclosureLabel}">
+                <Grid><TextBlock Text="▸" IsVisible="{Binding !IsVariationExpanded}"/><TextBlock Text="▾" IsVisible="{Binding IsVariationExpanded}"/></Grid>
+              </Button>
+              <Button Grid.Column="1" Classes="timeline" Tag="{Binding}" IsVisible="{Binding !IsAnimationConditionGroup}" Click="ToggleTrackClicked" VerticalAlignment="Center" AutomationProperties.Name="Toggle track preview" ToolTip.Tip="Show or hide this layer. On a sound row, mute this WML track for the outcomes on the row.">
+                <Grid>
+                  <Grid IsVisible="{Binding IsSound}"><Image Source="/Assets/Wcc/Icons/AnimationEditor/volume_on.png" IsVisible="{Binding IsPreviewEnabled}"/><Image Source="/Assets/Wcc/Icons/AnimationEditor/volume_off.png" IsVisible="{Binding !IsPreviewEnabled}"/></Grid>
+                  <Grid IsVisible="{Binding !IsSound}"><Image Source="/Assets/Wcc/Icons/AnimationEditor/show.png" IsVisible="{Binding IsPreviewEnabled}"/><Image Source="/Assets/Wcc/Icons/AnimationEditor/hide.png" IsVisible="{Binding !IsPreviewEnabled}"/></Grid>
+                </Grid>
+              </Button>
+              <StackPanel Grid.Column="2" VerticalAlignment="Center" ToolTip.Tip="{Binding RowDescription}">
+                <TextBlock Text="{Binding RowLabel}" Classes.soundTrack="{Binding IsSound}" FontSize="12" TextTrimming="CharacterEllipsis"/>
+                <Panel IsVisible="{Binding HasVariations}">
+                  <TextBlock IsVisible="{Binding !IsVariationExpanded}" Text="{Binding ActiveVariationSummary}"
+                             FontSize="10" Foreground="#A8E3C0" TextTrimming="CharacterEllipsis"/>
+                </Panel>
+              </StackPanel>
+              <Button Grid.Column="3" Classes="timeline" Tag="{Binding}" IsVisible="{Binding CanEditTrackSettings}" VerticalAlignment="Center" Click="TrackSettingsClicked" Content="Settings"
+                      controls:WccButtonIcon.Action="Settings" controls:WccButtonIcon.ShowLabel="False" ToolTip.Tip="Track settings"/>
+            </Grid>
+            <Grid IsVisible="{Binding IsVariationChild}" ColumnDefinitions="3,*,Auto,Auto" Margin="16,0,3,0">
+              <Border Background="#739387" Margin="0,0,0,8"/>
+              <Button Grid.Column="1" x:Name="VariationRow" Classes="caseLabel" Click="VariationRowClicked" ToolTip.Tip="{Binding RowDescription}"
+                      AutomationProperties.Name="{Binding RowLabel}" AutomationProperties.HelpText="{Binding RowDescription}">
+                <StackPanel VerticalAlignment="Center">
+                  <TextBlock Text="{Binding RowLabel}" FontSize="12" TextTrimming="CharacterEllipsis"/>
+                  <StackPanel Orientation="Horizontal" Spacing="4">
+                    <TextBlock Text="✓ In preview" IsVisible="{Binding IsVariationActive}" Foreground="#A8E3C0" FontSize="10" FontWeight="SemiBold"/>
+                    <TextBlock Text="Other case" IsVisible="{Binding KnownInactive}" Foreground="#B4BCC9" FontSize="10"/>
+                    <TextBlock Text="Preview match unknown" IsVisible="{Binding !IsVariationActivityKnown}" Foreground="#D9BF85" FontSize="10"/>
+                    <TextBlock Text="{Binding VariationTakeLabel}" Foreground="#D5DFEC" FontSize="10"/>
+                  </StackPanel>
+                </StackPanel>
+              </Button>
+              <Button Grid.Column="2" x:Name="EditVariationProperty" Classes="timeline" IsVisible="{Binding ShowVariationSettings}"
+                      VerticalAlignment="Center" Click="PropertyRowClicked" Content="Variation properties"
+                      controls:WccButtonIcon.Action="Settings" controls:WccButtonIcon.ShowLabel="False" ToolTip.Tip="{Binding RowDescription}"/>
+              <Button Grid.Column="3" x:Name="MuteVariation" Classes="timeline" IsVisible="{Binding CanToggleVariationSound}" Tag="{Binding}"
+                      VerticalAlignment="Center" Click="ToggleTrackClicked" AutomationProperties.Name="Toggle case audio" ToolTip.Tip="Mute or unmute these outcomes.">
+                <Grid><Image Source="/Assets/Wcc/Icons/AnimationEditor/volume_on.png" IsVisible="{Binding IsPreviewEnabled}"/>
+                      <Image Source="/Assets/Wcc/Icons/AnimationEditor/volume_off.png" IsVisible="{Binding !IsPreviewEnabled}"/></Grid>
+              </Button>
+            </Grid>
+            </Grid>
+          </Border>
+        </DataTemplate></ItemsControl.ItemTemplate>
+      </ItemsControl>
+    </ScrollViewer>
+    <ScrollViewer x:Name="ClipScroll" Grid.Column="1" Grid.Row="2" HorizontalContentAlignment="Left" VerticalContentAlignment="Stretch" HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Auto" AllowAutoHide="False">
+      <controls:AnimationTimelineControl x:Name="Timeline" HorizontalAlignment="Left" VerticalAlignment="Stretch"/>
+    </ScrollViewer>
+  </Grid>
+  </DockPanel>
+</UserControl>

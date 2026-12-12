@@ -11,6 +11,19 @@ public sealed class WmlEditableBlock
     public required int ClosingTagLineIndex { get; set; }
 
     public required string NewLine { get; init; }
+    internal string? MixedLineEndingSource { get; init; }
+
+    public WmlEditableBlock Clone()
+    {
+        var copy = new WmlEditableBlock
+        {
+            TagName = TagName, Lines = Lines.ToList(), OpeningTagLineIndex = OpeningTagLineIndex,
+            ClosingTagLineIndex = ClosingTagLineIndex, NewLine = NewLine, DefaultNewKeyIndent = DefaultNewKeyIndent,
+            MixedLineEndingSource = MixedLineEndingSource
+        };
+        foreach (var entry in Known) copy.Known.Add(entry.Key, entry.Value);
+        return copy;
+    }
 
     /// <summary>
     /// Indentation to use when inserting a brand-new key=value line into a block
@@ -59,10 +72,8 @@ public sealed class WmlEditableBlock
         }
 
         // IMPORTANT: refresh before inserting, in case nested block replacements changed line count.
-        RefreshClosingTagLineIndex();
-
         var indent = GuessIndent();
-        var insertIndex = ClosingTagLineIndex;
+        var insertIndex = GetClosingLineInsertionIndex();
 
         Lines.Insert(insertIndex, $"{indent}{key}={value}");
 
@@ -82,6 +93,15 @@ public sealed class WmlEditableBlock
             PreEqualsWhitespace: "",
             PostEqualsWhitespace: ""
         );
+    }
+
+    internal int GetClosingLineInsertionIndex()
+    {
+        RefreshClosingTagLineIndex();
+        var closingCode = WmlInlineCommentSplitter.Split(Lines[ClosingTagLineIndex]).Value;
+        if (WmlProjectionTreeParser.IsCompactClosingLine(closingCode))
+            throw new InvalidOperationException($"Inserting a whole line before [/{TagName}] would place it inside a nested tag.");
+        return ClosingTagLineIndex;
     }
 
     public bool RemoveKnownValue(string key)

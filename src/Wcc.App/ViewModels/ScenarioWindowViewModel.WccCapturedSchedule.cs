@@ -3,6 +3,7 @@ using System.IO;
 using System.Linq;
 using Wcc.App.ViewModels.Wcc;
 using Wcc.App.Preview;
+using Wcc.Core.Instrumentation;
 using Wcc.Core.Library;
 using Wcc.Core.References;
 using Wcc.Core.Scenarios;
@@ -44,6 +45,7 @@ public partial class ScenarioWindowViewModel
         _usesCapturedScheduleDisplay = false;
         if (context is not null)
         {
+            using var measurement = WccResolverPerformance.Measure("scenario.music-schedule.captured-schedule", "display");
             var range = new WmlStaticSourceRange(new(context.Path, context.Text), context.Document.BlockSpan.StartIndex,
                 context.Document.BlockSpan.EndIndexExclusive - context.Document.BlockSpan.StartIndex);
             _capturedSchedulePreview = context.Inspection is { IsComplete: true } inspection

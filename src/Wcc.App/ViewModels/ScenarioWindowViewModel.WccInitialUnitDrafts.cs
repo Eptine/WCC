@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Linq;
 using System.Threading.Tasks;
 using Wcc.App.ViewModels.Wcc;
+using Wcc.Core.Instrumentation;
 using Wcc.Core.Library;
 using Wcc.Core.Maps;
 using Wcc.Core.Scenarios;
@@ -27,7 +28,6 @@ public sealed class WccInitialUnitRowVm
         Coordinates = "(" + Value("x") + ", " + Value("y") + ")";
         PendingLabel = removed ? "Removal pending" : spec is not null ? "Pending Save" : "";
         Summary = Value("type") + " · (" + Value("x") + ", " + Value("y") + ")" + (removed ? " · removal pending" : spec is not null ? " · pending" : "");
-        ScopeLabel = spec?.DifficultyDefine ?? entry?.DifficultyDefine ?? "All difficulties";
         Problem = problem ?? (entry is { CanEdit: false } ? entry.Diagnostic : null);
         CanEdit = writable && problem is null && !removed && (entry is null || entry.CanEdit);
         CanRemove = writable && !removed && (entry is null || entry.CanRemove);
@@ -47,7 +47,8 @@ public sealed class WccInitialUnitRowVm
     // Captured catalog art is display only; the private entry/spec still owns edits.
     public CatalogPickerOptionVm? UnitTypeOption { get; internal set; }
     public string Summary { get; }
-    public string ScopeLabel { get; }
+    internal string? DifficultyDefine => Spec is null ? Entry?.DifficultyDefine : Spec.DifficultyDefine;
+    public string ScopeLabel => DifficultyDefine ?? "All difficulties";
     public bool CanEdit { get; }
     public bool CanRemove { get; }
     public bool CanFocus { get; }
@@ -125,6 +126,7 @@ public partial class ScenarioWindowViewModel
 
     private IReadOnlyList<WccScenarioUnitInstanceSnapshot> CaptureInitialUnitSnapshots()
     {
+        using var capture = WccResolverPerformance.Measure("scenario.fields.units", "capture snapshots");
         if (!HasCurrentStaticScalarProjection || _staticScenarioOwner is not { } scenario ||
             _staticScenarioTopologyProjection is null || _pristineLoadedSourceText is null || SelectedScenario is null) return [];
         var binding = _initialUnitBinding ?? CaptureEventSourceBinding();
@@ -133,10 +135,10 @@ public partial class ScenarioWindowViewModel
             ReferenceEquals(cache.Projection, _staticScenarioTopologyProjection) && ReferenceEquals(cache.Plan, _sourceEvaluationPlan) && ReferenceEquals(cache.Owner, scenario) &&
             SameInitialUnitPresets(cache.Presets, presets))
             return cache.Snapshots;
-        var snapshots = scenario.DirectChildren.Where(side => side.TagName == "side" && ReferenceEquals(side.Parent, scenario))
-            .Select(side => WccScenarioUnitInstancePlanner.Read(binding.Range.Source, side, _sourceEvaluationPlan, _staticScenarioTopologyProjection, presets))
-            .ToArray();
-        _initialUnitSnapshotCache = new(binding.Range.Source.Path, binding.Range.Source.Text, _staticScenarioTopologyProjection, _sourceEvaluationPlan, scenario, presets, Array.AsReadOnly(snapshots));
+        using var planning = WccResolverPerformance.Measure("scenario.fields.units", "read side snapshots");
+        var snapshots = WccScenarioUnitInstancePlanner.ReadScenarioSides(binding.Range.Source, scenario, _sourceEvaluationPlan,
+            _staticScenarioTopologyProjection, presets);
+        _initialUnitSnapshotCache = new(binding.Range.Source.Path, binding.Range.Source.Text, _staticScenarioTopologyProjection, _sourceEvaluationPlan, scenario, presets, snapshots);
         return _initialUnitSnapshotCache.Snapshots;
     }
 
@@ -151,42 +153,83 @@ public partial class ScenarioWindowViewModel
     }
     private void RefreshWccInitialUnitRows()
     {
-        if (_refreshingInitialUnits) return;
-        _refreshingInitialUnits = true;
+        using var publication = WccResolverPerformance.Measure("scenario.fields.units");
+        // This gate protects request ownership only. A preset notification may
+        // already own the campaign gate, so never hold it around model reads,
+        // builders, callbacks, or map overlays.
+        lock (_initialUnitRowsRequestGate)
+        {
+            _initialUnitRowsRequestVersion++;
+            if (_refreshingInitialUnits) return;
+            _refreshingInitialUnits = true;
+        }
+        var ownsRefresh = true;
         try
         {
-            var writable = CanStageInitialUnits;
-            var rows = new List<WccInitialUnitRowVm>();
-            foreach (var snapshot in CaptureInitialUnitSnapshots())
+            while (true)
             {
-                foreach (var entry in snapshot.Entries)
+                long version;
+                lock (_initialUnitRowsRequestGate) version = _initialUnitRowsRequestVersion;
+                InitialUnitRowsInputs? input;
+                using (WccResolverPerformance.Measure("scenario.fields.units", "capture row inputs"))
+                    input = CaptureInitialUnitRowInputs();
+                if (input is null) continue;
+                var rows = new List<WccInitialUnitRowVm>();
+                foreach (var snapshot in input.Snapshots)
                 {
-                    var identity = InitialUnitIdentity(entry);
-                    var pending = _initialUnitDrafts.FirstOrDefault(draft => draft.Identity == identity);
-                    rows.Add(new(identity, pending?.Snapshot ?? snapshot, pending?.Entry ?? entry, pending?.Spec,
-                        pending is not null && pending.Spec is null, writable, InitialUnitBindingProblem()));
+                    foreach (var entry in snapshot.Entries)
+                    {
+                        var identity = InitialUnitIdentity(entry);
+                        var pending = input.Drafts.FirstOrDefault(draft => draft.Identity == identity);
+                        rows.Add(new(identity, pending?.Snapshot ?? snapshot, pending?.Entry ?? entry, pending?.Spec,
+                            pending is not null && pending.Spec is null, input.Currency.Writable, input.Currency.Problem));
+                    }
+                }
+                foreach (var pending in input.Drafts.Where(draft => draft.Entry is null))
+                    rows.Add(new(pending.Identity, pending.Snapshot, null, pending.Spec, false, input.Currency.Writable, input.Currency.Problem));
+                foreach (var row in rows) row.UnitTypeOption = input.UnitTypes.GetValueOrDefault(row.UnitTypeId);
+                if (!IsCurrentInitialUnitRowInputs(input)) continue;
+                lock (_initialUnitRowsRequestGate)
+                    if (version != _initialUnitRowsRequestVersion) continue;
+                var unchanged = _initialUnitRowsCurrency == input.Currency && SameInitialUnitRows(_initialUnitRows, rows);
+                WccResolverPerformance.Count("scenario.fields.unit-row-passes", detail: unchanged ? "retained" : "changed");
+                if (!unchanged)
+                {
+                    _initialUnitRows = Array.AsReadOnly(rows.ToArray());
+                    _initialUnitRowsCurrency = input.Currency;
+                    _initialUnitRowsPublicationComplete = false;
+                }
+                if (!unchanged || !_initialUnitRowsPublicationComplete)
+                {
+                    OnPropertyChanged(nameof(WccInitialUnitRows)); OnPropertyChanged(nameof(WccInitialUnitStatus));
+                    OnPropertyChanged(nameof(CanAddInitialUnits));
+                }
+                using (WccResolverPerformance.Measure("scenario.fields.units", "map overlays"))
+                    RefreshInitialUnitDraftMapOverlays();
+                _initialUnitRowsPublicationComplete = true;
+                lock (_initialUnitRowsRequestGate)
+                {
+                    if (version != _initialUnitRowsRequestVersion) continue;
+                    _refreshingInitialUnits = false;
+                    ownsRefresh = false;
+                    return;
                 }
             }
-            foreach (var pending in _initialUnitDrafts.Where(draft => draft.Entry is null))
-                rows.Add(new(pending.Identity, pending.Snapshot, null, pending.Spec, false, writable, InitialUnitBindingProblem()));
-            if (rows.Count != 0)
-            {
-                var unitTypes = InitialUnitTypeOptions().ToDictionary(option => option.ValueId, StringComparer.Ordinal);
-                foreach (var row in rows)
-                    row.UnitTypeOption = unitTypes.GetValueOrDefault(row.UnitTypeId);
-            }
-            _initialUnitRows = Array.AsReadOnly(rows.ToArray());
-            OnPropertyChanged(nameof(WccInitialUnitRows)); OnPropertyChanged(nameof(WccInitialUnitStatus));
-            OnPropertyChanged(nameof(CanAddInitialUnits));
-            RefreshInitialUnitDraftMapOverlays();
         }
-        finally { _refreshingInitialUnits = false; }
+        finally
+        {
+            // Do not release a new caller's claim after the normal atomic
+            // handoff. A failed publication retains its request/version and
+            // incomplete-notification marker for the next real request.
+            if (ownsRefresh) lock (_initialUnitRowsRequestGate) _refreshingInitialUnits = false;
+        }
     }
     private static string InitialUnitIdentity(WccScenarioUnitInstanceEntry entry) =>
         entry.Range.Source.Path + ":" + entry.Range.StartOffset + ":" + entry.Range.Length;
 
     private IReadOnlyList<CatalogPickerOptionVm> InitialUnitTypeOptions()
     {
+        using var selection = WccResolverPerformance.Measure("scenario.fields.units", "unit type options");
         if (_macroLibrarySnapshot is not { } snapshot || _staticRootRevisionSelection is not { } root ||
             !ReferenceEquals(root.Snapshot, snapshot)) return [];
         var declared = WccLibraryRevisionVisibility.GetVisibleRevisionIds(snapshot, root.RootRevisionId);
@@ -256,8 +299,10 @@ public partial class ScenarioWindowViewModel
                     (preview?.IsCoordinateSelectionActive == true || !CanStageInitialUnits ? "Finish the current scenario operation before applying units." : null);
             }
         }
-        string? Validate(UnitPlacementResult result)
+        string? Validate(UnitPlacementResult result) => ValidateResult(result, compareSource: false, out _);
+        string? ValidateResult(UnitPlacementResult result, bool compareSource, out bool unchanged)
         {
+            unchanged = false;
             if (CurrentProblem() is { } current) return current;
             if (result.Spec.Preset is { } preset && unitPresets?.ContainsCurrent(preset) != true) return "The unit preset or campaign changed; reopen placement.";
             if (!sides.Any(choice => ReferenceEquals(choice, result.Side))) return "Choose one of this form's captured sides.";
@@ -272,7 +317,11 @@ public partial class ScenarioWindowViewModel
             try
             {
                 var snapshot = snapshots[int.Parse(result.Side.Key, CultureInfo.InvariantCulture)];
-                if (row?.Entry is { } entry) WccScenarioUnitInstancePlanner.CreateReplace(snapshot, entry, result.Spec);
+                if (row?.Entry is { } entry)
+                {
+                    var edit = WccScenarioUnitInstancePlanner.CreateReplace(snapshot, entry, result.Spec);
+                    unchanged = compareSource && !edit.ChangesSource();
+                }
                 else WccScenarioUnitInstancePlanner.CreateAdd(snapshot, result.Spec);
                 return null;
             }
@@ -282,21 +331,23 @@ public partial class ScenarioWindowViewModel
         {
             lock (_wccInitialFieldRefreshGate)
             {
-                if (Validate(result) is { } problem) { Status = problem; return false; }
+                if (ValidateResult(result, compareSource: true, out var unchanged) is { } problem) { Status = problem; return false; }
                 if (CurrentProblem() is not null) return false;
+                if (unchanged && row?.Spec is null) return true;
                 WccFieldEditSession.Invalidate();
                 if (CurrentProblem() is not null) return false;
                 var snapshot = snapshots[int.Parse(result.Side.Key, CultureInfo.InvariantCulture)];
                 var identity = row?.Identity ?? Guid.NewGuid().ToString("N");
-                _initialUnitBinding = binding;
                 _initialUnitDrafts = Array.AsReadOnly(_initialUnitDrafts.Where(draft => draft.Identity != identity)
-                    .Append(new PendingInitialUnit(identity, snapshot, row?.Entry, result.Spec)).ToArray());
+                    .Concat(unchanged ? [] : new[] { new PendingInitialUnit(identity, snapshot, row?.Entry, result.Spec) }).ToArray());
+                _initialUnitBinding = _initialUnitDrafts.Count == 0 ? null : binding;
                 _initialUnitDraftVersion++;
-                RaiseInitialUnitDraftsChanged(); Status = "Initial unit staged. Save checks all difficulties and writes the unit.";
+                RaiseInitialUnitDraftsChanged();
+                Status = unchanged ? "Saved initial unit restored." : "Initial unit staged. Save checks all difficulties and writes the unit.";
                 return true;
             }
         }
-        form = new(spec, values, spec?.DifficultyDefine ?? row?.Entry?.DifficultyDefine, units, sides, initialSide, scopes, CurrentProblem, Validate, Stage)
+        form = new(spec, values, row?.DifficultyDefine, units, sides, initialSide, scopes, CurrentProblem, Validate, Stage)
         {
             IsLoyal = row is null ? false : spec is not null ? spec.IsLoyal : row.Entry?.IsLoyal,
             UnitPresetBinding = row?.Entry?.Preset is { } savedPreset && unitPresets is not null
@@ -318,9 +369,12 @@ public partial class ScenarioWindowViewModel
     {
         bool Overlaps(string? other) => scope is null || other is null || scope == other;
         if (_initialUnitRows.Any(row => row.Identity != except && !row.Removed &&
-            (row.Spec?.Values ?? row.Entry?.Values)?.GetValueOrDefault("id") == id && Overlaps(row.Spec?.DifficultyDefine ?? row.Entry?.DifficultyDefine))) return true;
-        if (_staticScenarioOwner?.DirectChildren.Where(side => side.TagName == "side").Any(side =>
-            DialogueLiteral(side, "id") == id || side.DirectChildren.Where(child => child.TagName == "leader").Any(leader => DialogueLiteral(leader, "id") == id)) == true) return true;
+            (row.Spec?.Values ?? row.Entry?.Values)?.GetValueOrDefault("id") == id && Overlaps(row.DifficultyDefine))) return true;
+        if ((scope is null || scope == _evaluationContext.DifficultyDefine) &&
+            _staticScenarioOwner?.DirectChildren.Where(side => side.TagName == "side" && !_sideTopologyRemovals.Any(removal => removal.SameOwner(side))).Any(side =>
+                HasLegacyInitialLeader(side) && !HasPendingInitialIdentityEdit(side) && DialogueLiteral(side, "id") == id ||
+                side.DirectChildren.Any(leader => leader.TagName == "leader" && !HasPendingInitialIdentityEdit(leader) && DialogueLiteral(leader, "id") == id)) == true)
+            return true;
         return _pendingLeaders.Any(leader => leader.Fields.TryGetValue("id", out var field) && field.Text == id);
     }
 
@@ -362,8 +416,8 @@ public partial class ScenarioWindowViewModel
     internal IEnumerable<string> GetWccInitialUnitSpeakerIds()
     {
         var scope = _evaluationContext.DifficultyDefine;
-        return _initialUnitRows.Where(row => !row.Removed && (row.Spec?.DifficultyDefine ?? row.Entry?.DifficultyDefine) is var define &&
-                (define is null || define == scope)).Select(row => (row.Spec?.Values ?? row.Entry?.Values)?.GetValueOrDefault("id"))
+        return _initialUnitRows.Where(row => !row.Removed && (row.DifficultyDefine is null || row.DifficultyDefine == scope))
+            .Select(row => (row.Spec?.Values ?? row.Entry?.Values)?.GetValueOrDefault("id"))
             .Where(id => !string.IsNullOrWhiteSpace(id) && id == id.Trim() &&
                 WccScenarioFieldValueCodec.InferInputKind(id) == WccScenarioFieldValueInputKind.Literal).Select(id => id!).Distinct(StringComparer.Ordinal);
     }

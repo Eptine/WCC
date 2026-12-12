@@ -59,7 +59,7 @@ internal static partial class WccScenarioFieldStaticReviewer
         if (calls.Length != 1 || calls[0].Definition is not { } active || !SameStoryRange(active, definition)
             || calls[0].InvocationOrigins.Count != 1 || !SameStoryRange(calls[0].InvocationOrigins[0], invocation))
             throw new InvalidOperationException("The changed Story definition must retain exactly one selected scenario caller in each play context.");
-        ValidateStoryResources(edit, newExpected, newStories[0], proposed, capture, define);
+        ValidateStoryResources(file, newExpected, newStories[0], proposed, capture, define);
         ValidateStoryOutsideDomains(file, baseline, proposed, change);
     }
 
@@ -82,7 +82,7 @@ internal static partial class WccScenarioFieldStaticReviewer
                 || value.WinningContribution is not { ValueMappingIsExact: true } contribution || contribution.ValueOrigins.Count != 1
                 || !SameStoryRange(contribution.ValueOrigins[0], field.Value) || !Frames(contribution.ExpansionStack))
                 throw new InvalidOperationException("Story definition field '" + key + "' differs from its exact literal contribution.");
-            if (StoryTranslated(field.Value.Text) && field.Domain != WmlTextDomainCapture.BeforeOffset(evaluated.Evaluation.Text, contribution.AssignmentOutputOffset))
+            if (StoryTranslated(field.Value.Text) && field.Domain != evaluated.Evaluation.GetTextDomainBeforeOffset(contribution.AssignmentOutputOffset, evaluated.CancellationToken))
                 throw new InvalidOperationException("A Story definition's translated field has an unexpected effective domain.");
         }
         var literalChildren = expected.Children.Where(child => child.TravelMacroName is null).ToArray();

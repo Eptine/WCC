@@ -32,7 +32,7 @@ public sealed class WccScenarioEventWorkspaceVm : ViewModelBase, IDisposable
     public bool CanAddDialogue => CanAdd && Editor.CanAddWccDialogueGraph;
     public bool CanApplyEventPreset => !_disposed && Editor.CanAddWccEventFromPreset;
     public bool CanManageEventPresets => !_disposed && Editor.CanManageWccEventPresets;
-    public bool CanEditDialogue => !_disposed && Editor.CanAddWccDialogueGraph && SelectedRow?.CanEditDialogue == true;
+    public bool CanEditDialogue => !_disposed && SelectedRow?.CanEditDialogue == true && Editor.CanAddWccDialogueGraph;
     public string DialogueEditTooltip => SelectedRow?.DialogueReason ?? "Select a local event with supported triggers and actions.";
     public bool HasSelection => SelectedRow is not null;
     public string EditActionLabel => SelectedRow is { CanEdit: true } row
@@ -54,10 +54,10 @@ public sealed class WccScenarioEventWorkspaceVm : ViewModelBase, IDisposable
     public WccEventDialogueGraphDraft? BeginNewDialogue() => !_disposed ? Editor.BeginWccDialogueGraphAdd() : null;
     public WccEventDialogueGraphDraft? BeginSelectedDialogue() => !_disposed && SelectedRow is { CanEditDialogue: true } row
         ? Editor.BeginWccDialogueGraphEdit(row.Entry) : null;
-    internal WccEventEditDraft? BeginDraft(WccScenarioEventRowVm row) => !_disposed &&
+    internal WccEventEditDraft? BeginDraft(WccScenarioEventRowVm row, bool captureHelpers = false) => !_disposed &&
         Rows.Any(current => ReferenceEquals(current, row)) &&
         Map?.FilteredEvents.Any(entry => ReferenceEquals(entry, row.Entry)) == true
-            ? Editor.BeginWccEventDraft(row.Entry) : null;
+            ? Editor.BeginWccEventDraft(row.Entry, captureHelpers) : null;
 
     private void EditorChanged(object? sender, PropertyChangedEventArgs change)
     {
@@ -108,8 +108,16 @@ public sealed class WccScenarioEventWorkspaceVm : ViewModelBase, IDisposable
 
     private void RefreshActions()
     {
-        _canAdd = !_disposed && Editor.BeginWccNewEventDraft()?.CanEdit == true;
-        foreach (var row in Rows) row.Refresh();
+        if (!_disposed)
+        {
+            var rows = Rows;
+            var displays = Editor.CaptureEventRowDisplays(rows, out _canAdd);
+            var difficulties = Editor.EventDeclaredDifficultyDefines;
+            var difficultySignature = string.Join("\u001f", difficulties);
+            var unitPresets = Editor.EventUnitPresets;
+            for (var i = 0; i < rows.Count; i++)
+                rows[i].Refresh(displays[i], difficulties, difficultySignature, unitPresets);
+        }
         RefreshSelection();
         OnPropertyChanged(nameof(CanAdd));
         OnPropertyChanged(nameof(CanAddDialogue));
@@ -204,12 +212,10 @@ public sealed class WccScenarioEventRowVm : ViewModelBase
             : Entry.EditabilityReason ?? "This event is read-only in the current source context."
         : Entry.EditabilityReason ?? "No exact editable source fragment is available.";
 
-    internal void Refresh()
+    internal void Refresh(WccEventEditDraft? display, IReadOnlyList<string> declaredDifficulties,
+        string difficultySignature, IReadOnlyList<WccCampaignLocalPresetEntry> unitPresets)
     {
-        _displayDraft = _workspace.BeginDraft(this);
-        var declaredDifficulties = _workspace.Editor.EventDeclaredDifficultyDefines;
-        var difficultySignature = string.Join("\u001f", declaredDifficulties);
-        var unitPresets = _workspace.Editor.EventUnitPresets;
+        _displayDraft = display;
         if (_displayDraft is { IsMacroGroup: false } literal &&
             (literal.Text != _dialogueSource || difficultySignature != _dialogueDifficultySignature ||
              unitPresets.Count != _dialogueUnitPresets.Count || unitPresets.Where((preset, index) => !ReferenceEquals(preset, _dialogueUnitPresets[index])).Any()))

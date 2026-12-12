@@ -1,4 +1,5 @@
 using Wcc.Core.Projects;
+using Wcc.Core.Library;
 using Wcc.Core.Wml;
 using Wcc.Core.Campaigns;
 using Wcc.Core.Units;
@@ -64,15 +65,25 @@ public sealed class WccScenarioInitialSettingsEdit
     public bool AuthorizesPersistence => false;
     internal ScenarioInitialSettingsCapturedContext? CapturedContext { get; private init; }
 
+    internal WccScenarioInitialSettingsEdit? WithoutRawEventText()
+    {
+        if (!Events.Any(edit => edit.IsRawText)) return this;
+        var remaining = Events.Where(edit => !edit.IsRawText).ToArray();
+        if (Music is null && Schedule is null && SideFlags.Count == 0 && remaining.Length == 0) return null;
+        return new(ScenarioRange, Definitions, SourceTextDomain, Music, Schedule, SideFlags, remaining)
+            { CapturedContext = CapturedContext };
+    }
+
     /// <summary>Attach exact full-evaluation planning evidence. Fresh Save review
     /// reconstructs its own evidence; this method never authorizes persistence.</summary>
     public WccScenarioInitialSettingsEdit WithCapturedProjection(WmlStaticScalarProjection projection)
-    {
-        var context = ScenarioInitialSettingsCapturedContext.Create(ScenarioRange, projection)
-            ?? throw new InvalidOperationException("Initial settings need a complete exact captured scenario evaluation.");
-        return new(ScenarioRange, Definitions, SourceTextDomain, Music, Schedule, SideFlags, Events)
-        { CapturedContext = context };
-    }
+        => TryWithCapturedProjection(projection) ??
+            throw new InvalidOperationException("Initial settings need a complete exact captured scenario evaluation.");
+
+    internal WccScenarioInitialSettingsEdit? TryWithCapturedProjection(WmlStaticScalarProjection projection)
+        => ScenarioInitialSettingsCapturedContext.Create(ScenarioRange, projection) is { } context
+            ? new(ScenarioRange, Definitions, SourceTextDomain, Music, Schedule, SideFlags, Events) { CapturedContext = context }
+            : null;
 
     /// <summary>Combine independent original-coordinate recipes through the same
     /// project composer used by Save. The returned text is only a working preview.</summary>
@@ -88,6 +99,9 @@ public sealed record WccAuthoredSourcePatch(WmlStaticSourceRange Range, string R
 {
     public bool AuthorizesPersistence => false;
 }
+
+/// <summary>The source capture and scenario projection actually read for a gameplay difficulty.</summary>
+public sealed record WccLoadedScenarioContext(WccStaticSourceCaptureResult Capture, WmlStaticScalarProjection Projection);
 
 /// <summary>One pristine-file proposal within a combined project save.</summary>
 public sealed class WccProjectSourceEditRequest
@@ -114,6 +128,7 @@ public sealed class WccProjectSourceEditRequest
     }
     public WmlStaticSource Source { get; }
     public IReadOnlyList<WccScenarioFieldEditProposal> Fields { get; }
+    internal bool RequiresDeclaredFieldReview { get; init; }
     public WccScenarioInitialSettingsEdit? InitialSettings { get; }
     public IReadOnlyList<WccAuthoredSourcePatch> RawPatches { get; }
     public WccCampaignStructureEdit? CampaignStructure { get; }
@@ -127,6 +142,37 @@ public sealed class WccProjectSourceEditRequest
     public WccUnitTypeCreationEdit? UnitTypeCreation { get; init; }
     public WccUnitTypeUpdateEdit? UnitTypeUpdate { get; init; }
     public WccScenarioStoryEdit? StoryEdit { get; init; }
+    private WccCampaignEntryCatalogProjection? _loadedCampaignMenu;
+    public WccCampaignEntryCatalogProjection? LoadedCampaignMenu { get => _loadedCampaignMenu; init => _loadedCampaignMenu = value; }
+    public bool CanUseLoadedCampaignText => LoadedCampaignMenu is { IsComplete: true, Entries.Count: 1 } &&
+        WccScenarioFieldStaticReviewer.IsDirectCampaignTextRequest(this);
+    public bool CanUseLoadedScenarioSource => WccScenarioFieldStaticReviewer.SupportsLoadedScenarioRequest(this);
+    private IReadOnlyList<WccLoadedScenarioContext> _loadedScenarioContexts = [];
+    public IReadOnlyList<WccLoadedScenarioContext> LoadedScenarioContexts
+    {
+        get => _loadedScenarioContexts;
+        init => _loadedScenarioContexts = Array.AsReadOnly((value ?? []).ToArray());
+    }
+    /// <summary>Whether loaded review of this proposal needs all declared difficulty views.</summary>
+    public bool CanUseDeclaredScenarioViews => (InitialSettings is not null || StoryEdit is not null || DifficultyFields.Count != 0 ||
+        SideTopology is not null || LeaderAdditions.Count != 0 || UnitInstances.Count != 0 || Fields.Any(proposal => proposal.Route.RequiresDeclaredScenarioViews)) &&
+        WccScenarioFieldStaticReviewer.SupportsLoadedScenarioRequest(this);
+
+    public WccProjectSourceEditRequest WithLoadedCampaignMenu(WccCampaignEntryCatalogProjection catalog)
+    {
+        ArgumentNullException.ThrowIfNull(catalog);
+        var request = (WccProjectSourceEditRequest)MemberwiseClone();
+        request._loadedCampaignMenu = catalog;
+        return request;
+    }
+
+    /// <summary>Retain the exact immutable proposal and replace only the optional captured display evidence.</summary>
+    public WccProjectSourceEditRequest WithLoadedScenarioContexts(IReadOnlyList<WccLoadedScenarioContext> contexts)
+    {
+        var request = (WccProjectSourceEditRequest)MemberwiseClone();
+        request._loadedScenarioContexts = Array.AsReadOnly(contexts.ToArray());
+        return request;
+    }
     private IReadOnlyList<WccScenarioUnitInstanceEdit> _unitInstances = Array.Empty<WccScenarioUnitInstanceEdit>();
     public IReadOnlyList<WccScenarioUnitInstanceEdit> UnitInstances
     {
@@ -170,7 +216,58 @@ public sealed class WccProjectSourceEditResult
     public WccProjectSourceEditTicket? Ticket { get; }
     public WccProjectSourceEditCandidate? Candidate { get; }
     public IReadOnlyList<WccProjectSourceFileOutcome> Files { get; }
+    /// <summary>Detached footprint issued only after a successfully committed and reconciled batch.</summary>
+    public WccCommittedSourceChangeSet? CommittedChanges { get; internal init; }
+    /// <summary>The committed edit used the loaded source and produced no new candidate gameplay projections.</summary>
+    public bool UsedLoadedSourceReview { get; internal init; }
     public IReadOnlyList<string> RemovedDirectories { get; internal init; } = [];
+    /// <summary>Returns the submitted campaign file's diagnostics and the entire committed batch footprint.</summary>
+    public WccScenarioFieldBatchEditResult AsCampaignFieldBatchResult(WmlStaticSource source) =>
+        AsFieldBatchResult(source, WccScenarioFieldReviewScope.CampaignMenu);
+
+    /// <summary>Returns the submitted scenario file's field review and the entire committed batch footprint.</summary>
+    public WccScenarioFieldBatchEditResult AsScenarioFieldBatchResult(WmlStaticSource source) =>
+        AsFieldBatchResult(source, WccScenarioFieldReviewScope.Scenario);
+
+    internal WccScenarioFieldBatchEditResult AsCompatibilityFieldBatchResult(WmlStaticSource? source,
+        WccScenarioFieldReviewScope scope) => AsFieldBatchResult(source, scope, allowPrepared: true);
+
+    private WccScenarioFieldBatchEditResult AsFieldBatchResult(WmlStaticSource? source, WccScenarioFieldReviewScope scope,
+        bool allowPrepared = false)
+    {
+        if (!allowPrepared) ArgumentNullException.ThrowIfNull(source);
+        if (IsPrepared && !allowPrepared)
+            return new(WccScenarioFieldEditStatus.InvalidRequest, "The project Save has not committed.");
+        var file = source is null ? null : Candidate?.Files.SingleOrDefault(item => WccScenarioFieldRouteAnalyzer.SameSource(item.Source, source));
+        var review = file?.FieldReviewScope == scope ? file.FieldReview : null;
+        if ((IsSuccess || IsPrepared) && review?.Candidate is null)
+            return new(WccScenarioFieldEditStatus.StaleSession, "The project batch contains no reviewed " +
+                (scope == WccScenarioFieldReviewScope.CampaignMenu ? "campaign" : "scenario") + " fields for the submitted source.");
+        var candidate = review?.Candidate;
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var outcome = source is null ? null : Files.SingleOrDefault(item => string.Equals(item.SourcePath, source.Path, comparison));
+        var status = Status switch
+        {
+            WccProjectSourceEditStatus.Prepared => WccScenarioFieldEditStatus.Prepared,
+            WccProjectSourceEditStatus.Succeeded => WccScenarioFieldEditStatus.Succeeded,
+            WccProjectSourceEditStatus.SucceededWithCleanupWarning => WccScenarioFieldEditStatus.SucceededWithCleanupWarning,
+            WccProjectSourceEditStatus.InvalidRequest => WccScenarioFieldEditStatus.InvalidRequest,
+            WccProjectSourceEditStatus.SessionUnavailable => WccScenarioFieldEditStatus.SessionUnavailable,
+            WccProjectSourceEditStatus.ReadOnly => WccScenarioFieldEditStatus.ReadOnly,
+            WccProjectSourceEditStatus.StaleSession => WccScenarioFieldEditStatus.StaleSession,
+            WccProjectSourceEditStatus.DiskRevisionRefused => WccScenarioFieldEditStatus.DiskRevisionRefused,
+            WccProjectSourceEditStatus.ReviewRefused => WccScenarioFieldEditStatus.ReviewRefused,
+            WccProjectSourceEditStatus.ReviewChanged => WccScenarioFieldEditStatus.ReviewChanged,
+            WccProjectSourceEditStatus.InvalidTicket => WccScenarioFieldEditStatus.InvalidTicket,
+            WccProjectSourceEditStatus.TicketAlreadyConsumed => WccScenarioFieldEditStatus.TicketAlreadyConsumed,
+            WccProjectSourceEditStatus.FileInUse => WccScenarioFieldEditStatus.FileInUse,
+            WccProjectSourceEditStatus.RecoveryRequired => WccScenarioFieldEditStatus.RecoveryRequired,
+            _ => WccScenarioFieldEditStatus.SaveRefused
+        };
+        if (status == WccScenarioFieldEditStatus.ReviewRefused) review = new(false, Diagnostic);
+        return new(status, Diagnostic, Candidate: candidate, Review: review, Save: outcome?.Save) { CommittedChanges = CommittedChanges };
+    }
+
     public bool IsPrepared => Status == WccProjectSourceEditStatus.Prepared;
     public bool IsSuccess => Status is WccProjectSourceEditStatus.Succeeded
         or WccProjectSourceEditStatus.SucceededWithCleanupWarning;
@@ -191,6 +288,8 @@ public sealed class WccProjectSourceFileCandidate
     public WmlStaticSource CandidateSource { get; }
     public IReadOnlyList<WccScenarioFieldSourcePatch> Patches { get; }
     public bool AuthorizesPersistence => false;
+    internal WccScenarioFieldBatchReviewResult? FieldReview { get; set; }
+    internal WccScenarioFieldReviewScope? FieldReviewScope { get; set; }
     public WmlStaticSourceRange? MapRange(WmlStaticSourceRange range) =>
         new WccScenarioFieldSourceChange(new WccScenarioFieldBatchCandidate(Source, CandidateSource, [], Patches)).MapRange(range);
 }

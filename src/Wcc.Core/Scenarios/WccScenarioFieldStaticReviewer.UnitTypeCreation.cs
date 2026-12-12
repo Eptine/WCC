@@ -6,7 +6,7 @@ namespace Wcc.Core.Scenarios;
 
 internal static partial class WccScenarioFieldStaticReviewer
 {
-    private static void ValidateUnitTypeCreationBinding(WccUnitTypeCreationEdit edit,
+    private static void ValidateUnitCreationCampaign(WccUnitTypeCreationEdit edit,
         WccScenarioFieldEditSessionState state, WmlStaticScalarOwner anchor,
         WmlCampaignEvaluationPlan? plan, WccStaticSourceCaptureResult capture)
     {
@@ -21,9 +21,14 @@ internal static partial class WccScenarioFieldStaticReviewer
         ValidateCampaignStructureOwner(fresh.Campaign.Structure, anchor);
         _ = WccUnitTypeCreationPlanner.CreateEdit(fresh, edit.Spec);
         if (edit.Spec.Base is { } basis)
-        {
             WccUnitTypeCreationPlanner.ValidateCoreBaseEvidence(state.Snapshot, basis);
-        }
+    }
+
+    private static void ValidateUnitTypeCreationBinding(WccUnitTypeCreationEdit edit,
+        WccScenarioFieldEditSessionState state, WmlStaticScalarOwner anchor,
+        WmlCampaignEvaluationPlan? plan, WccStaticSourceCaptureResult capture)
+    {
+        ValidateUnitCreationCampaign(edit, state, anchor, plan, capture);
         if (edit.Spec.Copy is { } copy)
             WccUnitTypeAuthoredCopyPlanner.ValidateSourceEvidence(state.Snapshot, copy);
         if (edit.Spec.Materialization is { } materialization)
@@ -49,7 +54,7 @@ internal static partial class WccScenarioFieldStaticReviewer
         var registryRanges = ValidateUnitRegistrySources(edit.Spec.Materialization?.Registries ?? [],
             Path.GetDirectoryName(edit.Source.Path)!, edit.Snapshot.TextDomain, baseline, proposed, candidateCapture,
             context, source.Path, WccUnitTypeMaterializationPlanner.PlanHelperSources(edit.Spec,
-                Path.GetDirectoryName(edit.Source.Path)!, edit.Snapshot.TextDomain));
+                Path.GetDirectoryName(edit.Source.Path)!, edit.Snapshot.TextDomain), out _);
         ValidateSharedUnitHelpers(edit, baseline, proposed, candidateCapture, context);
         var candidate = candidateCapture.Sources.Where(file => PathComparer.Equals(file.Path, source.Path)).ToArray();
         if (candidate.Length != 1 || candidate[0].Text != source.Text || candidate[0].ContentHash != source.ContentHash ||
@@ -58,8 +63,8 @@ internal static partial class WccScenarioFieldStaticReviewer
         var roots = proposed.Projection.Owners.Where(owner => owner.TagName == "unit_type" && owner.OpeningOrigin is { } opening
             && PathComparer.Equals(opening.Source.Path, source.Path)).ToArray();
         var visits = proposed.Evaluation.Includes.SelectMany(include => include.Resolution.Sources).Count(file => PathComparer.Equals(file.Path, source.Path));
-        WccUnitTypeCreationRuntime.Validate(edit.Spec, capture, context, plan, cancellationToken: cancellationToken, creationSource: source);
-        WccUnitTypeCreationRuntime.Validate(edit.Spec, candidateCapture, context, plan,
+        WccUnitTypeCreationRuntime.ValidateForSave(edit.Spec, capture, context, plan, baseline.Diagnostics, cancellationToken: cancellationToken, creationSource: source);
+        WccUnitTypeCreationRuntime.ValidateForSave(edit.Spec, candidateCapture, context, plan, baseline.Diagnostics,
             expectCreatedType: context.CampaignDefine is not null, cancellationToken: cancellationToken, creationSource: source);
         if (context.CampaignDefine is null)
         {

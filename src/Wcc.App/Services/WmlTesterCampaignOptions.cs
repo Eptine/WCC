@@ -1,4 +1,24 @@
+using System.Collections.Generic;
+using Wcc.Core.Wml.Checking;
+
 namespace Wcc.App.Services;
+
+/// <summary>Run selection shared by the interactive Tester and the saved-project worker.</summary>
+internal sealed record WmlTesterCheckModules(bool Structure = true, bool References = true,
+    bool Formatting = true, bool Resources = true)
+{
+    public static WmlTesterCheckModules All { get; } = new();
+
+    public IReadOnlyList<WmlCheckModuleId> Selected()
+    {
+        var modules = new List<WmlCheckModuleId>(4);
+        if (Structure) modules.Add(WmlCheckModuleId.Structure);
+        if (References) modules.Add(WmlCheckModuleId.References);
+        if (Formatting) modules.Add(WmlCheckModuleId.Formatting);
+        if (Resources) modules.Add(WmlCheckModuleId.Resources);
+        return modules.AsReadOnly();
+    }
+}
 
 /// <summary>Explicit run-local context. Empty entry keeps independent authored-file checks.</summary>
 public sealed record WmlTesterCampaignOptions(string EntryPath = "", string DifficultyDefine = "")

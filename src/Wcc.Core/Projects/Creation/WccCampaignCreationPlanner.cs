@@ -303,7 +303,7 @@ public static class WccCampaignCreationPlanner
         (starter ? "A small starter scenario is included. Replace its map and story as your campaign develops.\n" :
             "This is an incomplete authoring scaffold, not a playable campaign yet. Add a first scenario and set first_scenario in _main.cfg before playing or strict schema validation.\n") +
         "Open _main.cfg in WCC to continue editing. Empty content directories are intentional; utils, units and scenarios are already included.\n" +
-        "The add-on folder ID and difficulty defines are stable authoring identities; difficulty labels, descriptions and icons may be changed. WCC v0.1 does not add or remove difficulties after creation.\n" +
+        "Keep the add-on folder ID and difficulty defines stable. You can edit the difficulty labels, descriptions and icons in the Campaign tab.\n" +
         "Keep the complete .wcc folder when sharing or backing up this project. It holds portable authoring identities, ownership and dependency/chapter recipes; Wesnoth uses the ordinary WML files.\n" +
         "A folder outside Wesnoth's add-ons directory is editable in WCC but must be copied or deployed there before playing.\n";
 }

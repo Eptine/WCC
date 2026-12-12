@@ -32,7 +32,7 @@ public partial class AppShellViewModel
             !CampaignEditor.CanAttachCampaignDependencySource ||
             _dependencyNoticeEvidence is not { } evidence ||
             !ReferenceEquals(evidence.Project, CampaignEditor.CurrentProject) ||
-            !ReferenceEquals(evidence.Snapshot, LibrarySnapshot)) return;
+            !ReferenceEquals(evidence.Snapshot, ProjectSourceSnapshot)) return;
 
         // Reference candidates can be optional/inactive. Only declared requirements
         // belong in the opening notice; the full inventory remains in Dependencies.
@@ -67,7 +67,7 @@ public partial class AppShellViewModel
             // A dialog/picker is a request, never authority. Navigation, refresh,
             // new drafts and another source operation revoke its captured context.
             if (!IsCurrent() || version != _dependencySourceSessionVersion ||
-                !ReferenceEquals(evidence.Snapshot, LibrarySnapshot)) return;
+                !ReferenceEquals(evidence.Snapshot, ProjectSourceSnapshot)) return;
             foreach (var folder in decision.SourceFolders.Distinct(OperatingSystem.IsWindows()
                          ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal))
             {

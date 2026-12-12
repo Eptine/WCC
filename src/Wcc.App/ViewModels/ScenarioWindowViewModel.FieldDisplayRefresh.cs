@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using Wcc.Core.Instrumentation;
 using Wcc.Core.Scenarios;
 
 namespace Wcc.App.ViewModels;
@@ -64,6 +65,7 @@ public partial class ScenarioWindowViewModel
         // Called under the existing collection gate, never around an arbitrary
         // RunUiSync delegate. Headless callers can synchronize on another thread.
         if (_fieldDisplayDeferralDepth != 0 || _flushingFieldDisplay) return;
+        using var measurement = WccResolverPerformance.Measure("scenario.fields.publish");
         _flushingFieldDisplay = true;
         var refreshUnitRows = false;
         try
@@ -79,6 +81,7 @@ public partial class ScenarioWindowViewModel
                 {
                     refreshUnitRows = true;
                     _editingStateDisplayRefreshPending = false;
+                    using var editing = WccResolverPerformance.Measure("scenario.fields.flush", "editing state");
                     try { RaiseEditingStateChangedCore(); }
                     catch
                     {
@@ -93,6 +96,7 @@ public partial class ScenarioWindowViewModel
                 {
                     refreshUnitRows = true;
                     _musicScheduleDisplayRefreshPending = false;
+                    using var music = WccResolverPerformance.Measure("scenario.fields.flush", "music and schedule");
                     try { RefreshWccMusicScheduleEditorsNow(); }
                     catch
                     {
@@ -105,6 +109,7 @@ public partial class ScenarioWindowViewModel
                 {
                     var routes = _inlineDraftDisplayRoutes.Values.ToArray();
                     _inlineDraftDisplayRoutes.Clear();
+                    using var drafts = WccResolverPerformance.Measure("scenario.fields.flush", "inline drafts");
                     try { RefreshWccInlineDraftFieldEditorsNow(routes); }
                     catch
                     {
@@ -121,6 +126,7 @@ public partial class ScenarioWindowViewModel
                 _fieldEditorRefreshPending = false;
                 try
                 {
+                    using var fields = WccResolverPerformance.Measure("scenario.fields.flush", full ? "scalar fields and rows" : "field rows");
                     if (full) RaiseInitialScalarFieldsChangedCore();
                     else RefreshWccInitialFieldEditorsNow();
                 }
@@ -137,11 +143,13 @@ public partial class ScenarioWindowViewModel
         finally
         {
             _flushingFieldDisplay = false;
-            if (refreshUnitRows) RefreshWccInitialUnitRows();
             // Broader capability observers saw the temporary guard above. A
             // targeted draft did not notify them and needs no restoration pass.
             if (refreshUnitRows)
             {
+                using (WccResolverPerformance.Measure("scenario.fields.flush", "unit rows"))
+                    RefreshWccInitialUnitRows();
+                using var callbacks = WccResolverPerformance.Measure("scenario.fields.flush", "final notifications");
                 OnPropertyChanged(nameof(CanAddWccDialogueGraph));
                 OnPropertyChanged(nameof(CanAddWccEventFromPreset));
             }

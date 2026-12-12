@@ -66,12 +66,15 @@ public partial class AppShellViewModel
         }
     }
 
-    private void StartCampaignEntryMembershipRefresh()
+    private void StartCampaignEntryMembershipRefresh(WccCampaignPreparedGameplay? prepared = null)
     {
         var catalog = CampaignEditor.CampaignEntryCatalog;
-        if (ReferenceEquals(catalog, _campaignEntryMembershipSource)) return;
         var sourceProject = CampaignEditor.CurrentProject;
-        var snapshot = LibrarySnapshot;
+        if (_suspendedOrdinaryScenario is { } suspended && (!ReferenceEquals(suspended.Project, sourceProject) ||
+            suspended.NavigationRequest != _campaignEntryNavigationRequestVersion || catalog is { Entries.Count: > 1 }))
+            _suspendedOrdinaryScenario = null;
+        if (ReferenceEquals(catalog, _campaignEntryMembershipSource)) return;
+        var snapshot = ProjectSourceSnapshot;
         var previousCancellation = _campaignEntryMembershipCancellation;
         _campaignEntryMembershipCancellation = null;
         previousCancellation?.Cancel();
@@ -80,7 +83,7 @@ public partial class AppShellViewModel
         var requestVersion = _campaignEntryNavigationRequestVersion;
         bool CurrentSource() => resetVersion == _campaignEntryMembershipWorkVersion &&
             requestVersion == _campaignEntryNavigationRequestVersion && ReferenceEquals(catalog, CampaignEditor.CampaignEntryCatalog) &&
-            ReferenceEquals(sourceProject, CampaignEditor.CurrentProject) && ReferenceEquals(snapshot, LibrarySnapshot);
+            ReferenceEquals(sourceProject, CampaignEditor.CurrentProject) && ReferenceEquals(snapshot, ProjectSourceSnapshot);
         _campaignEntryMembershipSource = catalog;
         _campaignEntryMemberships.Clear();
         _campaignScenarioInspections.Clear();
@@ -126,10 +129,23 @@ public partial class AppShellViewModel
             _campaignEntryMembershipTask = Task.CompletedTask;
             SetCampaignEntryNavigationBusy(false);
             if (!CurrentSource()) return;
-            if (catalog.IsComplete && rows.Any(row => row.IsUnresolvedCampaignMembership || row.CampaignEntry is not null ||
-                    row.Membership is not null || row.Navigation is not null || row.NeedsCampaignMembershipRefresh))
+            if (catalog.IsComplete && (_suspendedOrdinaryScenario is not null || rows.Any(row => row.IsUnresolvedCampaignMembership || row.CampaignEntry is not null ||
+                    row.Membership is not null || row.Navigation is not null || row.NeedsCampaignMembershipRefresh)))
                 RestoreOrdinaryCampaignScenarioRows(project, catalog, CurrentSource);
-            else ConfigureCampaignEntryInspection();
+            else
+            {
+                // Literal discovery bootstraps a project before its captured menu
+                // can resolve helpers and amendments that affect the play plan.
+                if (IsProjectScenarioWorkspace && !HasPendingEditorChanges &&
+                    CampaignEditor.CurrentOrdinaryCampaignPlan(project, snapshot, catalog.Menu.Context.TargetCompatibility) is { } plan &&
+                    !ReferenceEquals(_campaignFieldEvaluationPlan, plan))
+                {
+                    _campaignFieldEvaluationPlan = plan;
+                    ScenarioEditor.SetEvaluationPlan(plan);
+                    if (!CurrentSource()) return;
+                }
+                ConfigureCampaignEntryInspection();
+            }
             return;
         }
 
@@ -140,7 +156,7 @@ public partial class AppShellViewModel
         // all navigation with the same preprocessor, retaining only compact rows.
         var selected = CampaignEditor.SelectedCampaignEntry;
         _campaignEntryMembershipTask = BuildCampaignEntryMembershipsAsync(project, catalog, cancellation.Token,
-            IsGlobalSaveBusy && selected is not null ? new[] { selected } : null);
+            IsGlobalSaveBusy && selected is not null ? new[] { selected } : null, prepared);
     }
 
     private sealed record CampaignEntryDetail(WccCampaignScenarioCatalogProjection Membership,
@@ -152,9 +168,9 @@ public partial class AppShellViewModel
     }
 
     private static CampaignEntryDetail ReadCampaignEntryDetail(WccCampaignEntryCatalogProjection catalog,
-        WccCampaignEntry entry, CancellationToken cancellationToken)
+        WccCampaignEntry entry, CancellationToken cancellationToken, WccCampaignPreparedGameplay? prepared = null)
     {
-        var membership = WccCampaignScenarioCatalog.Project(catalog.Capture, entry, cancellationToken);
+        var membership = WccCampaignScenarioCatalog.ProjectForScenarioDisplay(catalog.Capture, entry, prepared, cancellationToken);
         var inspection = membership.HasOutputLimitFailure
             ? WccCampaignScenarioCatalog.ProjectInspection(catalog.Capture, entry, cancellationToken) : null;
         return new(membership, inspection);
@@ -175,11 +191,11 @@ public partial class AppShellViewModel
 
     private async Task BuildCampaignEntryMembershipsAsync(WccProject project,
         WccCampaignEntryCatalogProjection catalog, CancellationToken cancellationToken,
-        IReadOnlyList<WccCampaignEntry>? entries)
+        IReadOnlyList<WccCampaignEntry>? entries, WccCampaignPreparedGameplay? preparedGameplay)
     {
         var previousRows = CampaignEditor.CaptureCampaignScenarioRows().Select(CampaignScenarioNavigationHint).ToArray();
         var previousMembership = _activeCampaignScenarioRow?.MembershipIdentity;
-        var snapshot = LibrarySnapshot;
+        var snapshot = ProjectSourceSnapshot;
         var navigationVersion = _campaignEntryNavigationVersion;
         var requestVersion = _campaignEntryNavigationRequestVersion;
         var workVersion = ++_campaignEntryMembershipWorkVersion;
@@ -187,21 +203,26 @@ public partial class AppShellViewModel
         bool Current() => !cancellationToken.IsCancellationRequested &&
             workVersion == _campaignEntryMembershipWorkVersion && navigationVersion == _campaignEntryNavigationVersion &&
             requestVersion == _campaignEntryNavigationRequestVersion && ReferenceEquals(project, CampaignEditor.CurrentProject) &&
-            ReferenceEquals(catalog, CampaignEditor.CampaignEntryCatalog) && ReferenceEquals(snapshot, LibrarySnapshot) &&
+            ReferenceEquals(catalog, CampaignEditor.CampaignEntryCatalog) && ReferenceEquals(snapshot, ProjectSourceSnapshot) &&
             ReferenceEquals(selected, CampaignEditor.SelectedCampaignEntry);
         await Task.Yield();
         try
         {
             if (selected is null || !Current()) return;
+            var measure = CaptureSavePhaseMeasurements();
             var prepared = await MeasureSavePhaseAsync("Read campaign contexts and navigation", () => Task.Run(() =>
             {
-                var detail = ReadCampaignEntryDetail(catalog, selected, cancellationToken);
-                var navigation = new Dictionary<string, WccCampaignScenarioNavigationProjection>(StringComparer.Ordinal)
-                { [selected.Identity] = detail.Navigation };
+                CampaignEntryDetail detail;
+                using (measure?.Invoke("Read selected campaign entry"))
+                    detail = ReadCampaignEntryDetail(catalog, selected, cancellationToken, preparedGameplay);
+                var navigation = new Dictionary<string, WccCampaignScenarioNavigationProjection>(StringComparer.Ordinal);
+                using (measure?.Invoke("Build selected campaign navigation"))
+                    navigation[selected.Identity] = detail.Navigation;
                 foreach (var entry in entries ?? catalog.Entries)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    if (!ReferenceEquals(entry, selected))
+                    if (ReferenceEquals(entry, selected)) continue;
+                    using (measure?.Invoke("Read other campaign entry navigation"))
                         navigation[entry.Identity] = WccCampaignScenarioCatalog.ProjectNavigation(catalog.Capture, entry, cancellationToken);
                 }
                 return (Detail: detail, Navigation: navigation);
@@ -263,6 +284,12 @@ public partial class AppShellViewModel
             // Package topology changes retain their exact checked transition receipt.
             if (requestedRow is null && IsGlobalSaveBusy && ScenarioEditor.CurrentScenarioAsset is null &&
                 !NeedsCheckedPackageWorkspacePublication) selected = null;
+            if (requestedRow is null && selected is null && catalog.Entries.Count == 1 &&
+                !CampaignEditor.RequiresManagedChapterScenarioNavigation && ScenarioSession.Scope == WccEditorSessionScope.Project &&
+                ScenarioEditor.CurrentScenarioAsset is { } asset && project.ProjectScenarioFiles.Contains(asset) &&
+                ScenarioEditor.SelectedScenario?.Document is { } document && asset.Documents.Contains(document))
+                _suspendedOrdinaryScenario = new(project, detail.Membership.Entry.CampaignId, _campaignEntryNavigationRequestVersion,
+                    asset, asset.Documents.IndexOf(document), document.InternalId, asset.RawTextSnapshot);
             PublishCampaignEntrySelection(detail.Membership.Entry, selected);
             if (!isCurrent()) return false;
             Status = detail.Inspection is { IsComplete: true }
@@ -282,6 +309,7 @@ public partial class AppShellViewModel
         return CampaignEditor.WithCampaignScenarioRows(_ =>
         {
             var rows = new List<ProjectScenarioFileVm>();
+            Func<string, string?, WmlStaticSource?>? findSource = null;
             foreach (var entry in catalog.Entries)
             {
                 var first = true;
@@ -309,10 +337,8 @@ public partial class AppShellViewModel
                 {
                     if (reached.OwnerSourcePath is not { } path || ProjectSession.RootPath is not { } projectRoot ||
                         !IsPathInsideRoot(projectRoot, path)) continue;
-                    var sources = catalog.Capture.Sources.Where(source => PathsEqual(source.Path, path) &&
-                        source.ContentHash == reached.OwnerSourceContentHash).Take(2).ToArray();
-                    if (sources.Length != 1) continue;
-                    var source = sources[0];
+                    findSource ??= IndexCampaignScenarioSources(catalog.Capture.Sources);
+                    if (findSource(path, reached.OwnerSourceContentHash) is not { } source) continue;
                     var asset = project.ProjectScenarioFiles.FirstOrDefault(item => PathsEqual(item.SourcePath, source.Path));
                     if (asset is null)
                     {
@@ -347,6 +373,24 @@ public partial class AppShellViewModel
             }
             return rows;
         });
+    }
+
+    private static Func<string, string?, WmlStaticSource?> IndexCampaignScenarioSources(IEnumerable<WmlStaticSource> sources)
+    {
+        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var byPath = sources.ToLookup(source => NormalizeSourceLookupPath(source.Path), comparer);
+        return (path, hash) =>
+        {
+            if (NormalizeSourceLookupPath(path) is not { } key) return null;
+            WmlStaticSource? match = null;
+            foreach (var source in byPath[key])
+            {
+                if (source.ContentHash != hash) continue;
+                if (match is not null) return null;
+                match = source;
+            }
+            return match;
+        };
     }
 
     private static int? CampaignScenarioDocumentIndex(ProjectScenarioFileVm row)
@@ -481,11 +525,11 @@ public partial class AppShellViewModel
         {
             var navigationVersion = _campaignEntryNavigationVersion;
             var workVersion = _campaignEntryMembershipWorkVersion;
-            var snapshot = LibrarySnapshot;
+            var snapshot = ProjectSourceSnapshot;
             SetCampaignEntryNavigationBusy(true);
             if (requestVersion != _campaignEntryNavigationRequestVersion || navigationVersion != _campaignEntryNavigationVersion ||
                 !ReferenceEquals(project, CampaignEditor.CurrentProject) || session != ProjectSession ||
-                !ReferenceEquals(catalog, CampaignEditor.CampaignEntryCatalog) || !ReferenceEquals(snapshot, LibrarySnapshot))
+                !ReferenceEquals(catalog, CampaignEditor.CampaignEntryCatalog) || !ReferenceEquals(snapshot, ProjectSourceSnapshot))
             {
                 if (workVersion == _campaignEntryMembershipWorkVersion) SetCampaignEntryNavigationBusy(false);
                 RestoreCampaignScenarioSelectionToCurrentEditorAsset();
@@ -517,7 +561,7 @@ public partial class AppShellViewModel
         WccEditorSessionContext session, long requestVersion, long navigationVersion, CancellationToken cancellationToken)
     {
         var workVersion = ++_campaignEntryMembershipWorkVersion;
-        var snapshot = LibrarySnapshot;
+        var snapshot = ProjectSourceSnapshot;
         var previousRows = CampaignEditor.CaptureCampaignScenarioRows().Select(CampaignScenarioNavigationHint).ToArray();
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken,
             _campaignEntryMembershipCancellation?.Token ?? CancellationToken.None);
@@ -525,7 +569,7 @@ public partial class AppShellViewModel
         bool Current() => (committing || !cancellation.IsCancellationRequested) && workVersion == _campaignEntryMembershipWorkVersion &&
             requestVersion == _campaignEntryNavigationRequestVersion && navigationVersion == _campaignEntryNavigationVersion &&
             ReferenceEquals(project, CampaignEditor.CurrentProject) && session == ProjectSession &&
-            ReferenceEquals(catalog, CampaignEditor.CampaignEntryCatalog) && ReferenceEquals(snapshot, LibrarySnapshot);
+            ReferenceEquals(catalog, CampaignEditor.CampaignEntryCatalog) && ReferenceEquals(snapshot, ProjectSourceSnapshot);
         await Task.Yield();
         try
         {
@@ -574,11 +618,11 @@ public partial class AppShellViewModel
     {
         var project = CampaignEditor.CurrentProject;
         var catalog = CampaignEditor.CampaignEntryCatalog;
-        var snapshot = LibrarySnapshot;
+        var snapshot = ProjectSourceSnapshot;
         var navigation = _campaignEntryNavigationVersion;
         var request = _campaignEntryNavigationRequestVersion;
         bool IsCurrentPublication() => ReferenceEquals(project, CampaignEditor.CurrentProject) &&
-            ReferenceEquals(catalog, CampaignEditor.CampaignEntryCatalog) && ReferenceEquals(snapshot, LibrarySnapshot) &&
+            ReferenceEquals(catalog, CampaignEditor.CampaignEntryCatalog) && ReferenceEquals(snapshot, ProjectSourceSnapshot) &&
             navigation == _campaignEntryNavigationVersion && request == _campaignEntryNavigationRequestVersion &&
             ReferenceEquals(entry, CampaignEditor.SelectedCampaignEntry) && ReferenceEquals(row, _activeCampaignScenarioRow) &&
             (row is null || ReferenceEquals(row.CampaignEntry, entry) && CampaignEditor.ScenarioFiles.Contains(row));
@@ -594,6 +638,7 @@ public partial class AppShellViewModel
         if (row is null) ScenarioEditor.RevokeCampaignScenarioEvaluation();
         if (!IsCurrentPublication()) return;
         _campaignFieldEvaluationPlan = entry?.Plan;
+        UnitEditor.ConfigureUnitConditionPlan(UnitSession.Scope == WccEditorSessionScope.Project ? _campaignFieldEvaluationPlan : null);
         ScenarioEditor.SetEvaluationPlan(entry?.Plan);
         if (catalog?.Capture.EntrySource is { } root)
         {
@@ -628,7 +673,7 @@ public partial class AppShellViewModel
         }
         else
         {
-            ScenarioEditor.LoadFromText("(no resolved scenario in this entry)", "");
+            ScenarioEditor.LoadFromText(EmptyCampaignScenarioSource, "");
             if (!IsCurrentPublication()) return;
             ScenarioSession = WccEditorSessionContext.Empty;
             if (!IsCurrentPublication()) return;
@@ -668,7 +713,7 @@ public partial class AppShellViewModel
             row.CampaignEntry is not { Plan: { } plan } entry || !ReferenceEquals(entry, CampaignEditor.SelectedCampaignEntry) ||
             !ReferenceEquals(_campaignFieldEvaluationPlan, plan) || row.Membership is not { } membership ||
             CampaignEditor.CampaignEntryCatalog is not { Capture.EntrySource: { } main } catalog ||
-            !ReferenceEquals(_campaignEntryMembershipSource, catalog) || LibrarySnapshot is not { } snapshot ||
+            !ReferenceEquals(_campaignEntryMembershipSource, catalog) || ProjectSourceSnapshot is not { } snapshot ||
             !_campaignEntryMemberships.TryGetValue(entry.Identity, out var scenarios) || !scenarios.IsComplete ||
             !ReferenceEquals(scenarios.Entry, entry) || !scenarios.Scenarios.Any(item => ReferenceEquals(item, membership)) ||
             !ReferenceEquals(row.Asset, ScenarioEditor.CurrentScenarioAsset) ||
@@ -687,7 +732,7 @@ public partial class AppShellViewModel
         ScenarioEditor.SetCampaignEntryInspection(ScenarioSession.Scope == WccEditorSessionScope.Project && CampaignEditor.RequiresSelectedCampaignAdapter);
         var row = _activeCampaignScenarioRow;
         var catalog = CampaignEditor.CampaignEntryCatalog;
-        var snapshot = LibrarySnapshot;
+        var snapshot = ProjectSourceSnapshot;
         var project = CampaignEditor.CurrentProject;
         var inspection = ScenarioSession.Scope == WccEditorSessionScope.Project && row?.CampaignEntry is { } entry &&
             entry.Identity == CampaignEditor.SelectedCampaignEntry?.Identity
@@ -697,11 +742,11 @@ public partial class AppShellViewModel
             ? _campaignEntryMemberships.GetValueOrDefault(selected.Identity) : null;
         ScenarioEditor.SetCampaignScenarioEvaluation(catalog, evaluated, row?.Membership, snapshot,
             () => ReferenceEquals(project, CampaignEditor.CurrentProject) && ReferenceEquals(catalog, CampaignEditor.CampaignEntryCatalog) &&
-                ReferenceEquals(snapshot, LibrarySnapshot) && ReferenceEquals(row, _activeCampaignScenarioRow) &&
+                ReferenceEquals(snapshot, ProjectSourceSnapshot) && ReferenceEquals(row, _activeCampaignScenarioRow) &&
                 row?.CampaignEntry?.Identity == CampaignEditor.SelectedCampaignEntry?.Identity);
         ScenarioEditor.SetCampaignScenarioInspection(catalog?.Capture, inspection, row?.Membership, snapshot,
             () => ReferenceEquals(project, CampaignEditor.CurrentProject) && ReferenceEquals(catalog, CampaignEditor.CampaignEntryCatalog) &&
-                ReferenceEquals(snapshot, LibrarySnapshot) && ReferenceEquals(row, _activeCampaignScenarioRow) &&
+                ReferenceEquals(snapshot, ProjectSourceSnapshot) && ReferenceEquals(row, _activeCampaignScenarioRow) &&
                 row?.CampaignEntry?.Identity == CampaignEditor.SelectedCampaignEntry?.Identity);
         var scalar = CaptureSelectedScenarioSourceBinding(false);
         ScenarioEditor.SetSelectedScenarioSourceBinding(scalar is null ? null :
@@ -730,14 +775,19 @@ public partial class AppShellViewModel
         // Repeating that comparison for every preceding unit owner makes multiunit
         // source files unnecessarily expensive. No owner graph escapes this refresh.
         var openingsBySource = new Dictionary<WmlStaticSource, List<int>>(ReferenceEqualityComparer.Instance);
-        foreach (var owner in context.Projection.Owners)
+        if (context.HasRegisteredUnitOpeningInventory)
         {
-            if (owner.TagName != "unit_type" || owner.Parent is not { TagName: "units", Parent: null } ||
-                owner.OpeningOrigin is not { } opening) continue;
-            if (!openingsBySource.TryGetValue(opening.Source, out var offsets))
-                openingsBySource.Add(opening.Source, offsets = new());
-            offsets.Add(opening.StartOffset);
+            foreach (var opening in context.RegisteredUnitOpenings)
+                AddOpening(opening.Source, opening.OpeningOffset);
         }
+        else if (context.Projection.HasCompleteOwnerInventory)
+            foreach (var owner in context.Projection.Owners)
+            {
+                if (owner.TagName != "unit_type" || owner.Parent is not { TagName: "units", Parent: null } ||
+                    owner.OpeningOrigin is not { } opening) continue;
+                AddOpening(opening.Source, opening.StartOffset);
+            }
+        else return (_, _) => true;
         var sourceOpenings = openingsBySource.Select(item => (Source: item.Key, Offsets: item.Value.ToArray())).ToArray();
         var offsetsByAsset = new Dictionary<UnitFileAsset, int[]>(ReferenceEqualityComparer.Instance);
         return (asset, document) =>
@@ -757,6 +807,13 @@ public partial class AppShellViewModel
             if (index < 0) index = ~index;
             return index < offsets.Length && offsets[index] < document.BlockSpan.EndIndexExclusive;
         };
+
+        void AddOpening(WmlStaticSource source, int offset)
+        {
+            if (!openingsBySource.TryGetValue(source, out var offsets))
+                openingsBySource.Add(source, offsets = new());
+            offsets.Add(offset);
+        }
     }
 
     private void SetCampaignEntryNavigationBusy(bool busy)

@@ -15,6 +15,18 @@ internal sealed record CampaignUnitTypeUpdateBinding(WccScenarioFieldEditSession
 
 public partial class CampaignWindowViewModel
 {
+    internal string? CurrentUnitAuthoringDomain()
+    {
+        lock (_campaignFieldGate)
+        {
+            var source = _campaignProjection?.Source;
+            var opening = _campaignMenuOwner?.OpeningOrigin;
+            return source is not null && opening is not null && opening.Source.ContentHash == source.ContentHash &&
+                string.Equals(opening.Source.Path, source.Path, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)
+                ? WmlTextDomainCapture.BeforeOffset(source.Text, opening.StartOffset) : null;
+        }
+    }
+
     internal CampaignUnitTypeUpdateBinding? CaptureCampaignUnitTypeUpdateBinding(out string? problem)
     {
         lock (_campaignFieldGate)
@@ -40,11 +52,7 @@ public partial class CampaignWindowViewModel
                         ReferenceEquals(plan, EffectiveCampaignPlan) && ReferenceEquals(source, _campaignProjection?.Source) &&
                         IsCurrentCampaignMenuSource(source);
             }
-            var opening = _campaignMenuOwner?.OpeningOrigin;
-            var domain = opening is not null &&
-                string.Equals(opening.Source.Path, source.Path, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) &&
-                opening.Source.ContentHash == source.ContentHash
-                    ? WmlTextDomainCapture.BeforeOffset(source.Text, opening.StartOffset) : null;
+            var domain = CurrentUnitAuthoringDomain();
             if (WccCampaignCreationTokenPolicy.ValidateTextDomain(domain) is { } domainProblem)
             { problem = "The campaign needs its explicit authoring textdomain before copying unit dependencies: " + domainProblem; return null; }
             return new(state, domain!, plan.Contexts, Current);
@@ -53,25 +61,27 @@ public partial class CampaignWindowViewModel
 
     internal async Task<WccProjectSourceEditResult?> SaveCampaignUnitTypeUpdateAsync(
         WccProjectSourceEditCoordinator coordinator, CampaignUnitTypeUpdateBinding binding,
-        WccUnitTypeUpdateEdit edit, Func<bool> isCurrent, CancellationToken cancellationToken)
+        WccUnitTypeUpdateEdit edit, Func<bool> isCurrent, Func<WccProjectSourceEditRequest, Task<WccProjectSourceEditResult>> prepare,
+        CancellationToken cancellationToken)
     {
         if (!binding.IsCurrent() || !isCurrent())
         { Status = "The unit or campaign context changed before checking. Your edits remain open."; return null; }
-        coordinator.SetSession([binding.State]);
         void Invalidate() => coordinator.InvalidateSession();
         CollectedSaveAuthorityChanging += Invalidate;
         try
         {
+            if (!await coordinator.SetSessionAsync([binding.State], cancellationToken) || !binding.IsCurrent() || !isCurrent())
+            { Status = "The unit or campaign context changed while preparing the save. Your edits remain open."; return null; }
             lock (_campaignFieldGate)
             {
-                _campaignFieldSession.Invalidate();
+                _campaignSaveCoordinator.InvalidateSession();
                 _campaignSaveBusy = true;
-                _campaignFieldStatus = Status = "Checking the unit and its dependencies in every declared context…";
+                _campaignFieldStatus = Status = "Checking the unit save…";
                 RaiseCampaignFieldsChanged();
             }
             if (!binding.IsCurrent() || !isCurrent()) return null;
             var request = new WccProjectSourceEditRequest(binding.State.Source) { UnitTypeUpdate = edit };
-            var prepared = await Task.Run(async () => await coordinator.PrepareAsync([request], cancellationToken), cancellationToken);
+            var prepared = await prepare(request);
             if (!prepared.IsPrepared || prepared.Ticket is null) return prepared;
             if (!binding.IsCurrent() || !isCurrent())
             { Status = "The unit changed during checking. Your edits remain open."; return null; }

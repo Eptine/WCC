@@ -12,6 +12,7 @@ public sealed class PresetManagerItemVm : ViewModelBase
 {
     public required string InternalId { get; init; }
     public WccEntityId? LibraryEntityId { get; init; }
+    internal System.Func<AppShellViewModel, string?, bool>? ProjectDefinitionMutation { get; init; }
     public required string ValueId { get; init; }
     public required string DisplayName { get; init; }
     public required string SecondaryText { get; init; }

@@ -9,6 +9,11 @@ namespace Wcc.Core.Wml.Checking;
 /// </summary>
 public sealed class WmlMusicResourceCheckModule(WmlCheckReferenceContext? context = null) : IWmlCheckModule
 {
+    private readonly Func<WmlStaticEvaluationResult, CancellationToken, WmlStaticScalarProjection> _project =
+        WmlStaticScalarProjection.Create;
+    internal WmlMusicResourceCheckModule(WmlCheckReferenceContext? context,
+        Func<WmlStaticEvaluationResult, CancellationToken, WmlStaticScalarProjection> project) : this(context)
+        => _project = project;
     private static readonly StringComparer PathComparer = OperatingSystem.IsWindows()
         ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 
@@ -46,7 +51,7 @@ public sealed class WmlMusicResourceCheckModule(WmlCheckReferenceContext? contex
         var findings = new Dictionary<FindingKey, FindingGroup>();
         var deferred = new Dictionary<(string Path, string Kind, string Site), DeferredGroup>();
         var visits = new HashSet<string>(PathComparer);
-        var skipped = new Dictionary<string, List<string>>(PathComparer);
+        var skipped = new List<(WmlCheckCampaignEvaluation Context, string FirstPath, int FileCount)>();
         var lookupCache = new Dictionary<string, WmlStaticIncludeResolution>(StringComparer.Ordinal);
         foreach (var evaluation in campaign.Evaluations)
         {
@@ -62,19 +67,16 @@ public sealed class WmlMusicResourceCheckModule(WmlCheckReferenceContext? contex
                     : include.IncludePath.EndsWith(".map", StringComparison.Ordinal) || include.IncludePath.EndsWith(".mask", StringComparison.Ordinal) ? "map" : null;
                 if (kind is null || !TryOriginsLocation(include.InvocationOrigins, out var includeLocation, out var includeCaller, out var includeRelated)) continue;
                 CheckFilename(kind, kind == "lua" ? "Lua file" : "Map", include.IncludePath, null, [], false,
-                    includeLocation!, includeCaller!, includeRelated, evaluation.Label, false);
+                    includeLocation!, includeCaller!, includeRelated, evaluation, false);
             }
-            if (!evaluation.Evaluation.IsComplete)
+            var projection = evaluation.Evaluation.IsComplete || evaluation.Evaluation.HasOnlyLocalInvocationFailures
+                ? _project(evaluation.Evaluation, cancellationToken) : null;
+            if (projection is null || (!evaluation.Evaluation.IsComplete && projection.Diagnostics.Count != 0))
             {
-                foreach (var path in reached)
-                {
-                    if (!skipped.TryGetValue(path, out var labels)) skipped.Add(path, labels = []);
-                    labels.Add(evaluation.Label);
-                }
+                if (reached.Length > 0) skipped.Add((evaluation, reached[0], reached.Length));
                 continue;
             }
 
-            var projection = WmlStaticScalarProjection.Create(evaluation.Evaluation, cancellationToken);
             var resources = WmlCheckResourceProjection.Create(evaluation.Evaluation, projection,
                 tag => tag == "binary_path" || WmlResourceFieldCatalog.IsEligibleOwner(tag), cancellationToken);
             var valueOrigins = new WmlCheckResourceValueOrigins(evaluation.Evaluation, cancellationToken);
@@ -155,27 +157,27 @@ public sealed class WmlMusicResourceCheckModule(WmlCheckReferenceContext? contex
                             {
                                 Add("resources.lua.dynamic", WmlCheckSeverity.Information, luaLocation,
                                     "This Lua file call has a computed or unsupported path.",
-                                    "Only literal first arguments to wesnoth.require and wesnoth.dofile are checked. Lua is not executed and aliases or runtime scope are not inferred.", evaluation.Label, related);
+                                    "Only literal first arguments to wesnoth.require and wesnoth.dofile are checked. Lua is not executed and aliases or runtime scope are not inferred.", evaluation, related);
                                 continue;
                             }
                             if (lua.Filename.StartsWith("./", StringComparison.Ordinal) || lua.IsRequire && !lua.Filename.EndsWith(".lua", StringComparison.Ordinal))
                             {
                                 Add("resources.lua.needs-context", WmlCheckSeverity.Information, luaLocation,
                                     $"Lua module '{lua.Filename}' needs runtime lookup context.",
-                                    "Relative Lua paths use the executing script's directory, and require can use runtime modules, directory packages and filename fallbacks. Only explicit captured .lua paths are checked; no fallback or WML-caller directory was guessed.", evaluation.Label, related);
+                                    "Relative Lua paths use the executing script's directory, and require can use runtime modules, directory packages and filename fallbacks. Only explicit captured .lua paths are checked; no fallback or WML-caller directory was guessed.", evaluation, related);
                                 continue;
                             }
                             var syntax = WmlResourceReferenceSyntax.ParseFilename(lua.Filename, cancellationToken);
                             if (!syntax.IsComplete)
                             {
                                 Add("resources.lua.dynamic", WmlCheckSeverity.Information, luaLocation, "This Lua file path needs additional context.",
-                                    string.Join("\n", syntax.Issues.Select(issue => issue.Reason)), evaluation.Label, related);
+                                    string.Join("\n", syntax.Issues.Select(issue => issue.Reason)), evaluation, related);
                                 continue;
                             }
                             foreach (var luaFilename in syntax.Filenames)
                             {
                                 CheckFilename("lua", "Lua file", luaFilename, null, [], resources.HasGlobalUncertainty,
-                                    luaLocation, caller!, related, evaluation.Label, lua.IsRequire);
+                                    luaLocation, caller!, related, evaluation, lua.IsRequire);
                             }
                         }
                         continue;
@@ -193,12 +195,12 @@ public sealed class WmlMusicResourceCheckModule(WmlCheckReferenceContext? contex
                                 "Resolved value: " + decoded.ValueText + "\nField: [" + owner.TagName + "]." + key +
                                 "\n" + Provenance(contribution) +
                                 "\nThe surrounding evaluated WML is structurally uncertain, and an exact, locally paired resource fragment could not be established. Resource checks were deferred without guessing ownership. This is a coverage notice, not a missing-file finding.",
-                                evaluation.Label, related);
+                                evaluation, related);
                         else Add($"resources.{kind}.value-unobserved", WmlCheckSeverity.Information, location!,
                             $"This {kind} value has no proven mapped resource extent.",
                             "Field: [" + owner.TagName + "]." + key + "\nCaptured value: " +
                             (field.ValueText ?? "(unavailable)") + "\n" + Provenance(contribution) +
-                            "\nResource checks were deferred. Structural or value-mapping uncertainty does not establish a runtime filename or a missing file.", evaluation.Label, related);
+                            "\nResource checks were deferred. Structural or value-mapping uncertainty does not establish a runtime filename or a missing file.", evaluation, related);
                         continue;
                     }
                     if (!decoded.IsDecoded)
@@ -206,7 +208,7 @@ public sealed class WmlMusicResourceCheckModule(WmlCheckReferenceContext? contex
                         Add($"resources.{kind}.value-unsupported", WmlCheckSeverity.Information, location!,
                             $"This {kind} value needs additional WML text context.",
                             "Captured value: " + field.ValueText + "\n" + decoded.Issue!.Reason +
-                            "\nNo runtime dependency or missing file was inferred from unsupported value encoding.", evaluation.Label, related);
+                            "\nNo runtime dependency or missing file was inferred from unsupported value encoding.", evaluation, related);
                         continue;
                     }
                     var name = decoded.ValueText;
@@ -221,7 +223,7 @@ public sealed class WmlMusicResourceCheckModule(WmlCheckReferenceContext? contex
                         {
                             var dynamicLocation = LocateDynamicValue(contribution, valueCalls, location!, caller!);
                             Defer("image", dynamicLocation.Location, name,
-                                TerrainTemplateDetails(owner), evaluation.Label, related, RuntimeSourceSite(contribution, dynamicLocation.Location));
+                                TerrainTemplateDetails(owner), evaluation, related, RuntimeSourceSite(contribution, dynamicLocation.Location));
                             continue;
                         }
                         if (fieldKind == WmlResourceFieldKind.TerrainSymbol) name += ".png";
@@ -240,31 +242,36 @@ public sealed class WmlMusicResourceCheckModule(WmlCheckReferenceContext? contex
                         var dynamicLocation = LocateDynamicValue(contribution, valueCalls, location!, caller!);
                         Defer(kind, dynamicLocation.Location, name, "Field: [" + owner.TagName + "]." + key + "\n" +
                             string.Join("\n", parsed.Issues.Select(issue => issue.Reason)) + "\n" + Provenance(contribution),
-                            evaluation.Label, related, RuntimeSourceSite(contribution, dynamicLocation.Location));
+                            evaluation, related, RuntimeSourceSite(contribution, dynamicLocation.Location));
                     }
                     else if (!parsed.IsComplete)
                         Add($"resources.{kind}.syntax-unsupported", WmlCheckSeverity.Information, location!,
                             $"This {kind} reference contains unsupported filename or rendering syntax.",
-                            "Resolved value: " + name + "\n" + string.Join("\n", parsed.Issues.Select(issue => issue.Reason)) + "\nIndependent supported literal filenames retain their own checks.", evaluation.Label, related);
+                            "Resolved value: " + name + "\n" + string.Join("\n", parsed.Issues.Select(issue => issue.Reason)) + "\nIndependent supported literal filenames retain their own checks.", evaluation, related);
                     foreach (var filename in parsed.Filenames)
                     {
                         var filenameLocation = LocateFilename(filename, contribution, valueCalls, location!, caller!);
                         CheckFilename(kind, label, filename, folder, routes, unresolvedBinaryPaths,
-                            filenameLocation.Location, filenameLocation.Caller, related, evaluation.Label, false);
+                            filenameLocation.Location, filenameLocation.Caller, related, evaluation, false);
                     }
                 }
             }
         }
 
-        foreach (var (path, labels) in skipped)
-            diagnostics.Add(Finding("resources.evaluation-partial", WmlCheckSeverity.Information, selected[path].Locate(0),
+        if (skipped.Count != 0)
+        {
+            var location = selected.GetValueOrDefault(KeyPath(campaign.EntryPath)) ?? selected[skipped[0].FirstPath];
+            diagnostics.Add(Finding("resources.evaluation-partial", WmlCheckSeverity.Information, location.Locate(0),
                 "Resource field checks were deferred in incomplete campaign environments.",
-                "Contexts: " + string.Join(", ", labels.Distinct(StringComparer.Ordinal)) +
-                ". Resolve preprocessing findings before interpreting resource fields. Reached resource includes and other complete environments retain their own checks."));
-        foreach (var (path, document) in selected.Where(pair => !visits.Contains(pair.Key)))
-            diagnostics.Add(Finding("resources.source-unvisited", WmlCheckSeverity.Information, document.Locate(0),
-                "This checked source was not visited by the captured campaign environments.",
-                "Its resource references were not checked. Source availability does not establish that the selected campaign includes the file."));
+                string.Join("\n", skipped.Select(item => $"{item.Context.Label}: {item.FileCount} reached file(s).")) +
+                "\nResolve preprocessing findings before interpreting resource fields. Reached resource includes and other complete environments retain their own checks.") with
+                { AffectedContexts = WmlCheckDiagnosticContexts.From(skipped.Select(item => item.Context)) });
+        }
+        if (!campaign.HasVisitedWholeCampaign)
+            foreach (var (path, document) in selected.Where(pair => !visits.Contains(pair.Key)))
+                diagnostics.Add(Finding("resources.source-unvisited", WmlCheckSeverity.Information, document.Locate(0),
+                    "This checked source was not visited by the captured campaign environments.",
+                    "Its resource references were not checked. Source availability does not establish that the selected campaign includes the file."));
         foreach (var ((_, kind, _), group) in deferred)
         {
             var locations = group.Locations.OrderBy(item => item.StartOffset).ToArray();
@@ -273,15 +280,20 @@ public sealed class WmlMusicResourceCheckModule(WmlCheckReferenceContext? contex
                 "Macros were expanded in the captured campaign context. These resulting filenames share a dynamic source and still depend on game state or generated rule values; they were not reported as missing files.\n" +
                 string.Join("\n", group.Examples) +
                 "\nIndependent supported literal filenames retain their own checks. Related locations identify the other occurrences and definitions.\n\nContexts: " +
-                string.Join(", ", group.Labels.Distinct(StringComparer.Ordinal))) with
+                string.Join(", ", group.Contexts.Select(item => item.Label).Distinct(StringComparer.Ordinal))) with
             {
+                AffectedContexts = WmlCheckDiagnosticContexts.From(group.Contexts),
                 RelatedLocations = Array.AsReadOnly(locations.Skip(1).Concat(group.Related).Distinct().ToArray())
             });
         }
         foreach (var group in findings.Values)
             diagnostics.Add(group.Diagnostic with
             {
-                Details = group.Diagnostic.Details + "\n\nContexts: " + string.Join(", ", group.Labels.Distinct(StringComparer.Ordinal)),
+                SuggestedAction = group.Diagnostic.Code.EndsWith(".not-found", StringComparison.Ordinal) ||
+                    group.Diagnostic.Code.EndsWith(".inactive-path", StringComparison.Ordinal)
+                    ? "Check the filename and active resource paths, or supply the referenced file." : null,
+                AffectedContexts = WmlCheckDiagnosticContexts.From(group.Contexts),
+                Details = group.Diagnostic.Details + "\n\nContexts: " + string.Join(", ", group.Contexts.Select(item => item.Label).Distinct(StringComparer.Ordinal)),
                 RelatedLocations = Array.AsReadOnly(group.Related.Distinct().ToArray())
             });
 
@@ -290,7 +302,7 @@ public sealed class WmlMusicResourceCheckModule(WmlCheckReferenceContext? contex
 
         void CheckFilename(string kind, string label, string name, string? folder, IReadOnlyList<string> routes,
             bool uncertain, WmlCheckLocation location, WmlStaticSource caller, IReadOnlyList<WmlCheckLocation> related,
-            string environment, bool luaRequire)
+            WmlCheckCampaignEvaluation environment, bool luaRequire)
         {
             // This virtual namespace is internal capture metadata. Only the path
             // planner may produce it from an engine-supported resource filename.
@@ -462,19 +474,19 @@ public sealed class WmlMusicResourceCheckModule(WmlCheckReferenceContext? contex
         }
 
         void Add(string code, WmlCheckSeverity severity, WmlCheckLocation location, string message, string details,
-            string label, IReadOnlyList<WmlCheckLocation> related)
+            WmlCheckCampaignEvaluation environment, IReadOnlyList<WmlCheckLocation> related)
         {
             var key = new FindingKey(code, location, message);
             if (!findings.TryGetValue(key, out var group))
                 findings.Add(key, group = new(Finding(code, severity, location, message, details)));
-            group.Labels.Add(label); group.Related.AddRange(related);
+            group.Contexts.Add(environment); group.Related.AddRange(related);
         }
 
-        void Defer(string kind, WmlCheckLocation location, string? value, string reason, string label, IReadOnlyList<WmlCheckLocation> related, string site)
+        void Defer(string kind, WmlCheckLocation location, string? value, string reason, WmlCheckCampaignEvaluation environment, IReadOnlyList<WmlCheckLocation> related, string site)
         {
             var key = (KeyPath(location.Path), kind, site);
             if (!deferred.TryGetValue(key, out var group)) deferred.Add(key, group = new());
-            group.Locations.Add(location); group.Labels.Add(label); group.Related.UnionWith(related);
+            group.Locations.Add(location); group.Contexts.Add(environment); group.Related.UnionWith(related);
             value ??= "(unavailable)";
             if (group.Examples.Count < 12)
                 group.Examples.Add("Source: " + location.Path + ":" + location.Line + "\nResolved value: " +
@@ -525,7 +537,7 @@ public sealed class WmlMusicResourceCheckModule(WmlCheckReferenceContext? contex
     private sealed class FindingGroup(WmlCheckDiagnostic diagnostic)
     {
         public WmlCheckDiagnostic Diagnostic { get; } = diagnostic;
-        public List<string> Labels { get; } = [];
+        public HashSet<WmlCheckCampaignEvaluation> Contexts { get; } = [];
         public List<WmlCheckLocation> Related { get; } = [];
     }
     private sealed class DeferredGroup
@@ -533,6 +545,6 @@ public sealed class WmlMusicResourceCheckModule(WmlCheckReferenceContext? contex
         public HashSet<WmlCheckLocation> Locations { get; } = [];
         public HashSet<WmlCheckLocation> Related { get; } = [];
         public HashSet<string> Examples { get; } = new(StringComparer.Ordinal);
-        public List<string> Labels { get; } = [];
+        public HashSet<WmlCheckCampaignEvaluation> Contexts { get; } = [];
     }
 }

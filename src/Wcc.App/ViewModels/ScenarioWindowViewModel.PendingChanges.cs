@@ -36,6 +36,7 @@ public partial class ScenarioWindowViewModel
             var asset = _currentScenarioAsset;
             var document = SelectedScenario?.Document;
             var generation = _sourceHostGeneration;
+            var appliedRaw = _appliedScenarioRawSource;
             var baseline = asset?.RawTextSnapshot;
             var scenarioIndex = SelectedScenario is null ? 0 : Scenarios.IndexOf(SelectedScenario);
             var sideIndex = GetAuthoredSideIndex(SelectedSide);
@@ -47,7 +48,8 @@ public partial class ScenarioWindowViewModel
                 lock (_wccInitialFieldRefreshGate)
                 {
                     if (_changingWccDifficultyDrafts || IsWccInlineSaveBusy || generation != _sourceHostGeneration || !ReferenceEquals(asset, _currentScenarioAsset) ||
-                        !ReferenceEquals(document, SelectedScenario?.Document) || restoreSource && baseline != asset?.RawTextSnapshot) return false;
+                        !ReferenceEquals(document, SelectedScenario?.Document) || !ReferenceEquals(appliedRaw, _appliedScenarioRawSource) ||
+                        restoreSource && baseline != asset?.RawTextSnapshot) return false;
                     DiscardWccInlineDrafts();
                     DiscardWccMusicScheduleDrafts();
                     DiscardWccSideFlagDrafts();
@@ -71,6 +73,16 @@ public partial class ScenarioWindowViewModel
                             SelectedScenario = Scenarios.ElementAtOrDefault(scenarioIndex) ?? Scenarios.FirstOrDefault();
                             SelectedSide = Sides.FirstOrDefault(side => GetAuthoredSideIndex(side) == sideIndex) ?? Sides.FirstOrDefault();
                         });
+                        if (appliedRaw is not null)
+                        {
+                            if (!ReferenceEquals(asset, _currentScenarioAsset) || asset!.RawTextSnapshot != baseline ||
+                                asset.Documents.Count != restored.Count || asset.Documents.Any(item => item.OriginalText != baseline)) return false;
+                            if (_appliedScenarioRawSource is { } retained)
+                            {
+                                if (!ReferenceEquals(retained, appliedRaw)) return false;
+                                _appliedScenarioRawSources.Remove(asset);
+                            }
+                        }
                         RefreshMapPreview();
                     }
                     return ReferenceEquals(asset, _currentScenarioAsset);

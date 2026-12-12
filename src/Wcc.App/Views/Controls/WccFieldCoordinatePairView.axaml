@@ -1,0 +1,14 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:Wcc.App.ViewModels"
+             xmlns:local="using:Wcc.App.Views.Controls"
+             x:Class="Wcc.App.Views.Controls.WccFieldCoordinatePairView"
+             x:DataType="vm:WccInitialFieldEditorGroup">
+  <Grid x:Name="CoordinateRow" ColumnDefinitions="Auto,Auto,Auto" ColumnSpacing="6" Margin="0,0,12,0"
+        HorizontalAlignment="Left">
+    <local:WccInitialFieldEditorView x:Name="CoordinateXInput" DataContext="{Binding CoordinateX}" IsCoordinateComponent="True"/>
+    <local:WccInitialFieldEditorView Grid.Column="1" DataContext="{Binding CoordinateY}" IsCoordinateComponent="True"/>
+    <Button x:Name="CoordinatePickerButton" Grid.Column="2" Content="Map…" Padding="8,5" VerticalAlignment="Top"
+            local:WccButtonIcon.Action="Locate" Click="PickCoordinateClicked" IsVisible="{Binding CoordinateX.CanPickCoordinate}" ToolTip.Tip="Choose X and Y together on the map"/>
+  </Grid>
+</UserControl>

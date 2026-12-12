@@ -53,7 +53,7 @@ public partial class ScenarioWindowViewModel
         PathsEqual(left.Path, right.Path) && left.ContentHash == right.ContentHash &&
         left.IsAuthored == right.IsAuthored && left.Text == right.Text;
 
-    private static bool SameDifficultyAuthoring(WccCampaignAuthoringMetadata? left, WccCampaignAuthoringMetadata? right) =>
+    internal static bool SameDifficultyAuthoring(WccCampaignAuthoringMetadata? left, WccCampaignAuthoringMetadata? right) =>
         left is null || right is null ? left is null && right is null :
         left.LayoutVersion == right.LayoutVersion && left.AddonId == right.AddonId &&
         left.CampaignDefine == right.CampaignDefine && left.MainRelativePath == right.MainRelativePath &&
@@ -229,7 +229,24 @@ public partial class ScenarioWindowViewModel
     private bool TrySetWccDifficultyValue(WccScenarioFieldRoute route, WmlFieldOperation operation,
         string? value, WccScenarioFieldValueInputKind inputKind, bool publish = true)
     {
-        if (FindWccDifficultyMarker(route) is not { Difficulty: { } difficulty } marker) return false;
+        var marker = FindWccDifficultyMarker(route);
+        var difficulty = marker?.Difficulty;
+        if (difficulty is null)
+        {
+            // Both arms are authored, but several difficulties can share one arm.
+            // Seed each slot with its own saved value before editing the selected one.
+            if (operation != WmlFieldOperation.Set || inputKind != WccScenarioFieldValueInputKind.Literal ||
+                route.Kind != WccScenarioFieldRouteKind.DirectToken || _sourceEvaluationPlan is not { Contexts.Count: > 2 } ||
+                GetWccDifficultySnapshot(route.Owner, route.Key) is not { UsesPairedDifficultyBranches: true } snapshot ||
+                _wccInlineDrafts.Any(draft => draft.Route.Key == route.Key && snapshot.SameOwner(draft.Route.Owner)))
+                return false;
+            var identity = "difficulty:" + snapshot.FieldIdentity;
+            var label = (route.Owner.TagName == "scenario" ? SelectedScenario?.DisplayName : SelectedSide?.DisplayName) + " / " + route.Key;
+            var savedSlots = snapshot.Values.Select(slot => new KeyValuePair<string, WccScenarioInlineDraft>(slot.ContextSemanticKey,
+                new(identity, route with { ContextSemanticKey = slot.ContextSemanticKey }, operation, slot.ValueText,
+                    label + " (" + slot.Define + ")", null)));
+            difficulty = new(snapshot, WccScenarioDifficultyValueMode.Independent, _wccDifficultyBindingVersion, savedSlots, snapshot.Values);
+        }
         if (_changingWccDifficultyDrafts || IsWccInlineSaveBusy) return true;
         if (operation == WmlFieldOperation.Remove)
         {
@@ -251,8 +268,24 @@ public partial class ScenarioWindowViewModel
         _changingWccDifficultyDrafts = true;
         try
         {
-            var replacement = DifficultyMarker(marker.Route, marker.GroupIdentity, marker.Label, updated);
-            _wccInlineDrafts[_wccInlineDrafts.IndexOf(marker)] = replacement;
+            WccScenarioInlineDraft replacement;
+            if (marker is null)
+            {
+                if (_wccInlineDraftState is null)
+                {
+                    _wccInlineDraftState = CaptureWccFieldSessionState(route);
+                    _wccInlineDraftAsset = _currentScenarioAsset;
+                    _wccInlineInstallPath = _wesnothSourceInstallPath;
+                }
+                var active = updated.Slots[route.ContextSemanticKey];
+                replacement = DifficultyMarker(route, active.GroupIdentity, active.Label, updated);
+                _wccInlineDrafts.Add(replacement);
+            }
+            else
+            {
+                replacement = DifficultyMarker(marker.Route, marker.GroupIdentity, marker.Label, updated);
+                _wccInlineDrafts[_wccInlineDrafts.IndexOf(marker)] = replacement;
+            }
             NormalizeWccDifficultyMarker(replacement);
             if (publish) FinishWccInlineDraftMutation(route, hadDrafts);
         }

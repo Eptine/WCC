@@ -29,6 +29,8 @@ public sealed class UnitAnimationVm
 
     public UnitAnimationDocument Document { get; }
     public bool IsInherited { get; init; }
+    public bool IsUnitAppearance { get; init; }
+    internal UnitAppearanceHalo? UnitHalo { get; set; }
     public string? EffectiveSourcePath { get; init; }
     public UnitAnimationDocument PreviewDocument { get; }
     public int Ordinal { get; }
@@ -39,7 +41,7 @@ public sealed class UnitAnimationVm
     public int? VariantDocumentIndex { get; }
     public int? VariantAnimationIndex { get; }
     public bool IsVariantAnimation => VariantKind is not null;
-    public bool IsMacroGenerated => SourceDocumentIndex is null && !IsVariantAnimation;
+    public bool IsMacroGenerated => !IsUnitAppearance && SourceDocumentIndex is null && !IsVariantAnimation;
     public bool IsDirectSourceAnimation => SourceDocumentIndex is not null && !IsVariantAnimation;
 
     private UnitAnimationDisplayLabel Label
@@ -56,12 +58,13 @@ public sealed class UnitAnimationVm
         ? Label.TypePrefix
         : $"{Label.TypePrefix} {VariantMarker}";
 
-    public string AnimationName => Label.Name;
+    public string AnimationName => IsUnitAppearance ? "Unit appearance (image + halo)" : Label.Name;
+    public string AnimationTypeIconUri => $"avares://Wcc.App/Assets/Wcc/Icons/AnimationEditor/{AnimationEditorWindowViewModel.IconForAnimation(PreviewDocument)}.png";
     public string DirectionSuffix => Label.DirectionSuffix;
 
     public string MacroOrigin => MacroProvenance is null
         ? string.Empty
         : $"Expanded from {{{MacroProvenance.MacroName}}} · {MacroProvenance.SourceLabel}";
 
-    public string DisplayName => Label.BuildAccessibleText(VariantMarker);
+    public string DisplayName => IsUnitAppearance ? $"{PrefixText} {AnimationName}" : Label.BuildAccessibleText(VariantMarker);
 }

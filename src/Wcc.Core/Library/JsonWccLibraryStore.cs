@@ -26,6 +26,7 @@ public sealed class JsonWccLibraryStore : IWccLibraryStore
     private const long DefaultMaxCachedAnalysisBytes = 128L * 1024 * 1024;
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly WccFileAnalysisMemoryCache _analysisCache;
+    private readonly Lazy<string[]> _relocationBackups;
 
     public JsonWccLibraryStore(string libraryRoot)
         : this(libraryRoot, DefaultMaxCachedAnalysisBytes)
@@ -41,6 +42,10 @@ public sealed class JsonWccLibraryStore : IWccLibraryStore
 
         LibraryRoot = Path.GetFullPath(libraryRoot);
         _analysisCache = new WccFileAnalysisMemoryCache(maxCachedAnalysisBytes);
+        _relocationBackups = new(() => Directory.Exists(LibraryRoot)
+            ? Directory.GetDirectories(LibraryRoot, AnalysisDirectoryName + ".before-relocation-*")
+                .OrderByDescending(Directory.GetLastWriteTimeUtc).ThenBy(path => path, StringComparer.Ordinal).ToArray()
+            : []);
     }
 
     public string LibraryRoot { get; }
@@ -68,10 +73,12 @@ public sealed class JsonWccLibraryStore : IWccLibraryStore
         CancellationToken cancellationToken = default)
     {
         var path = Path.Combine(LibraryRoot, ManifestFileName);
-        if (!File.Exists(path))
-            return new WccLibraryManifest();
-
-        var manifest = await LoadJsonAsync<WccLibraryManifest>(path, cancellationToken)
+        FileStream reader;
+        try { reader = OpenJsonReader(path); }
+        catch (Exception absent) when (absent is FileNotFoundException or DirectoryNotFoundException)
+        { return new WccLibraryManifest(); }
+        await using var stream = reader;
+        var manifest = await JsonSerializer.DeserializeAsync<WccLibraryManifest>(stream, JsonOptions, cancellationToken)
             .ConfigureAwait(false);
 
         if (manifest is null)
@@ -107,18 +114,22 @@ public sealed class JsonWccLibraryStore : IWccLibraryStore
     {
         cancellationToken.ThrowIfCancellationRequested();
         var path = GetAnalysisPath(sourceFileId);
-        var before = ReadAnalysisReceipt(path);
-        if (before is null)
-        {
-            _analysisCache.Remove(sourceFileId);
-            return null;
-        }
-
         var generation = _analysisCache.Generation;
         try
         {
-            await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
-                FileShare.Read, bufferSize: 81920, useAsync: true);
+            AnalysisReceipt? before;
+            FileStream reader;
+            lock (WccLibraryFilePublication.ForPath(path))
+            {
+                before = ReadAnalysisReceipt(path);
+                if (before is null)
+                {
+                    _analysisCache.Remove(sourceFileId);
+                    return null;
+                }
+                reader = OpenJsonReader(path);
+            }
+            await using var stream = reader;
             // A metadata-only receipt could hide externally replaced/corrupt cache JSON.
             // Hash the actual opened bytes even on reuse; only deserialization is skipped.
             var digest = Convert.ToHexString(await SHA256.HashDataAsync(stream, cancellationToken)
@@ -186,6 +197,55 @@ public sealed class JsonWccLibraryStore : IWccLibraryStore
         }
     }
 
+    // Relocation deliberately removes potentially path-dependent derived results.
+    // The old rows can still identify genuine entries in an exact-source rebuild.
+    internal async Task<WccFileAnalysis?> FindRelocatedAnalysisAsync(WccSourceFileRecord source, CancellationToken token)
+    {
+        foreach (var directory in _relocationBackups.Value)
+        {
+            var path = Path.Combine(directory, source.Id + ".json");
+            if (!File.Exists(path)) continue;
+            await using var stream = OpenJsonReader(path);
+            var analysis = await JsonSerializer.DeserializeAsync<WccFileAnalysis>(stream, JsonOptions, token).ConfigureAwait(false)
+                ?? throw new InvalidDataException($"File analysis is empty: {path}");
+            EnsureSupportedVersion(analysis.FormatVersion, WccLibraryFormat.CurrentFileAnalysisVersion, "file analysis");
+            if (analysis.SourceFileId == source.Id && string.Equals(analysis.ContentHash, source.ContentHash, StringComparison.OrdinalIgnoreCase))
+                return analysis;
+        }
+        return null;
+    }
+
+    internal async Task<WccFileAnalysis?> PublishUpgradeAsync(WccFileAnalysis upgraded, WccFileAnalysis? observed,
+        CancellationToken token)
+    {
+        var path = GetAnalysisPath(upgraded.SourceFileId);
+        WccFileAnalysis? result = upgraded;
+        await SaveJsonAtomicallyAsync(path, upgraded, token, (staging, destination) =>
+        {
+            lock (WccLibraryFilePublication.ForPath(destination))
+            {
+                WccFileAnalysis? current = null;
+                if (File.Exists(destination))
+                {
+                    using var stream = OpenJsonReader(destination);
+                    current = JsonSerializer.Deserialize<WccFileAnalysis>(stream, JsonOptions)
+                        ?? throw new InvalidDataException($"File analysis is empty: {destination}");
+                    EnsureSupportedVersion(current.FormatVersion, WccLibraryFormat.CurrentFileAnalysisVersion, "file analysis");
+                    if (current.SourceFileId != upgraded.SourceFileId) throw new InvalidDataException($"Mismatched analysis id: {destination}");
+                }
+                if (observed?.FormatVersion != current?.FormatVersion || observed?.ContentHash != current?.ContentHash ||
+                    observed?.AnalyzedAtUtc != current?.AnalyzedAtUtc)
+                {
+                    result = current;
+                    return;
+                }
+                WccLibraryFilePublication.PublishOverwrite(staging, destination);
+            }
+        }).ConfigureAwait(false);
+        _analysisCache.Remove(upgraded.SourceFileId);
+        return result;
+    }
+
     public async Task DeleteFileAnalysisAsync(
         WccSourceFileId sourceFileId,
         CancellationToken cancellationToken = default)
@@ -196,8 +256,8 @@ public sealed class JsonWccLibraryStore : IWccLibraryStore
         try
         {
             var path = GetAnalysisPath(sourceFileId);
-            if (File.Exists(path))
-                File.Delete(path);
+            lock (WccLibraryFilePublication.ForPath(path))
+                if (File.Exists(path)) File.Delete(path);
         }
         finally
         {
@@ -208,10 +268,13 @@ public sealed class JsonWccLibraryStore : IWccLibraryStore
 
     private static AnalysisReceipt? ReadAnalysisReceipt(string path)
     {
-        var info = new FileInfo(path);
-        return info.Exists
-            ? new AnalysisReceipt(info.Length, info.LastWriteTimeUtc, info.CreationTimeUtc)
-            : null;
+        lock (WccLibraryFilePublication.ForPath(path))
+        {
+            var info = new FileInfo(path);
+            return info.Exists
+                ? new AnalysisReceipt(info.Length, info.LastWriteTimeUtc, info.CreationTimeUtc)
+                : null;
+        }
     }
 
     private sealed record AnalysisReceipt(long Length, DateTime LastWriteTimeUtc, DateTime CreationTimeUtc);
@@ -222,26 +285,14 @@ public sealed class JsonWccLibraryStore : IWccLibraryStore
             AnalysisDirectoryName,
             sourceFileId + ".json");
 
-    private static async Task<T?> LoadJsonAsync<T>(
-        string path,
-        CancellationToken cancellationToken)
-    {
-        await using var stream = new FileStream(
-            path,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.Read,
-            bufferSize: 81920,
-            useAsync: true);
-
-        return await JsonSerializer.DeserializeAsync<T>(stream, JsonOptions, cancellationToken)
-            .ConfigureAwait(false);
-    }
+    private static FileStream OpenJsonReader(string path) =>
+        WccLibraryFilePublication.OpenForRead(path, 81920, FileOptions.Asynchronous);
 
     private async Task SaveJsonAtomicallyAsync<T>(
         string path,
         T value,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action<string, string>? publish = null)
     {
         await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         string? temporaryPath = null;
@@ -269,8 +320,13 @@ public sealed class JsonWccLibraryStore : IWccLibraryStore
                 await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
             }
 
-            File.Move(temporaryPath, path, overwrite: true);
-            temporaryPath = null;
+            cancellationToken.ThrowIfCancellationRequested();
+            if (publish is null)
+            {
+                WccLibraryFilePublication.PublishOverwrite(temporaryPath, path);
+                temporaryPath = null;
+            }
+            else publish(temporaryPath, path);
         }
         finally
         {

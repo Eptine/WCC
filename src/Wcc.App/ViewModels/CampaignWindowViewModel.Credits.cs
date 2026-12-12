@@ -12,6 +12,7 @@ public partial class CampaignWindowViewModel
     private readonly ObservableCollection<CampaignCreditGroupRow> _campaignCreditGroups = [];
     private ReadOnlyObservableCollection<CampaignCreditGroupRow>? _campaignCreditGroupView;
     private WccCampaignCreditsSnapshot? _campaignCredits;
+    private WccCampaignCreditsEdit? _campaignCreditsEdit;
     private WmlStaticScalarOwner? _campaignCreditsOwner;
     private bool _campaignCreditsDirty;
     private long _campaignCreditsDraftVersion;
@@ -83,27 +84,27 @@ public partial class CampaignWindowViewModel
     {
         if (_changingCampaignCredits || _campaignCredits is null) return;
         _campaignCreditsDraftVersion++;
-        var groups = _campaignCreditGroups.Select(row => row.Capture()).ToArray();
-        _campaignCreditsDirty = !SameCampaignCredits(_campaignCredits.GroupRows, groups);
+        _campaignCreditsEdit = null;
         _campaignCreditsValidation = null;
-        if (_campaignCreditsDirty)
+        try
         {
-            _campaignDraftBinding ??= new(_project!, _project!.Campaign!, _campaignFieldConfiguration!, _campaignFieldGeneration);
-            try { CaptureCampaignCreditsEdit(); }
-            catch (Exception error) when (error is ArgumentException or InvalidOperationException)
-            { _campaignCreditsValidation = error.Message; }
+            var proposed = WccCampaignCreditsPlanner.BuildEdit(_campaignCredits, _campaignCreditGroups.Select(row => row.Capture()));
+            if (!WccCampaignCreditsPlanner.EqualRows(_campaignCredits.GroupRows, proposed.GroupRows))
+                _campaignCreditsEdit = proposed;
         }
+        catch (Exception error) when (error is ArgumentException or InvalidOperationException)
+        { _campaignCreditsValidation = error.Message; }
+        _campaignCreditsDirty = _campaignCreditsEdit is not null || _campaignCreditsValidation is not null;
+        if (_campaignCreditsDirty)
+            _campaignDraftBinding ??= new(_project!, _project!.Campaign!, _campaignFieldConfiguration!, _campaignFieldGeneration);
         _campaignReviewSummary = null;
         FinishCampaignDraftMutation();
     }
-    private static bool SameCampaignCredits(IReadOnlyList<WccCampaignCreditGroup> left,
-        IReadOnlyList<WccCampaignCreditGroup> right) => left.Count == right.Count && left.Zip(right).All(pair =>
-        pair.First.Key == pair.Second.Key && pair.First.Title == pair.Second.Title &&
-        pair.First.Entries.SequenceEqual(pair.Second.Entries));
     private void BeginCampaignCreditCollectionMutation()
     {
         _campaignCreditsDraftVersion++;
         _campaignCreditsDirty = true;
+        _campaignCreditsEdit = null;
         _campaignCreditsValidation = null;
         _campaignDraftBinding ??= new(_project!, _project!.Campaign!, _campaignFieldConfiguration!, _campaignFieldGeneration);
         _changingCampaignCredits = true;
@@ -158,11 +159,11 @@ public partial class CampaignWindowViewModel
     {
         if (_publishingCampaignCredits || _changingCampaignCredits)
             throw new InvalidOperationException("The campaign credit list is being updated. Retry Save after this presentation update.");
-        return !HasCampaignCreditsDrafts || _campaignCredits is null ? null :
-            WccCampaignCreditsPlanner.BuildEdit(_campaignCredits, _campaignCreditGroups.Select(row => row.Capture()).ToArray());
+        if (_campaignCreditsValidation is { } diagnostic) throw new InvalidOperationException(diagnostic);
+        return _campaignCreditsEdit;
     }
     private void ClearCampaignCreditsDrafts()
-    { _campaignCreditsDirty = false; _campaignCreditsValidation = null; _campaignCreditsDraftVersion++; }
+    { _campaignCreditsDirty = false; _campaignCreditsEdit = null; _campaignCreditsValidation = null; _campaignCreditsDraftVersion++; }
     public void ResetCampaignCreditsDrafts()
     {
         lock (_campaignFieldGate)
@@ -179,9 +180,10 @@ public partial class CampaignWindowViewModel
             {
                 if (!HasCampaignCreditsDrafts || _campaignCredits is null) return [];
                 var changes = new List<PendingEditorChange>();
+                var groups = _campaignCreditsEdit?.GroupRows ?? _campaignCreditGroups.Select(row => row.Capture()).ToArray();
                 foreach (var original in _campaignCredits.GroupRows)
                 {
-                    var current = _campaignCreditGroups.FirstOrDefault(row => row.Key == original.Key);
+                    var current = groups.FirstOrDefault(row => row.Key == original.Key);
                     if (current is null) { changes.Add(new("Campaign", "Credits", "Remove group " + original.Title)); continue; }
                     if (original.Title != current.Title)
                         changes.Add(new("Campaign", "Credits title", original.Title + " → " + current.Title));
@@ -198,7 +200,7 @@ public partial class CampaignWindowViewModel
                     changes.AddRange(current.Entries.Where(entry => entry.Key is null).Select(entry =>
                         new PendingEditorChange("Campaign", "Credits", "Add " + entry.Name)));
                 }
-                changes.AddRange(_campaignCreditGroups.Where(group => group.Key is null).Select(group =>
+                changes.AddRange(groups.Where(group => group.Key is null).Select(group =>
                     new PendingEditorChange("Campaign", "Credits", "Add group " + group.Title)));
                 if (_campaignCreditsValidation is { } validation) changes.Add(new("Campaign", "Credits validation", validation));
                 return changes;

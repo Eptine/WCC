@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using Wcc.App.ViewModels.Wcc;
 using Wcc.Core.Library;
+using Wcc.Core.Scenarios;
 using Wcc.Core.Wml;
 
 namespace Wcc.App.ViewModels;
@@ -87,7 +88,8 @@ public partial class ScenarioWindowViewModel
         }
     }
 
-    private bool CanApplySideFlagPresetRaw => !HasWccInlineDrafts && !HasWccMusicScheduleDrafts && !HasWccSideFlagDrafts &&
+    private bool CanApplySideFlagPresetRaw => SelectedSide is { IsGenerated: false } &&
+        !HasWccInlineDrafts && !HasWccMusicScheduleDrafts && !HasWccSideFlagDrafts &&
         !IsWccInlineSaveBusy && TryGetFlagPresetSide(out var owner, out _, out _, out _) && !IsSharedFlagPreset(owner) &&
         BeginWccScenarioSourceRawEdit() is not null;
 
@@ -123,7 +125,7 @@ public partial class ScenarioWindowViewModel
                         if (!four) continue;
                         var macroName = six ? "FLAG_VARIANT6" : "FLAG_VARIANT";
                         var matches = definitions.Where(definition => definition.Name == macroName).ToArray();
-                        if (matches.Length != 1 || !IsSupportedFlagPresetDefinition(matches[0])) continue;
+                        if (matches.Length != 1 || !WccSideFlagPresetSourcePlanner.IsSupportedDefinition(matches[0])) continue;
                         var definition = matches[0];
                         var entities = snapshot.FindDefinitionsAcrossPackages(WccEntityTypes.MacroDefinition, macroName)
                             .Where(entity => WccLibraryRevisionVisibility.ContainsEntity(snapshot, visible, entity) &&
@@ -168,7 +170,7 @@ public partial class ScenarioWindowViewModel
                 !WmlMacroInvocationSyntaxScanner.TryParseSingle(selection.EmittedValue, out var syntax)) return null;
             var definitions = GetWccMusicScheduleDefinitions([syntax!.Name], fresh: true)
                 .Where(definition => definition.Name == syntax.Name).ToArray();
-            if (definitions.Length != 1 || !IsSupportedFlagPresetDefinition(definitions[0])) return null;
+            if (definitions.Length != 1 || !WccSideFlagPresetSourcePlanner.IsSupportedDefinition(definitions[0])) return null;
             var current = FindCurrentFlagPreset(owner);
             var blockStart = scenario.Document.BlockSpan.StartIndex;
             if (current is not null)
@@ -226,7 +228,7 @@ public partial class ScenarioWindowViewModel
         out WmlStaticSourceRange opening, out WmlStaticSourceRange closing)
     {
         owner = null!; side = null!; opening = null!; closing = null!;
-        if (SelectedSide is not { IsGenerated: false } selected || !Sides.Contains(selected) ||
+        if (SelectedSide is not { } selected || !Sides.Contains(selected) ||
             SelectedStaticSideOwner is not { IsAmended: false, OpeningOutputOffset: not null,
                 OpeningOrigin: { } start, ClosingOrigin: { } end } current ||
             _pristineLoadedSourceText is not { } text || !PathsEqual(start.Source.Path, _currentSourcePath ?? LoadedPath) ||
@@ -236,6 +238,13 @@ public partial class ScenarioWindowViewModel
             current.ClosingExpansionStack.Any(frame => IsFlagRangeInside(end, frame.Definition)) ||
             current.ResolveField("flag").State == WmlStaticScalarResolutionState.Unresolved ||
             current.ResolveField("flag_icon").State == WmlStaticScalarResolutionState.Unresolved) return false;
+        // The line-based import can miss an authored side after compact WML. A collected
+        // flag edit can bind both literal tags directly through the selected gameplay owner.
+        if (selected.IsGenerated && (!ReferenceEquals(selected.EffectiveOwner, current) ||
+            !ReferenceEquals(current.Parent, _staticScenarioOwner) || current.OpeningExpansionStack.Count != 0 ||
+            current.ClosingExpansionStack.Count != 0 || SelectedScenario?.Document.BlockSpan is not { } span ||
+            start.StartOffset < span.StartIndex || end.StartOffset + end.Length > span.EndIndexExclusive ||
+            !WccSideFlagPresetSourcePlanner.IsLiteralSide(current, start.Source))) return false;
         if (WccSideTopologyOwnerProblem(current) is not null) return false;
         owner = current; side = selected; opening = start; closing = end;
         return true;
@@ -254,7 +263,7 @@ public partial class ScenarioWindowViewModel
         foreach (var frame in flagValue.ExpansionStack.Reverse())
         {
             if (!FlagPresetMacroNames.Contains(frame.MacroName, StringComparer.Ordinal) ||
-                !IsSupportedFlagPresetDefinition(new(frame.MacroName, frame.Definition.Text, frame.Definition.Source.Path)) ||
+                !WccSideFlagPresetSourcePlanner.IsSupportedDefinition(new(frame.MacroName, frame.Definition.Text, frame.Definition.Source.Path)) ||
                 frame.InvocationOrigins.Count != 1 || frame.InvocationOrigins[0] is not { } invocation ||
                 !iconValue.ExpansionStack.Any(other => other.MacroName == frame.MacroName &&
                     other.Definition == frame.Definition && other.InvocationOrigins.SequenceEqual(frame.InvocationOrigins)) ||
@@ -278,29 +287,6 @@ public partial class ScenarioWindowViewModel
     private static bool IsSafeFlagVariant(string variant) => variant.Length > 0 &&
         variant.Split('/').All(component => component.Length > 0 && component is not ("." or "..") &&
             component.All(character => char.IsAsciiLetterOrDigit(character) || character is '-' or '_' or '.'));
-
-    private static bool IsSupportedFlagPresetDefinition(WmlMacroExpansionDefinition definition)
-    {
-        if (!FlagPresetMacroNames.Contains(definition.Name, StringComparer.Ordinal)) return false;
-        var code = new List<string>();
-        foreach (var line in definition.RawText.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n').Split('\n'))
-        {
-            var trimmed = line.Trim();
-            if (trimmed.StartsWith('#'))
-            {
-                var directive = trimmed[1..].Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
-                if (directive is "define" or "enddef") code.Add("#" + WmlInlineCommentSplitter.Split(trimmed[1..]).Value.Trim());
-                else if (directive is "undef" or "ifdef" or "ifndef" or "ifhave" or "ifnhave" or "ifver" or "ifnver" or
-                         "if" or "else" or "endif" or "textdomain" or "error" or "warning" or "deprecated" or "arg" or "endarg") return false;
-                continue;
-            }
-            var value = WmlInlineCommentSplitter.Split(trimmed).Value.Trim();
-            if (value.Length > 0) code.Add(value.Replace(" ", "", StringComparison.Ordinal).Replace("\t", "", StringComparison.Ordinal));
-        }
-        var frames = definition.Name == "FLAG_VARIANT6" ? "6" : "4";
-        return code.SequenceEqual(new[] { "#define " + definition.Name + " NAME",
-            "flag=flags/{NAME}-flag-[1~" + frames + "].png:150", "flag_icon=flags/{NAME}-flag-icon.png", "#enddef" });
-    }
 
     private void InitializeSideFlagPresetNotifications()
     {

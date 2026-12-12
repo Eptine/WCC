@@ -1,0 +1,74 @@
+<Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:controls="using:Wcc.App.Views.Controls" x:Class="Wcc.App.Views.AnimationTrackDialog" x:CompileBindings="False" Classes="wccShell"
+        Width="460" SizeToContent="Height" CanResize="False" WindowStartupLocation="CenterOwner">
+  <ScrollViewer MaxHeight="720"><StackPanel Spacing="9" Margin="18">
+    <StackPanel x:Name="DestinationPanel" Spacing="4">
+      <TextBlock Text="Destination"/><ComboBox x:Name="Destination" HorizontalAlignment="Stretch"
+        ToolTip.Tip="Create a track or import into a track already in this animation."/>
+    </StackPanel>
+    <Button x:Name="UsePreset" Content="Use frame preset…" Click="OpenPresetClicked"/>
+    <StackPanel x:Name="TrackIdentityAndAppearance" Spacing="9">
+    <TextBlock Text="WML track"/><ComboBox x:Name="Role" HorizontalAlignment="Stretch"
+      ToolTip.Tip="The WML frame tag determines which images share a clock and how Wesnoth draws them."/>
+    <TextBlock x:Name="RoleHelp" TextWrapping="Wrap"/>
+    <StackPanel x:Name="TrackAppearance" Spacing="4">
+      <Grid ColumnDefinitions="Auto,*" RowDefinitions="Auto,Auto" ColumnSpacing="10" RowSpacing="4">
+        <TextBlock Text="Target offset" VerticalAlignment="Center"/>
+        <controls:AnimationValueEditor Grid.Column="1" x:Name="TargetOffset" ToolTip.Tip="Distance along the line from the acting unit (0) to its target (1). A range uses this track’s clock and follows the selected facing."/>
+        <TextBlock Grid.Row="1" Text="Drawing layer" VerticalAlignment="Center"/>
+        <controls:AnimationValueEditor Grid.Row="1" Grid.Column="1" x:Name="DrawingLayer" ToolTip.Tip="Image layer from 0 to 100. Larger values draw in front on the same hex. Ordinary units use 40, attacking bodies 60 and attack missiles 90. Frame layers can override this value. Halos draw above the images."/>
+      </Grid>
+      <WrapPanel x:Name="OffsetChoices">
+        <Button Content="At unit" Tag="0" Click="OffsetClicked"/><Button Content="At target" Tag="1" Click="OffsetClicked"/>
+        <Button Content="Travel to target" Tag="0~1" Click="OffsetClicked"/>
+      </WrapPanel>
+      <Grid ColumnDefinitions="Auto,*" RowDefinitions="Auto,Auto,Auto,Auto" ColumnSpacing="10" RowSpacing="4">
+        <TextBlock Text="Opacity" VerticalAlignment="Center"/>
+        <controls:AnimationValueEditor Grid.Column="1" x:Name="TrackAlpha" Watermark="Default · 1" ToolTip.Tip="1~0 fades out smoothly across the whole track, including image changes. 0~1 fades in. Frame opacity can override this curve. Values above 1 brighten the image."/>
+        <TextBlock Grid.Row="1" Text="Blend color" VerticalAlignment="Center"/>
+        <controls:AnimationValueEditor Grid.Row="1" Grid.Column="1" Kind="Color" x:Name="TrackBlendColor" Watermark="Inherit" ToolTip.Tip="Three RGB channels from 0 to 255. Blend amount controls the strength."/>
+        <TextBlock Grid.Row="2" Text="Blend amount" VerticalAlignment="Center"/>
+        <controls:AnimationValueEditor Grid.Row="2" Grid.Column="1" x:Name="TrackBlendRatio" Watermark="Default · 0" ToolTip.Tip="Fraction of blend color applied over the whole track, for example 0~1 or 0.5."/>
+        <TextBlock Grid.Row="3" Text="Submerge" VerticalAlignment="Center"/>
+        <controls:AnimationValueEditor Grid.Row="3" Grid.Column="1" x:Name="TrackSubmerge" Watermark="Terrain for primary sprites, otherwise 0" ToolTip.Tip="Use 0.4 to submerge the bottom 40% of the sprite, or 0.1~0.5 to sink over the track. At 0, a primary sprite inherits the terrain depth. Use -1 to keep it dry."/>
+      </Grid>
+    </StackPanel>
+    <TextBlock Text="Track name"/><TextBox x:Name="TrackName"
+      ToolTip.Tip="A label for this track. New named tracks use a WML tag ending in _frame."/>
+    <StackPanel Spacing="4"><TextBlock Text="Outcome"/><ComboBox x:Name="Outcome" HorizontalAlignment="Stretch"
+        ToolTip.Tip="Hit plays when the defender survives. Kill plays on a lethal strike. Choose Hit or kill to play on either successful strike."/></StackPanel>
+    <Grid ColumnDefinitions="*,120" ColumnSpacing="10">
+      <TextBlock Text="Start (ms)" VerticalAlignment="Center"/><TextBox Grid.Column="1" x:Name="Start"
+        ToolTip.Tip="Start time on the animation clock, in milliseconds. Negative values begin before the impact at zero."/>
+    </Grid>
+    </StackPanel>
+    <StackPanel x:Name="AudioInput" Spacing="4">
+      <TextBlock Text="Sounds"/>
+      <TextBox x:Name="SoundReferences" AcceptsReturn="True" MaxHeight="88" Watermark="hit-[1,2].ogg"
+        ToolTip.Tip="Enter a path or bracket series on each line. Random alternatives combine the lines into one cue. Otherwise the cues play in order."/>
+      <StackPanel Orientation="Horizontal" Spacing="6">
+        <Button x:Name="BrowseSounds" Content="Choose sounds…" Click="BrowseSoundsClicked"/>
+        <Button x:Name="ImportSounds" Content="Add from disk…" Click="ImportSoundsClicked"/>
+      </StackPanel>
+    </StackPanel>
+    <StackPanel x:Name="Series" Spacing="7">
+      <TextBlock x:Name="Selection" TextWrapping="Wrap"/>
+      <Grid ColumnDefinitions="*,120"><TextBlock x:Name="DurationLabel" Text="Duration per image (ms)" VerticalAlignment="Center"/>
+        <TextBox Grid.Column="1" x:Name="Duration" Watermark="100 (import default)"
+          ToolTip.Tip="Time assigned to each imported frame, in milliseconds."/></Grid>
+      <StackPanel x:Name="ImageOptions" Spacing="4"><TextBlock Text="Image modifiers"/><TextBox x:Name="Modifiers" Watermark="None"
+        ToolTip.Tip="Append an image path function such as ~GS() to every imported image."/></StackPanel>
+      <CheckBox x:Name="Alternatives" Content="Use sounds as random alternatives" IsChecked="True"
+        ToolTip.Tip="Choose one file at random per cue. Clear this to play the files in order."/>
+      <CheckBox x:Name="ReplaceFrames" Content="Replace existing frames"
+        ToolTip.Tip="Replace the selected track’s authored frames with these files. Leave clear to append."/>
+    </StackPanel>
+    <TextBlock x:Name="Feedback" TextWrapping="Wrap" Foreground="#D9BF85"/>
+    <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+      <Button x:Name="DeleteTrack" HorizontalAlignment="Left" Content="Delete WML track" Click="DeleteClicked"
+        ToolTip.Tip="Delete this WML track, including its image, halo and sound rows. Undo restores it."/>
+      <Button Grid.Column="1" x:Name="CancelTrack" Content="Cancel" Click="CancelClicked"/>
+      <Button Grid.Column="2" x:Name="AcceptTrack" Content="Accept" Click="AcceptClicked"/>
+    </Grid>
+  </StackPanel></ScrollViewer>
+</Window>

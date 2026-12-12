@@ -9,10 +9,12 @@ or inspected is not necessarily safe to edit. Structured writes require fresh
 source, context and ownership checks; unsupported content remains available as RAW WML.
 
 - [Application ownership](#application-and-editor-ownership)
+- [Animation and advancement editing](#animation-and-advancement-editing)
 - [WML and campaign evaluation](#wml-macros-and-resolution)
 - [Multiple-key assignments](#multiple-key-assignments-and-component-edits)
 - [Catalogs and resources](#catalogs-references-and-resources)
 - [Pending changes and Save](#pending-changes-and-save)
+- [Editing a finding in Problems or Tester](#editing-a-finding-in-problems-or-tester)
 - [Extending a feature](#extending-a-feature)
 - [Campaign presets](#campaign-preset-scopes-and-storage)
 
@@ -71,6 +73,25 @@ and `DisplayUnitId` present literal WML as plain text and encode edits once. `Un
 `UnitTypeDocument.Unit.Id` and catalog `UnitTypeId`/`ExportSymbol` keep their source-facing
 representation. `UnitDocVm.DisplayName` and `UnitTypeCatalogEntryVm.DisplayUnitTypeId`
 are display adapters, not new lookup identities. Custom/computed source remains RAW.
+
+### Animation and advancement editing
+
+The Animation Editor opens a draft of one animation block. A frame's physical source
+and branch identity determine which variation row can edit it. Playback separately
+selects the matching branches and calculates their combined timing. For example, a
+conditional middle frame can change duration while the next shared frame follows it
+at its new time. Apply returns the edited draft to the owning Unit Editor for the
+normal checked Save. See [UnitAnimationEditorDocument](../src/Wcc.Core/Units/UnitAnimationEditorDocument.cs)
+and [UnitAnimationPreviewTimeline](../src/Wcc.Core/Units/UnitAnimationPreviewTimeline.cs).
+
+For AMLAs, the unit view distinguishes local advancement blocks, calls to presets,
+and inherited choices. A macro can generate several choices. Editing a reusable
+preset targets the defining block, while editing an inline advancement targets its
+unit. The two forms share a document model for the advancement fields and ordered
+effects. Healing, curing and XP shortcuts operate on that same effect list.
+See [UnitAmlaSource](../src/Wcc.Core/Units/UnitAmlaSource.cs),
+[AmlaPresetMacro](../src/Wcc.Core/Units/AmlaPresetMacro.cs) and
+[AmlaEditorDocument](../src/Wcc.Core/Units/AmlaEditorDocument.cs).
 
 ## WML, macros and resolution
 
@@ -894,7 +915,7 @@ refresh commit a draft.
 | Capture each editor's current recipes and publication callbacks | [CampaignWindowViewModel.CollectedSaving](../src/Wcc.App/ViewModels/CampaignWindowViewModel.CollectedSaving.cs), [ScenarioWindowViewModel.CollectedSaving](../src/Wcc.App/ViewModels/ScenarioWindowViewModel.CollectedSaving.cs) |
 | UI preparation record; no write authority | [WccCollectedSourceEditor](../src/Wcc.App/ViewModels/WccCollectedSourceEditor.cs) |
 | Fresh review, opaque one-use ticket and commit | [WccProjectSourceEditCoordinator](../src/Wcc.Core/Scenarios/WccProjectSourceEditCoordinator.cs), `PrepareAsync` / `CommitAsync` |
-| Compose exact candidate spans and check the complete declared contexts | [WccProjectSourceEditComposer](../src/Wcc.Core/Scenarios/WccProjectSourceEditComposer.cs), [WccScenarioFieldStaticReviewer.Project](../src/Wcc.Core/Scenarios/WccScenarioFieldStaticReviewer.Project.cs) |
+| Compose exact source changes and verify each typed edit in its declared contexts | [WccProjectSourceEditComposer](../src/Wcc.Core/Scenarios/WccProjectSourceEditComposer.cs), [WccScenarioFieldStaticReviewer.Project](../src/Wcc.Core/Scenarios/WccScenarioFieldStaticReviewer.Project.cs) |
 | Stage files, revalidate and perform guarded physical writes | [WccTextAtomicBatchReplacer](../src/Wcc.Core/Projects/WccTextAtomicBatchReplacer.cs) → [WccTextAtomicReplacer.MixedBatch](../src/Wcc.Core/Projects/WccTextAtomicReplacer.MixedBatch.cs) |
 
 ```mermaid
@@ -905,7 +926,7 @@ flowchart TD
     Ticket --> Commit[Commit: recheck sources, context and staged files]
     Commit --> Write[Guarded per-file writes]
     Write --> Publish[Publish saved scenario, then campaign]
-    Publish --> Refresh[One host Library refresh and preview rebase]
+    Publish --> Refresh[Refresh the project index and affected previews]
 ```
 
 `HasWccSourceRecipeDrafts` centralizes the scenario's typed-recipe routing predicate.
@@ -920,7 +941,9 @@ music/schedule. These collections intentionally have different granularity.
 For a collected save, source/context changes invalidate the prepared ticket. After a
 successful commit, caller cancellation must not skip publication of saved source. The
 scenario is published before the campaign because campaign publication revokes the old
-scenario plan. One shared refresh follows. Drafts created by callbacks remain drafts.
+scenario plan. The committed file changes guide the project index and preview
+refresh. Standalone Library work can wait until the browser needs it. Drafts
+created during publication remain pending.
 
 Physical writes are atomic **per file**, not a whole-directory transaction. A partial I/O
 failure is explicit recovery state and must not be silently retried or advertised as rollback.
@@ -945,16 +968,22 @@ Manifest IDs survive whole-folder relocation; only owned
 storage paths are rebased and derived analysis is rebuilt. Opening a different portable
 folder uses its own instance scope and state. See [portable builds](portable-builds.md).
 
-Related save paths:
+The destination determines which writer handles an edit.
 
-- `WccScenarioFieldEditCoordinator` handles its scalar single/batch proof contract.
-- Turns/gold/income use inline drafts and global Save. The native evaluator and
-  read-only source-location display provide separate verification and navigation.
-- Working-copy savers, shared-definition editing and managed Library storage have distinct
-  ownership and loaded-baseline rules. `SaveLibraryUnitIfDirty` uses the owned Library
-  root and loaded content hash; campaign/scenario typed recipes use the checked source
-  coordinator. These are legitimate storage boundaries, not interchangeable writers.
-  The small batch-writer adapters already share a physical engine.
+- **Open working project.** Campaign, scenario and unit edits, applied RAW,
+  shared definitions and project media imports use `WccProjectSourceEditCoordinator`.
+  Each operation checks the source it owns. The public scalar field API adds its
+  narrower selection checks and delegates preparation and commit to the same
+  coordinator. [Field API](../src/Wcc.Core/Scenarios/WccScenarioFieldEditCoordinator.cs)
+- **Managed Library.** `SaveLibraryUnitIfDirty` checks the loaded content hash
+  and writes to the Library-owned entry at its managed destination.
+- **Loose file.** A writable standalone scenario or unit session can save back
+  to its own loaded file. Both editor-specific savers use the same baseline
+  check and text writer. [Working-copy text saver](../src/Wcc.Core/Projects/WccWorkingCopyTextFileSaver.cs)
+- **New package or explicit export.** Creation and export have their own
+  destinations. Whole-campaign export requires a folder outside the open
+  campaign. A single-file export into the open campaign requires a new filename
+  and a current writable package. [Export checks](../src/Wcc.App/ViewModels/AppShellViewModel.PackageExport.cs)
 
 ## RAW and shared definitions
 
@@ -964,6 +993,31 @@ navigation targets. Opening a resolved source is not the same as permission to r
 The shell's [WmlDefinitionEditing](../src/Wcc.App/ViewModels/AppShellViewModel.WmlDefinitionEditing.cs)
 and [WmlDefinitionPublication](../src/Wcc.App/ViewModels/AppShellViewModel.WmlDefinitionPublication.cs)
 partials coordinate actual shared-definition edits and rebasing consumers.
+
+### Editing a finding in Problems or Tester
+
+**Edit RAW** opens the complete checked file with the reported span selected.
+For an open campaign, both surfaces ask the shell for the same project edit.
+The report must match a single indexed CFG in the writable working project,
+and the project must have a clean edit session. Save rechecks the report,
+ownership and disk revision before replacing the file through the project
+coordinator. A changed file refreshes the project index and Problems. If a
+repair changes which documents the campaign contains, the shell can reopen it
+to load the new owners. External dependency findings offer **View RAW**.
+[Project edit and refresh](../src/Wcc.App/ViewModels/AppShellViewModel.FindingRaw.cs)
+
+For files outside the open campaign, Tester can edit a captured input from the
+selected files or the campaign being tested. Save rechecks the report scope,
+file contents and encoding before writing the replacement. Tester reruns the
+selected checks after a successful Save, including when the shell performed the
+write. The new report shows any remaining findings.
+[Tester source editing](../src/Wcc.App/ViewModels/WmlTesterViewModel.cs)
+
+**Add macro** in Problems opens a definition template for a proven missing
+provider. The project writer appends the definition to a reachable `utils.cfg`
+or creates one where it can prove the include order. A future structured editor
+can supply the definition text to this same operation.
+[Missing macro workflow](../src/Wcc.App/ViewModels/AppShellViewModel.MissingMacro.cs)
 
 ## Extending a feature
 

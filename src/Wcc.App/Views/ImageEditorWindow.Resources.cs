@@ -41,6 +41,13 @@ public partial class ImageEditorWindow
             if (png.Length == 0) throw new InvalidOperationException("The reviewed PNG snapshot is unavailable. Preview again before saving.");
             if (file.TryGetLocalPath() is { } path && (_model.IsSourceImagePath(path) || IsProtectedLocalPath(path)))
             { _model.ReportStatus("Choose another destination to keep source images, project metadata and application files unchanged."); return; }
+            if (file.TryGetLocalPath() is { } outputPath)
+                for (Window? owner = Owner as Window; owner is not null; owner = owner.Owner as Window)
+                    if (owner.DataContext is AppShellViewModel shell && shell.IsOpenCampaignPath(outputPath))
+                    {
+                        _model.ReportStatus(await shell.WriteOpenCampaignExportAsync(outputPath, png) ?? "Wesnoth rendered PNG saved.");
+                        return;
+                    }
             await using var output = await file.OpenWriteAsync();
             await output.WriteAsync(png); if (output.CanSeek) output.SetLength(output.Position);
             _model.ReportStatus("Wesnoth rendered PNG saved.");

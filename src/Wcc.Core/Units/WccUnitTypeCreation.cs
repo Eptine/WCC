@@ -254,11 +254,11 @@ public static class WccUnitTypeCreationPlanner
             && WmlUnitReferenceProjection.TryLiteral(field.PlainValue, out var id) && LiteralReference(id) ? id : null;
     }
 
-    private static bool LiteralReference(string? value) => value is { Length: > 0 and <= 4096 }
+    internal static bool LiteralReference(string? value) => value is { Length: > 0 and <= 4096 }
         && value == value.Trim() && !value.Contains(',') && WmlUnitReferenceProjection.IsStaticName(value)
         && WccCreationSourceWriter.ValidateText(value) is null;
 
-    private static string EncodeReference(string value) => value == value.Trim()
+    internal static string EncodeReference(string value) => value == value.Trim()
         && value.All(character => char.IsAsciiLetterOrDigit(character) || character is ' ' or '_' or '-')
         ? value : WccCreationSourceWriter.EncodeText(value);
 

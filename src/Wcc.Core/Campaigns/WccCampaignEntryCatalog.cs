@@ -55,7 +55,7 @@ public sealed class WccCampaignEntryCatalogProjection
 /// </summary>
 public static class WccCampaignEntryCatalog
 {
-    private const int MaximumEntries = 64;
+    public const int MaximumEntries = 64;
 
     /// <summary>Retains the real menu evaluation while presenting the selected physical menu source.</summary>
     public static CampaignInitialFieldProjection CreateSelectedMenuProjection(WccCampaignEntryCatalogProjection catalog,
@@ -118,13 +118,16 @@ public static class WccCampaignEntryCatalog
                     AuthoredCampaignSpan = owner.OpeningOrigin?.Source == root ? span : null
                 };
             }
-            var identity = WccContentHash.ComputeText(root.Path + "\u001f" + root.ContentHash + "\u001f"
-                + WccCampaignCapturedOwner.Key(owner) + "\u001f" + index);
+            var identity = EntryIdentity(root, owner, index);
             entries.Add(new(capture, identity, id, name, first, owner, owner.OpeningOrigin?.Source, span, plan, problems));
         }
         if (menu.IsComplete && entries.Count == 0) diagnostics.Add("No singleplayer campaign entry was reached in the ordinary menu.");
         return new(capture, menu, entries, diagnostics);
     }
+
+    internal static string EntryIdentity(WmlStaticSource root, WmlStaticScalarOwner owner, int index) =>
+        WccContentHash.ComputeText(root.Path + "\u001f" + root.ContentHash + "\u001f"
+            + WccCampaignCapturedOwner.Key(owner) + "\u001f" + index);
 
     internal static string? Read(WmlStaticScalarOwner owner, string key)
     {
@@ -139,13 +142,15 @@ internal static class WccCampaignCapturedOwner
     // Navigation can identify a physical opening even when a helper closes and
     // amends that owner. This intentionally grants none of FindAuthoredSpan's
     // editable-boundary guarantees.
-    internal static WmlBlockSpan? FindDisplaySpan(WmlStaticScalarOwner owner, WmlStaticEvaluationResult evaluation)
+    internal static WmlBlockSpan? FindDisplaySpan(WmlStaticScalarOwner owner, WmlStaticEvaluationResult evaluation,
+        bool allowUnresolvedContents = false)
     {
         if (owner.OpeningOrigin is not { Source.IsAuthored: true } opening || !evaluation.Sources.Contains(opening.Source)
-            || opening.Text != "[" + owner.TagName + "]" || owner.OpeningOutputOffset is not { } offset
+            || opening.Text != "[" + owner.TagName + "]" ||
+            (allowUnresolvedContents ? owner.MappedOpeningOffset : owner.OpeningOutputOffset) is not { } offset
             || offset < 0 || offset > evaluation.Text.Length - opening.Length
             || !evaluation.Text.AsSpan(offset, opening.Length).SequenceEqual(opening.Text.AsSpan())
-            || owner.OpeningExpansionStack.Any(frame => frame.Definition.Source.Path == opening.Source.Path
+            || owner.MappedOpeningFrames.Any(frame => frame.Definition.Source.Path == opening.Source.Path
                 && frame.Definition.Source.ContentHash == opening.Source.ContentHash
                 && opening.StartOffset < frame.Definition.StartOffset + frame.Definition.Length
                 && frame.Definition.StartOffset < opening.StartOffset + opening.Length)) return null;
@@ -173,10 +178,12 @@ internal static class WccCampaignCapturedOwner
             && evaluation.Text.AsSpan(offset, range.Length).SequenceEqual(range.Text.AsSpan());
     }
 
-    internal static string Key(WmlStaticScalarOwner owner)
+    internal static string Key(WmlStaticScalarOwner owner) => Key(owner, owner.ClosingOrigin);
+
+    internal static string Key(WmlStaticScalarOwner owner, WmlStaticSourceRange? closing)
     {
         var builder = new StringBuilder();
-        Append(owner.OpeningOrigin); Append(owner.ClosingOrigin);
+        Append(owner.OpeningOrigin); Append(closing);
         foreach (var frame in owner.OpeningExpansionStack)
         {
             builder.Append(frame.MacroName).Append('\u001f'); Append(frame.Definition);

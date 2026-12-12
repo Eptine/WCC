@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.CompilerServices;
 using Wcc.Core.Scenarios;
+using Wcc.Core.Wml;
 
 namespace Wcc.App.ViewModels;
 
@@ -9,6 +10,37 @@ public partial class MainWindowViewModel
     // Display plain literals, while the model/backing fields retain exact authored WML.
     private static string? UnitLiteralText(string? raw)
         => WccWmlPlainTextCodec.TryReadLiteral(raw, out var text, out _) ? text : raw;
+
+    public string? VisualImagePath
+    {
+        get => UnitLiteralText(VisualImage);
+        set => SetVisualPath(VisualImage, value, VisualImageIsEditable, encoded => VisualImage = encoded);
+    }
+
+    public string? VisualProfilePath
+    {
+        get => UnitLiteralText(VisualProfile);
+        set => SetVisualPath(VisualProfile, value, VisualProfileIsEditable, encoded => VisualProfile = encoded);
+    }
+
+    public string? VisualSmallProfilePath
+    {
+        get => UnitLiteralText(VisualSmallProfile);
+        set => SetVisualPath(VisualSmallProfile, value, VisualSmallProfileIsEditable, encoded => VisualSmallProfile = encoded);
+    }
+
+    private void SetVisualPath(string? previous, string? value, bool editable, Action<string?> apply)
+    {
+        if (IsSynchronizingUi || !editable || value is null || UnitLiteralText(previous) == value || previous == value) return;
+        if (value.Length == 0) { apply(null); return; }
+        if (!TryEncodeUnitLiteral(value, false, previous, out var encoded)) return;
+        // The image editor supplies the logical expression. Retain the source's bare
+        // spelling when that expression is itself an exact single-line WML literal.
+        var bare = (string.IsNullOrEmpty(previous) || previous == UnitLiteralText(previous)) &&
+            WmlResourceValueTextDecoder.TryDecode(value, out var decoded, out _) && decoded == value &&
+            WccWmlPlainTextCodec.TryReadAuthoringLiteral(value, out var text, out var translated) && !translated && text == value;
+        apply(bare ? value : encoded);
+    }
 
     private void SetUnitLiteral(ref string? direct, string? value, string key, bool translatedText, bool editable,
         [CallerMemberName] string? property = null)
@@ -20,7 +52,7 @@ public partial class MainWindowViewModel
         }
         if (!editable) return;
         var previous = RootDisplayValue(direct, key);
-        if (UnitLiteralText(previous) == value) return;
+        if (UnitLiteralText(key is "description" or "name" ? DisplayMacroScalar(previous) : previous) == value) return;
         if (!TryEncodeUnitLiteral(value ?? "", translatedText, previous, out var encoded)) return;
         SetRootDisplayValue(ref direct, encoded, key, property);
     }
@@ -34,7 +66,7 @@ public partial class MainWindowViewModel
         }
         if (!VisualNameIsEditable) return;
         var previous = VisualDisplayValue(direct, "name");
-        if (UnitLiteralText(previous) == value) return;
+        if (UnitLiteralText(DisplayMacroScalar(previous)) == value) return;
         if (!TryEncodeUnitLiteral(value ?? "", true, previous, out var encoded)) return;
         SetVisualDisplayValue(ref direct, encoded, "name", property);
     }

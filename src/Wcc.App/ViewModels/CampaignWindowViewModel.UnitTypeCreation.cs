@@ -100,7 +100,7 @@ public partial class CampaignWindowViewModel
             _changingCampaignUnitTypeCreation = true;
             try
             {
-                _campaignFieldSession.Invalidate(); CollectedSaveAuthorityChanging?.Invoke();
+                _campaignSaveCoordinator.InvalidateSession(); CollectedSaveAuthorityChanging?.Invoke();
                 if (!IsCurrentCampaignBinding(binding) || IsReadOnly || IsCampaignFieldSaveBusy || _campaignHasRawSourceChanges ||
                     _collectedSaveRecoveryPending || IsSynchronizingUi || !ReferenceEquals(plan, EffectiveCampaignPlan) ||
                     source.Text != GetCurrentMainSourceRawWml() || stamp != GetPendingSourceChangeStamp())

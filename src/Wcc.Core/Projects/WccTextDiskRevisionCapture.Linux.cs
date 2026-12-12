@@ -6,7 +6,7 @@ namespace Wcc.Core.Projects;
 public sealed partial class WccTextDiskRevisionCapture
 {
     private static CapturePassResult CaptureLinuxPass(string projectRoot, string sourceParent, string sourcePath,
-        long maximumExpectedBytes)
+        long maximumExpectedBytes, bool streamMedia, Stream? destination, CancellationToken cancellationToken)
     {
         var chain = BuildDirectoryChain(projectRoot, sourceParent);
         var handles = new List<SafeFileHandle>();
@@ -18,9 +18,10 @@ public sealed partial class WccTextDiskRevisionCapture
             var before = ReadHandleSnapshot(source);
             if (before.IsDirectory || before.IsDevice) throw new InvalidSourceException("The source path is not a regular Linux file.");
             using var sourceLock = WccLinuxDiskNative.AcquireSharedLock(source);
-            var bytes = ReadAllBytes(source, before.EndOfFile, maximumExpectedBytes);
+            var hash = streamMedia ? HashFileContents(source, before.EndOfFile, destination, cancellationToken) : null;
+            var bytes = streamMedia ? [] : ReadAllBytes(source, before.EndOfFile, maximumExpectedBytes);
             var after = ReadHandleSnapshot(source);
-            if (!before.IsSameFileState(after) || after.EndOfFile != bytes.LongLength)
+            if (!before.IsSameFileState(after) || !streamMedia && after.EndOfFile != bytes.LongLength)
                 throw new DiskChangedDuringCaptureException("The Linux inode changed while its bytes were being read.");
             // Holding an fd does not lock a Linux pathname. Rewalk from / to prove
             // the opened route still has the same names and objects after reading.
@@ -31,7 +32,7 @@ public sealed partial class WccTextDiskRevisionCapture
             }
             catch (WccTextDiskRouteChangedException error)
             { throw new DiskChangedDuringCaptureException("The Linux source route changed during capture.", error); }
-            return new(identities, identities[chain.ProjectRootIndex].Identity, after, bytes);
+            return new(identities, identities[chain.ProjectRootIndex].Identity, after, bytes, hash);
         }
         finally { DisposeHandles(handles); }
     }

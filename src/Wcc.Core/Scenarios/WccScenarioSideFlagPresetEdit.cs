@@ -1,3 +1,4 @@
+using Wcc.Core.Campaigns;
 using Wcc.Core.Wml;
 
 namespace Wcc.Core.Scenarios;
@@ -45,8 +46,7 @@ public static class WccSideFlagPresetSourcePlanner
         if (!source.Text.AsSpan(line.StartOffset, closing.StartOffset - line.StartOffset).Trim().IsEmpty)
             return Refused("The side closing tag has no separate safe insertion line.");
         var indentation = source.Text[line.StartOffset..closing.StartOffset];
-        var newline = source.Text.Contains("\r\n", StringComparison.Ordinal) ? "\r\n"
-            : source.Text.Contains('\n') ? "\n" : "\r";
+        var newline = WccCampaignStructurePlanner.LineEndingAt(source.Text, line.StartOffset);
         return new(new(line.StartOffset, 0, indentation + "    " + edit.InvocationText.Trim() + newline), null, null, false);
     }
 
@@ -114,21 +114,44 @@ public static class WccSideFlagPresetSourcePlanner
         var code = new List<string>();
         foreach (var line in definition.RawText.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n').Split('\n'))
         {
-            var trimmed = line.Trim();
+            var trimmed = line.Trim(' ', '\t');
             if (trimmed.StartsWith('#'))
             {
                 var directive = trimmed[1..].Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
-                if (directive is "define" or "enddef") code.Add("#" + WmlInlineCommentSplitter.Split(trimmed[1..]).Value.Trim());
-                else if (directive is "undef" or "ifdef" or "ifndef" or "ifhave" or "ifnhave" or "ifver" or "ifnver" or
-                         "else" or "endif" or "textdomain" or "error" or "warning" or "deprecated" or "arg" or "endarg") return false;
+                if (directive is "define" or "enddef")
+                {
+                    var (header, comment) = WmlInlineCommentSplitter.Split(trimmed[1..]);
+                    if (!trimmed.StartsWith("#" + directive, StringComparison.Ordinal) || HasDirective(comment.TrimStart())) return false;
+                    code.Add("#" + header.TrimEnd());
+                }
+                else if (HasDirective(trimmed)) return false;
                 continue;
             }
-            var value = WmlInlineCommentSplitter.Split(trimmed).Value.Trim();
-            if (value.Length > 0) code.Add(value.Replace(" ", "", StringComparison.Ordinal).Replace("\t", "", StringComparison.Ordinal));
+            var hash = trimmed.IndexOf('#');
+            foreach (var character in trimmed.AsSpan(0, hash < 0 ? trimmed.Length : hash))
+                if (char.IsWhiteSpace(character) && character is not (' ' or '\t')) return false;
+            var (value, suffix) = WmlInlineCommentSplitter.Split(trimmed);
+            if (HasDirective(suffix.TrimStart())) return false;
+            if (value.Length == 0) continue;
+            var equals = value.IndexOf('=');
+            if (equals < 0) return false;
+            code.Add(value[..equals].TrimEnd() + "=" + value[(equals + 1)..].Trim());
         }
         var frames = definition.Name == "FLAG_VARIANT6" ? "6" : "4";
         return code.SequenceEqual(new[] { "#define " + definition.Name + " NAME", "flag=flags/{NAME}-flag-[1~" + frames +
             "].png:150", "flag_icon=flags/{NAME}-flag-icon.png", "#enddef" });
+
+        // An executable hash may follow an assignment on the same line. Dropping
+        // it as an ordinary comment could disguise a stateful flag definition.
+        static bool HasDirective(string comment)
+        {
+            if (!comment.StartsWith('#')) return false;
+            var end = 1;
+            while (end < comment.Length && char.IsLetter(comment[end])) end++;
+            return comment.AsSpan(1, end - 1) is "define" or "enddef" or "undef" or "ifdef" or "ifndef" or "ifhave" or "ifnhave" or
+                "ifver" or "ifnver" or "else" or "endif" or "textdomain" or "error" or "warning" or "deprecated" or "arg" or "endarg" ||
+                WmlMacroDefinitionTerminator.TryFindAfterCommentPrefix(comment, out _);
+        }
     }
 
     private static WccSideFlagPresetSourcePlan Refused(string diagnostic) => new(null, null, diagnostic, false);

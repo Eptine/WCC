@@ -1,4 +1,3 @@
-using System.Text.Json;
 using Wcc.Core.Library;
 using Wcc.Core.Projects;
 using Wcc.Core.Wml;
@@ -46,6 +45,7 @@ public sealed record WccScenarioFieldEditResult(
     WccScenarioFieldReviewResult? Review = null,
     WccTextAtomicReplaceResult? Save = null)
 {
+    public WccCommittedSourceChangeSet? CommittedChanges { get; internal init; }
     public bool IsPrepared => Status == WccScenarioFieldEditStatus.Prepared;
     public bool IsSuccess => Status is WccScenarioFieldEditStatus.Succeeded
         or WccScenarioFieldEditStatus.SucceededWithCleanupWarning;
@@ -55,250 +55,70 @@ public sealed record WccScenarioFieldEditResult(
 /// <summary>Opaque coordinator-owned authority for exactly one attempted save.</summary>
 public sealed class WccScenarioFieldEditTicket
 {
-    private readonly object _owner;
-    private int _consumed;
-    internal WccScenarioFieldEditTicket(object owner, object binding,
-        WccScenarioFieldRoute route, WmlFieldOperation operation, string? requestedValue,
-        WccTextDiskRevision disk, WccScenarioFieldCandidate candidate, WccScenarioFieldReviewResult review)
+    internal WccScenarioFieldEditTicket(WccScenarioFieldBatchEditTicket batchTicket, WccScenarioFieldReviewResult review)
     {
-        _owner = owner;
-        Binding = binding;
-        Route = route;
-        Operation = operation;
-        RequestedValue = requestedValue;
-        Disk = disk;
-        Candidate = candidate;
+        BatchTicket = batchTicket;
         Review = review;
     }
 
-    public bool IsConsumed => Volatile.Read(ref _consumed) != 0;
-    internal object Binding { get; }
-    internal WccScenarioFieldRoute Route { get; }
-    internal WmlFieldOperation Operation { get; }
-    internal string? RequestedValue { get; }
-    internal WccTextDiskRevision Disk { get; }
-    internal WccScenarioFieldCandidate Candidate { get; }
+    public bool IsConsumed => BatchTicket.IsConsumed;
+    internal WccScenarioFieldBatchEditTicket BatchTicket { get; }
     internal WccScenarioFieldReviewResult Review { get; }
-    internal bool BelongsTo(object owner) => ReferenceEquals(_owner, owner);
-    internal bool TryConsume() => Interlocked.CompareExchange(ref _consumed, 1, 0) == 0;
 }
 
-/// <summary>
-/// WCC-only semantic review and single-attempt atomic persistence. Fresh capture
-/// is required during preparation and commit. This never starts Wesnoth, writes
-/// expanded WML, or changes shared macro definitions.
-/// </summary>
+/// <summary>Single-file scalar proposals share the project writer's review, single-attempt ticket and recovery.</summary>
 public sealed partial class WccScenarioFieldEditCoordinator
 {
-    private readonly object _stateGate = new();
-    private readonly SemaphoreSlim _operations = new(1, 1);
-    private readonly Func<WccTextDiskRevision, string, string, WccTextAtomicReplaceResult> _replace;
-    private readonly bool _collectDiagnostics;
-    private WccSourceSaveDiagnostics? _lastDiagnostics;
-    private SessionBinding? _binding;
-    private WccTextAtomicReplaceResult? _recovery;
+    private readonly WccProjectSourceEditCoordinator _projectWriter;
 
     public WccScenarioFieldEditCoordinator() : this(collectDiagnostics: false) { }
-    public WccScenarioFieldEditCoordinator(bool collectDiagnostics) : this(WccTextAtomicReplacer.Replace)
-    { _collectDiagnostics = collectDiagnostics; }
+    public WccScenarioFieldEditCoordinator(bool collectDiagnostics)
+        : this(new WccProjectSourceEditCoordinator(collectDiagnostics, verifyLiveScenarioInputs: true)) { }
 
-    public WccSourceSaveDiagnostics? LastDiagnostics { get { lock (_stateGate) return _lastDiagnostics; } }
+    // Fault-injection fixtures use the same project writer boundary as other project saves.
+    private WccScenarioFieldEditCoordinator(WccProjectSourceEditCoordinator projectWriter) => _projectWriter = projectWriter;
 
-    // Deterministic tests only; the public caller cannot replace the writer.
-    private WccScenarioFieldEditCoordinator(
-        Func<WccTextDiskRevision, string, string, WccTextAtomicReplaceResult> replace) => _replace = replace;
-
-    public WccTextAtomicReplaceResult? Recovery
-    {
-        get { lock (_stateGate) return _recovery; }
-    }
+    public WccSourceSaveDiagnostics? LastDiagnostics => _projectWriter.LastDiagnostics;
+    public WccProjectSourceEditResult? ProjectRecovery => _projectWriter.Recovery;
+    public WccTextAtomicReplaceResult? Recovery => ProjectRecovery?.Files.FirstOrDefault()?.Save;
 
     public void SetSession(WccScenarioFieldEditSessionState state)
     {
-        lock (_stateGate)
+        if (state is null)
         {
-            _binding = null;
-            ArgumentNullException.ThrowIfNull(state);
-            if (string.IsNullOrWhiteSpace(state.ProjectIdentity)
-                || string.IsNullOrWhiteSpace(state.ProjectRevision)
-                || string.IsNullOrWhiteSpace(state.ProjectRootPath)
-                || !Path.IsPathFullyQualified(state.ProjectRootPath)
-                || state.Snapshot is null || state.Source is null || state.Context is null || state.Owner is null)
-                throw new ArgumentException("A complete project/source/index/context/owner publication is required.", nameof(state));
-
-            // Freeze the exact package closure rather than trusting mutable lists
-            // exposed behind the library snapshot's read-only public contract.
-            var manifestText = JsonSerializer.Serialize(state.Snapshot.Manifest);
-            var manifest = JsonSerializer.Deserialize<WccLibraryManifest>(manifestText)
-                ?? throw new ArgumentException("The indexed package manifest could not be frozen.", nameof(state));
-            var frozen = state with
-            {
-                ProjectRootPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(state.ProjectRootPath)),
-                Snapshot = WccLibrarySnapshotBuilder.Build(manifest, [])
-            };
-            _binding = new(frozen, state.Snapshot, WccContentHash.ComputeText(manifestText));
+            _projectWriter.InvalidateSession();
+            throw new ArgumentNullException(nameof(state));
         }
+        _projectWriter.SetSession([state]);
     }
 
-    public void InvalidateSession()
+    public void InvalidateSession() => _projectWriter.InvalidateSession();
+
+    public async ValueTask<WccScenarioFieldEditResult> PrepareAsync(WccScenarioFieldRoute route,
+        WmlFieldOperation operation, string? requestedValue, CancellationToken cancellationToken = default)
     {
-        lock (_stateGate) _binding = null;
+        var result = await PrepareFieldsAsync([new(route, operation, requestedValue)], single: true, cancellationToken)
+            .ConfigureAwait(false);
+        var batch = result.Review;
+        if (batch is null) return new(result.Status, result.Diagnostic, Save: result.Save);
+        var candidate = result.Candidate?.Edits.SingleOrDefault();
+        var field = batch.Fields.SingleOrDefault();
+        var contexts = field?.Contexts.Select(row => row with
+        {
+            CoupledEffects = batch.Contexts.FirstOrDefault(context => context.ContextSemanticKey == row.ContextSemanticKey)?.CoupledEffects
+                ?? row.CoupledEffects
+        });
+        var review = new WccScenarioFieldReviewResult(batch.IsReadyForReview, batch.Diagnostic, candidate, batch.ReviewIdentity, contexts);
+        var ticket = result.Ticket is null ? null : new WccScenarioFieldEditTicket(result.Ticket, review);
+        return new(result.Status, result.Diagnostic, ticket, candidate, review, result.Save);
     }
 
-    public async ValueTask<WccScenarioFieldEditResult> PrepareAsync(
-        WccScenarioFieldRoute route, WmlFieldOperation operation, string? requestedValue,
+    public async ValueTask<WccScenarioFieldEditResult> CommitAsync(WccScenarioFieldEditTicket ticket,
         CancellationToken cancellationToken = default)
     {
-        await _operations.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            SessionBinding binding;
-            lock (_stateGate)
-            {
-                var refusal = CheckSession();
-                if (refusal is not null) return refusal;
-                binding = _binding!;
-            }
-            if (route is null || !ReferenceEquals(route.Owner, binding.State.Owner)
-                || route.ContextSemanticKey != binding.State.Context.SemanticKey
-                || !SameSource(route.Source, binding.State.Source))
-                return new(WccScenarioFieldEditStatus.InvalidRequest,
-                    "This field route does not belong to the current exact source, selected owner and context.");
-
-            var disk = WccTextDiskRevisionCapture.Capture(binding.State.ProjectRootPath,
-                binding.State.Source.Path, binding.State.Source.Text);
-            if (!disk.IsCaptured || disk.Revision is null) return DiskRefusal(disk);
-
-            var review = await WccScenarioFieldStaticReviewer.ReviewAsync(
-                binding.State, route, operation, requestedValue, cancellationToken).ConfigureAwait(false);
-            lock (_stateGate)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var refusal = CheckSession(binding);
-                if (refusal is not null) return refusal;
-                if (!review.IsReadyForReview || review.Candidate is null || review.ReviewIdentity is null || review.Proof is null)
-                    return new(WccScenarioFieldEditStatus.ReviewRefused, review.Diagnostic, Review: review);
-                if (!SameSource(review.Candidate.Route.Source, binding.State.Source))
-                    return new(WccScenarioFieldEditStatus.ReviewChanged,
-                        "The reviewed source no longer matches the exact captured baseline.", Review: review);
-                var changedDisk = RecheckDisk(disk.Revision);
-                if (changedDisk is not null) return changedDisk;
-                var ticket = new WccScenarioFieldEditTicket(this, binding, route, operation,
-                    requestedValue, disk.Revision, review.Candidate, review);
-                return new(WccScenarioFieldEditStatus.Prepared,
-                    "The local source change has been reviewed in every declared context; Save will verify that its source and context are unchanged.",
-                    ticket, review.Candidate, review);
-            }
-        }
-        finally { _operations.Release(); }
+        var result = await CommitBatchAsync(ticket?.BatchTicket!, cancellationToken).ConfigureAwait(false);
+        var review = result.Review is null ? null : ticket?.Review;
+        return new(result.Status, result.Diagnostic, Candidate: review?.Candidate, Review: review, Save: result.Save)
+            { CommittedChanges = result.CommittedChanges };
     }
-
-    public async ValueTask<WccScenarioFieldEditResult> CommitAsync(
-        WccScenarioFieldEditTicket ticket, CancellationToken cancellationToken = default)
-    {
-        if (ticket is null || !ticket.BelongsTo(this))
-            return new(WccScenarioFieldEditStatus.InvalidTicket, "This save ticket belongs to another editing coordinator.");
-        // Spend the attempt before cancellation, queueing or any asynchronous work.
-        if (!ticket.TryConsume())
-            return new(WccScenarioFieldEditStatus.TicketAlreadyConsumed,
-                "This save ticket has already been attempted. Prepare a fresh review before retrying.");
-
-        await _operations.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            SessionBinding binding;
-            lock (_stateGate)
-            {
-                var refusal = CheckSession(ticket.Binding);
-                if (refusal is not null) return refusal;
-                binding = _binding!;
-            }
-            var diskRefusal = RecheckDisk(ticket.Disk);
-            if (diskRefusal is not null) return diskRefusal;
-            var review = ticket.Review;
-            if (review.Proof is null)
-                return new(WccScenarioFieldEditStatus.InvalidTicket, "This ticket has no retained source review proof.");
-            var verification = await WccScenarioFieldStaticReviewer.VerifyPreparedAsync(
-                binding.State, review.Proof, ticket.Candidate, cancellationToken).ConfigureAwait(false);
-            if (verification is not null) return verification with { Review = review };
-
-            lock (_stateGate)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var refusal = CheckSession(ticket.Binding);
-                if (refusal is not null) return refusal;
-                WccTextAtomicReplaceResult save;
-                try
-                {
-                    save = _replace(ticket.Disk, ticket.Candidate.CandidateSource.Text,
-                        ticket.Candidate.CandidateSource.ContentHash);
-                }
-                catch (Exception exception)
-                {
-                    save = new(WccTextAtomicReplaceStatus.RecoveryRequired, ticket.Disk.SourcePath,
-                        ErrorMessage: "The save boundary failed unexpectedly; inspect the retained source and recovery files: "
-                                      + exception.Message);
-                }
-                if (save.Status == WccTextAtomicReplaceStatus.RecoveryRequired) _recovery = save;
-                if (save.IsSuccess) _binding = null;
-                var status = save.Status switch
-                {
-                    WccTextAtomicReplaceStatus.Succeeded => WccScenarioFieldEditStatus.Succeeded,
-                    WccTextAtomicReplaceStatus.SucceededWithCleanupWarning => WccScenarioFieldEditStatus.SucceededWithCleanupWarning,
-                    WccTextAtomicReplaceStatus.FileInUse => WccScenarioFieldEditStatus.FileInUse,
-                    WccTextAtomicReplaceStatus.StaleRevision or WccTextAtomicReplaceStatus.UnsafePath
-                        => WccScenarioFieldEditStatus.DiskRevisionRefused,
-                    WccTextAtomicReplaceStatus.RecoveryRequired => WccScenarioFieldEditStatus.RecoveryRequired,
-                    _ => WccScenarioFieldEditStatus.SaveRefused
-                };
-                return new(status, save.ErrorMessage ?? (save.IsSuccess
-                    ? "The reviewed local source change was saved. Reload and refresh the indexed source before another edit."
-                    : "The guarded source save was refused."), Candidate: review.Candidate, Review: review, Save: save);
-            }
-        }
-        finally { _operations.Release(); }
-    }
-
-    private WccScenarioFieldEditResult? CheckSession(object? expected = null)
-    {
-        if (_recovery is not null)
-            return new(WccScenarioFieldEditStatus.RecoveryRequired,
-                "This coordinator has an unresolved save conflict; automatic writes remain blocked.", Save: _recovery);
-        if (expected is not null && !ReferenceEquals(expected, _binding))
-            return new(WccScenarioFieldEditStatus.StaleSession,
-                "The source, owner, index, context, access or project publication changed.");
-        if (_binding is null)
-            return new(WccScenarioFieldEditStatus.SessionUnavailable, "No current WCC field editing session is bound.");
-        if (!_binding.State.IsWritable)
-            return new(WccScenarioFieldEditStatus.ReadOnly, "The current source is read-only.");
-        if (!string.Equals(_binding.ManifestHash,
-                WccContentHash.ComputeText(JsonSerializer.Serialize(_binding.PublishedSnapshot.Manifest)),
-                StringComparison.OrdinalIgnoreCase))
-            return new(WccScenarioFieldEditStatus.StaleSession, "The indexed package or dependency records changed.");
-        return null;
-    }
-
-    private static WccScenarioFieldEditResult? RecheckDisk(WccTextDiskRevision expected)
-    {
-        var capture = WccTextDiskRevisionCapture.Capture(expected.ProjectRootPath, expected.SourcePath, expected.Text);
-        if (!capture.IsCaptured || capture.Revision is null) return DiskRefusal(capture);
-        return expected.IsSameRevisionAs(capture.Revision) ? null
-            : new(WccScenarioFieldEditStatus.DiskRevisionRefused,
-                "The source bytes, file identity, links or directory route changed after review.");
-    }
-
-    private static WccScenarioFieldEditResult DiskRefusal(WccTextDiskRevisionCaptureResult capture) =>
-        new(capture.NativeErrorCode is 32 or 33 ? WccScenarioFieldEditStatus.FileInUse
-            : WccScenarioFieldEditStatus.DiskRevisionRefused,
-            capture.ErrorMessage ?? "The exact source disk revision could not be verified.");
-
-    private static bool SameSource(WmlStaticSource? left, WmlStaticSource? right) => left is not null && right is not null
-        && left.IsAuthored && right.IsAuthored
-        && string.Equals(left.Path, right.Path, OperatingSystem.IsWindows()
-            ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)
-        && string.Equals(left.ContentHash, right.ContentHash, StringComparison.OrdinalIgnoreCase)
-        && string.Equals(left.Text, right.Text, StringComparison.Ordinal);
-
-    private sealed record SessionBinding(
-        WccScenarioFieldEditSessionState State, WccLibrarySnapshot PublishedSnapshot, string ManifestHash);
 }

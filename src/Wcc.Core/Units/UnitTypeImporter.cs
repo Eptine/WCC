@@ -38,7 +38,9 @@ public static class UnitTypeImporter
             var levelState = WmlFieldSafetyAnalyzer.AnalyzeTopLevelField(editable, "level");
             var alignmentState = WmlBoundedLiteralAssignment.ReadFieldState(editable, "alignment", translatedText: false);
             var advancesToState = WmlBoundedLiteralAssignment.ReadFieldState(editable, "advances_to", translatedText: false);
-            var costState = WmlFieldSafetyAnalyzer.AnalyzeTopLevelField(editable, "cost");
+            var costs = WmlFieldSafetyAnalyzer.AnalyzeTopLevelFields(editable, ["cost", UnitRecallCostSource.Key]);
+            var costState = costs["cost"];
+            var recallCost = UnitRecallCostSource.ReadState(editable, costs[UnitRecallCostSource.Key]);
             var usageState = WmlFieldSafetyAnalyzer.AnalyzeTopLevelField(editable, "usage");
             var descriptionState = WmlBoundedLiteralAssignment.ReadFieldState(editable, "description");
             var abilitiesListState = WesnothRegistryIdList.AnalyzeField(editable, "abilities_list");
@@ -62,6 +64,7 @@ public static class UnitTypeImporter
                 Alignment = alignmentState.Kind == WmlFieldSafetyKind.PlainEditable ? alignmentState.PlainValue : null,
                 AdvancesTo = advancesToState.Kind == WmlFieldSafetyKind.PlainEditable ? advancesToState.PlainValue : null,
                 Cost = costState.Kind == WmlFieldSafetyKind.PlainEditable ? ParseInt(costState.PlainValue) : null,
+                RecallCost = recallCost.IsEditable && UnitRecallCostSource.TryRead(recallCost.PlainValue, out var gold) ? gold : null,
                 Usage = usageState.Kind == WmlFieldSafetyKind.PlainEditable ? usageState.PlainValue : null,
 
                 DescriptionWml = descriptionState.Kind == WmlFieldSafetyKind.PlainEditable ? descriptionState.PlainValue : null,
@@ -84,9 +87,11 @@ public static class UnitTypeImporter
             unit.FieldStates["alignment"] = alignmentState;
             unit.FieldStates["advances_to"] = advancesToState;
             unit.FieldStates["cost"] = costState;
+            unit.FieldStates[UnitRecallCostSource.Key] = recallCost;
             unit.FieldStates["usage"] = usageState;
             unit.FieldStates["description"] = descriptionState;
             unit.FieldStates["abilities_list"] = abilitiesListState;
+            UnitGeneralFlags.Import(editable, unit.FieldStates);
 
             if (abilitiesListState.Kind == WmlFieldSafetyKind.PlainEditable)
                 unit.AbilityIds.AddRange(WesnothRegistryIdList.Parse(abilitiesListState.PlainValue));
@@ -101,15 +106,7 @@ public static class UnitTypeImporter
             // The editable list belongs to this owner and the first direct
             // container, matching the container editor's existing contract.
             // AMLA effects, variations and gender children keep their own WML.
-            var abilitySpans = WmlDirectChildBlockScanner.FindSpans(editable, "abilities").Take(1);
-            foreach (var sp in abilitySpans)
-            {
-                var startInner = Math.Min(sp.StartLineIndex + 1, sp.EndLineIndexExclusive);
-                var endInner = Math.Max(sp.EndLineIndexExclusive - 1, startInner);
-
-                var macros = WmlMacroExtractor.ExtractOneLineMacros(editable.Lines, startInner, endInner);
-                unit.AbilityMacros.AddRange(macros);
-            }
+            unit.AbilityMacros.AddRange(WmlMacroExtractor.ExtractFirstContainerMacros(editable, "abilities"));
             unit.InlineAbilityDefinitions.AddRange(
                 WesnothInlineAbilitySpecialProjector.ProjectUnitAbilities(editable));
 
@@ -321,19 +318,12 @@ private static AttackDocument ParseAttackDocument(string raw, WmlLineBlockSpan s
     attack.FieldStates["damage"] = damageState;
     attack.FieldStates["number"] = numberState;
     attack.FieldStates["specials_list"] = specialsListState;
+    AttackSchema.ReadParameters(attack, editable);
 
     if (specialsListState.Kind == WmlFieldSafetyKind.PlainEditable)
         attack.SpecialIds.AddRange(WesnothRegistryIdList.Parse(specialsListState.PlainValue));
 
-    var specialsSpans = WmlDirectChildBlockScanner.FindSpans(editable, "specials").Take(1);
-    foreach (var sp2 in specialsSpans)
-    {
-        var startInner = Math.Min(sp2.StartLineIndex + 1, sp2.EndLineIndexExclusive);
-        var endInner = Math.Max(sp2.EndLineIndexExclusive - 1, startInner);
-
-        var macros = WmlMacroExtractor.ExtractOneLineMacros(editable.Lines, startInner, endInner);
-        attack.SpecialsMacros.AddRange(macros);
-    }
+    attack.SpecialsMacros.AddRange(WmlMacroExtractor.ExtractFirstContainerMacros(editable, "specials"));
     attack.InlineSpecialDefinitions.AddRange(
         WesnothInlineAbilitySpecialProjector.ProjectAttackSpecials(editable));
 

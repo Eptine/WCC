@@ -212,9 +212,22 @@ internal sealed class WccScenarioFieldSourceChange
     public IReadOnlyList<WccScenarioFieldSourcePatch> Patches { get; }
     internal bool AffectsSource(string path) => _changes is null ? SamePath(Source.Path, path)
         : _changes.Any(change => SamePath(change.Source.Path, path));
+    internal IReadOnlyList<WccScenarioFieldSourceChange> SourceChanges => _changes ?? [this];
     internal WmlStaticSource Substitute(WmlStaticSource source) => _changes is null
         ? SamePath(Source.Path, source.Path) ? CandidateSource : source
         : _changes.FirstOrDefault(change => SamePath(change.Source.Path, source.Path))?.CandidateSource ?? source;
+
+    internal bool MatchesCapturedSource(WmlStaticSource captured, WmlStaticSource proposed)
+    {
+        if (!captured.IsAuthored || !proposed.IsAuthored || !SamePath(captured.Path, proposed.Path)) return false;
+        if (captured.ContentHash == proposed.ContentHash && captured.Text == proposed.Text) return true;
+        // A loaded view can still carry the source from before this transaction. Only its
+        // exact revision can vouch for the replacement evaluated by this source change.
+        var edit = _changes is null ? this : _changes.FirstOrDefault(change => SamePath(change.Source.Path, captured.Path));
+        return edit is not null && SamePath(edit.Source.Path, captured.Path) && ReferenceEquals(edit.CandidateSource, proposed)
+            && edit.Source.IsAuthored && edit.Source.ContentHash == captured.ContentHash && edit.Source.Text == captured.Text;
+    }
+
     [return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull(nameof(candidate))]
     public static implicit operator WccScenarioFieldSourceChange?(WccScenarioFieldCandidate? candidate) =>
         candidate is null ? null : new(candidate);

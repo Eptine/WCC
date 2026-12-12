@@ -30,19 +30,22 @@ public static class WmlTopLevelFieldAnalyzer
         int endExclusive = block.ClosingTagLineIndex;
 
         int tagDepth = 0;
+        var closingDepth = new WmlClosingLineDepth();
         int ppDepth = 0;
         int macroDefinitionDepth = 0;
         var stringState = new WmlStringScanState();
+        var syntaxLines = WmlInvocationLineMask.Create(block.Lines);
 
         for (int i = start; i < endExclusive; i++)
         {
             var raw = block.Lines[i];
+            var syntax = syntaxLines[i];
             var lineStartedInsideMultilineString = stringState.InsideMultilineString;
-            WmlRawStringScanner.UpdateState(raw, ref stringState);
+            WmlRawStringScanner.UpdateState(syntax, ref stringState);
             if (lineStartedInsideMultilineString)
                 continue;
 
-            var trimmed = raw.Trim();
+            var trimmed = syntax.Trim();
             if (trimmed.Length == 0)
                 continue;
 
@@ -71,7 +74,7 @@ public static class WmlTopLevelFieldAnalyzer
                 continue;
             }
 
-            var tagCode = WmlInlineCommentSplitter.Split(raw).Value.Trim();
+            var tagCode = WmlInlineCommentSplitter.Split(syntax).Value.Trim();
             if (IsAnyOpeningTagLine(tagCode))
             {
                 tagDepth++;
@@ -80,7 +83,7 @@ public static class WmlTopLevelFieldAnalyzer
 
             if (IsAnyClosingTagLine(tagCode))
             {
-                tagDepth = Math.Max(0, tagDepth - 1);
+                tagDepth = closingDepth.AfterClose(tagCode, block.Lines, i, tagDepth);
                 continue;
             }
 
@@ -95,7 +98,9 @@ public static class WmlTopLevelFieldAnalyzer
             if (!occurrencesByKey.TryGetValue(foundKey, out var occurrences))
                 continue;
 
-            var value = WmlInlineCommentSplitter.Split(trimmed[(eq + 1)..]).Value;
+            var rawTrimmed = raw.Trim();
+            var rawEquals = rawTrimmed.IndexOf('=');
+            var value = WmlInlineCommentSplitter.Split(rawTrimmed[(rawEquals + 1)..]).Value;
             occurrences.Add(new WmlTopLevelFieldOccurrence(i, value, ppDepth > 0, raw));
         }
 

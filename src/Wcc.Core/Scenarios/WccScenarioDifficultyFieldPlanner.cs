@@ -1,5 +1,6 @@
 using System.Text;
 using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
 using Wcc.Core.Campaigns;
 using Wcc.Core.Projects;
 using Wcc.Core.Wml;
@@ -9,6 +10,35 @@ namespace Wcc.Core.Scenarios;
 /// <summary>Bounded literal-field authoring for one exact fixed campaign difficulty plan.</summary>
 public static partial class WccScenarioDifficultyFieldPlanner
 {
+    // Only the physical syntax belongs to the immutable source revision. Each field still
+    // resolves its own evaluated owner, campaign plan, contribution and insertion authority.
+    private static readonly ConditionalWeakTable<WmlStaticSource, LiteralSourceSyntax> LiteralSyntax = new();
+
+    private sealed class LiteralSourceSyntax
+    {
+        internal LiteralSourceSyntax(WmlStaticSource source)
+        {
+            Scan = WmlAuthoredStructureScanner.Scan(source.Text);
+            Valid = WmlSingleBlockValidator.ValidateSourceStructure(Scan).IsValid;
+            Editor = new(() => WmlEditorAnalysis.Build(source.Text));
+            Directives = new(() => Editor.Value.Tokens.Where(token => token.Kind == WmlEditorTokenKind.Directive).ToArray());
+            Blocks = new(() => Conditions(source, Scan));
+            Projection = new(() => ProjectLiteral(source, Scan, Editor.Value));
+            Domains = new(() => WmlTextDomainIndex.Create(source.Text, Scan, source.Text.Length));
+        }
+
+        internal WmlAuthoredStructure Scan { get; }
+        internal bool Valid { get; }
+        internal Lazy<WmlEditorAnalysis> Editor { get; }
+        internal Lazy<WmlEditorToken[]> Directives { get; }
+        internal Lazy<IReadOnlyList<Condition>> Blocks { get; }
+        internal Lazy<WmlStaticScalarProjection> Projection { get; }
+        internal Lazy<WmlTextDomainIndex> Domains { get; }
+    }
+
+    private static LiteralSourceSyntax SyntaxFor(WmlStaticSource source) =>
+        LiteralSyntax.GetValue(source, static revision => new LiteralSourceSyntax(revision));
+
     public static WccScenarioDifficultyFieldSnapshot Read(WmlStaticSource mainSource, WmlStaticSource source,
         WmlStaticScalarOwner owner, string key, WmlCampaignEvaluationPlan? plan, WccCampaignAuthoringMetadata? authoring)
         => Read(mainSource, source, owner, key, plan, authoring, null);
@@ -49,31 +79,27 @@ public static partial class WccScenarioDifficultyFieldPlanner
             RequireLiteralOwner(owner, source);
             if (WccScenarioFieldContentScope.CheckOwner(owner) is { } refusal) throw new InvalidOperationException(refusal);
             var opening = owner.OpeningOrigin!; var closing = owner.ClosingOrigin!;
-            var scan = WmlAuthoredStructureScanner.Scan(source.Text);
-            if (scan.Problem is not null || !WmlSingleBlockValidator.ValidateSourceStructure(source.Text).IsValid)
+            var syntax = SyntaxFor(source);
+            var scan = syntax.Scan;
+            if (!syntax.Valid)
                 throw new InvalidOperationException(scan.Problem ?? "The literal source structure is incomplete.");
-            var directives = WmlEditorAnalysis.Build(source.Text).Tokens.Where(token => token.Kind == WmlEditorTokenKind.Directive).ToArray();
-            var blocks = Conditions(source, scan);
+            var directives = syntax.Directives.Value;
+            var blocks = syntax.Blocks.Value;
             if (blocks.Any(block => block.Start < opening.StartOffset && block.End > opening.StartOffset))
                 throw new InvalidOperationException("The containing owner is itself conditionally authored; use RAW for its topology.");
-            var literal = ProjectLiteral(source, scan).Owners.Where(candidate => SamePhysicalLiteralOwner(owner, candidate)).ToArray();
+            var literal = syntax.Projection.Value.Owners.Where(candidate => SamePhysicalLiteralOwner(owner, candidate)).ToArray();
             if (literal.Length != 1) throw new InvalidOperationException("The owner has no unique direct paired literal source block.");
             var rawOwner = literal[0];
             var groups = ReadGroups(source, scan, directives, blocks, rawOwner, plan);
             if (insertionIntent is not null) ValidateInsertionIntent(insertionIntent, source, owner, key, plan);
             // A macro contract is a display and composition recipe. It does not
             // grant authority over a generated assignment: the fresh reviewer
-            // separately matches its real sole contribution in every context.
+            // separately matches its real winning contribution and preserves
+            // every earlier contribution in every context.
             if (owner.ResolveField(key).State == WmlStaticScalarResolutionState.Known
-                && (!rawOwner.Fields.TryGetValue(key, out var macroRawField)
-                    || macroRawField.Contributions.Any(contribution =>
-                    {
-                        if (!ExactInitialComponentContribution(contribution, key, source, out var assignment, out var value)
-                            || !WccScenarioFieldValueCodec.IsSupportedLiteralWml(value.Text)) return true;
-                        var statement = WholeStatementLine(source, assignment);
-                        return scan.Macros.Any(macro => macro.StartOffset < statement.StartOffset + statement.Length
-                            && macro.EndOffsetExclusive > statement.StartOffset);
-                    })))
+                && owner.Fields[key].WinningContribution is { } winning
+                && (!ExactInitialComponentContribution(winning, key, source, out _, out var winningValue)
+                    || !WccScenarioFieldValueCodec.IsSupportedLiteralWml(winningValue.Text)))
             {
                 if (!TryReadMacroValues(source, owner, key, plan, out var contract, out var problem))
                     throw new InvalidOperationException(problem ?? "The field has no proven pure fixed-difficulty macro conversion.");
@@ -121,18 +147,37 @@ public static partial class WccScenarioDifficultyFieldPlanner
                                 && SameRange(member.Assignment, assignment))))
                         assignments.Add(new(block.Define, assignment, value, new(source, block.Start, block.End - block.Start), value.Text)
                         { CompositeAssignment = ComponentContract(contribution, key, source) });
+                    else if (containing is [var pair] && pair.Start > opening.StartOffset && pair.End <= closing.StartOffset &&
+                        contribution.CompositeAssignmentKeys.Count == 0 &&
+                        TryReadPairedArm(source, directives, pair, assignment, value, plan, out var slots))
+                        assignments.AddRange(slots);
                     else throw new InvalidOperationException("The field uses mixed, nested or shared conditional code; its existing source remains editable without changing topology.");
                 }
             foreach (var composite in assignments.Select(item => item.CompositeAssignment).OfType<WccScenarioCompositeAssignment>()
                          .DistinctBy(item => (item.Assignment.StartOffset, item.Assignment.Length)))
                 RequireLiteralComposite(rawOwner, composite);
+            // Native WML keeps the last assignment. Only the trailing direct
+            // literal or complete fixed-difficulty family is converted; earlier
+            // literals remain authored and receive a separate paired history proof.
+            if (assignments.Count > 1)
+            {
+                var last = assignments[^1];
+                if (last.Define is null)
+                    assignments = [last];
+                else
+                {
+                    var firstBranch = assignments.FindIndex(item => item.Define is not null);
+                    if (assignments.Skip(firstBranch).All(item => item.Define is not null))
+                        assignments = assignments.Skip(firstBranch).ToList();
+                }
+            }
             if (assignments.Count > 0 && assignments.All(item => item.Define is not null))
             {
                 mode = WccScenarioDifficultyValueMode.Independent;
                 var byDefine = assignments.Select(item => item.Define!).ToHashSet(StringComparer.Ordinal);
                 if (assignments.Count != plan.Difficulties.Count || byDefine.Count != assignments.Count
                     || !byDefine.SetEquals(plan.Difficulties.Select(row => row.Define))
-                    || assignments.Select(item => (item.Region.StartOffset, item.Region.Length)).Distinct().Count() != assignments.Count)
+                    || !CompleteBranchRegions(assignments))
                     throw new InvalidOperationException("Keep one unique literal #ifdef assignment for every fixed difficulty.");
                 // Menu order determines the value and encoding slots. The source
                 // branches may use another order, but each exact define must map
@@ -151,14 +196,16 @@ public static partial class WccScenarioDifficultyFieldPlanner
                 throw new InvalidOperationException("Set an explicit literal value before changing a missing imported field's difficulty dependence.");
             if (assignments.Any(item => item.Literal.TrimStart().StartsWith('_') && item.Literal.TrimStart()[1..].TrimStart().StartsWith('"')))
             {
-                var domains = assignments.Select(item => WmlTextDomainCapture.BeforeOffset(source.Text, item.Assignment.StartOffset)).ToArray();
+                var domains = assignments.Select(item => syntax.Domains.Value.BeforeOffset(item.Assignment.StartOffset)).ToArray();
                 if (domains.Any(string.IsNullOrWhiteSpace) || domains.Distinct(StringComparer.Ordinal).Count() != 1)
                     throw new InvalidOperationException("The translated difficulty branches have different or unproven text domains; keep their existing source layout.");
             }
             var selected = owner.ResolveField(key);
             if (selected.State == WmlStaticScalarResolutionState.Unresolved
                 || selected.State == WmlStaticScalarResolutionState.Known && (!owner.Fields.TryGetValue(key, out var captured)
-                    || captured.Contributions.Count != 1 || !ExactInitialComponentContribution(captured.Contributions[0], key, source, out var current, out _)
+                    || captured.WinningContribution is not { } currentContribution
+                    || captured.Contributions.Count > 1 && owner.HasUnresolvedContributions
+                    || !ExactInitialComponentContribution(currentContribution, key, source, out var current, out _)
                     || !assignments.Any(item => SameRange(item.Assignment, current!))))
                 throw new InvalidOperationException("The captured field is not one exact direct local literal assignment or proven absence.");
             for (var index = 0; index < plan.Difficulties.Count; index++)
@@ -170,7 +217,7 @@ public static partial class WccScenarioDifficultyFieldPlanner
             var closingLine = LineStart(source.Text, closing.StartOffset);
             if (!IsOwnLine(source.Text, closing.StartOffset)) throw new InvalidOperationException("The containing closing tag must occupy its own source line.");
             if (assignments.Count == 0 && field!.Kind == ScenarioInitialFieldKind.TranslatableText
-                && string.IsNullOrWhiteSpace(WmlTextDomainCapture.BeforeOffset(source.Text, closingLine)))
+                && string.IsNullOrWhiteSpace(syntax.Domains.Value.BeforeOffset(closingLine)))
                 throw new InvalidOperationException("The new translated field has no proven local text domain.");
             var indent = assignments.FirstOrDefault() is { } first
                 ? source.Text[LineStart(source.Text, first.Assignment.StartOffset)..first.Assignment.StartOffset]
@@ -225,6 +272,17 @@ public static partial class WccScenarioDifficultyFieldPlanner
     internal static IReadOnlyList<WccScenarioFieldSourcePatch> PlanPatches(WccScenarioDifficultyFieldEdit edit)
     {
         return PlanGroupedPatches([edit], null).Patches;
+    }
+
+    internal static WccScenarioDifficultyFieldSnapshot ReadComposedLiteralField(WccScenarioFieldBatchCandidate candidate, WccScenarioDifficultyFieldSnapshot snapshot)
+    {
+        var opening = candidate.MapRange(snapshot.Owner.OpeningOrigin!);
+        var closing = candidate.MapRange(snapshot.Owner.ClosingOrigin!);
+        var owner = SyntaxFor(candidate.CandidateSource).Projection.Value.Owners.SingleOrDefault(item =>
+            item.TagName == snapshot.Owner.TagName && item.OpeningOrigin is { } start && opening is not null && SameRange(start, opening) &&
+            item.ClosingOrigin is { } end && closing is not null && SameRange(end, closing));
+        if (owner is null) throw new InvalidOperationException("The converted field has no exact physical owner in the composed scenario.");
+        return Read(snapshot.MainSource, candidate.CandidateSource, owner, snapshot.Key, snapshot.Plan, snapshot.Authoring);
     }
 
     internal static bool Equivalent(WccScenarioDifficultyFieldSnapshot left, WccScenarioDifficultyFieldSnapshot right) =>
@@ -288,9 +346,8 @@ public static partial class WccScenarioDifficultyFieldPlanner
             // Do not merely omit the scenario ancestor check: prove that the
             // paired target and each physical parent sit beneath this exact
             // literal scenario opening in the original authored source too.
-            var scan = WmlAuthoredStructureScanner.Scan(source.Text);
-            if (scan.Problem is not null || !WmlSingleBlockValidator.ValidateSourceStructure(source.Text).IsValid
-                || ProjectLiteral(source, scan).Owners.Count(candidate => SamePhysicalLiteralOwner(owner, candidate)) != 1)
+            var syntax = SyntaxFor(source);
+            if (!syntax.Valid || syntax.Projection.Value.Owners.Count(candidate => SamePhysicalLiteralOwner(owner, candidate)) != 1)
                 throw new InvalidOperationException("The paired field owner has no unique literal containment under its captured scenario opening.");
         }
     }
@@ -335,7 +392,7 @@ public static partial class WccScenarioDifficultyFieldPlanner
     private static bool SamePath(string left, string right) => string.Equals(left, right,
         OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 
-    private static WmlStaticScalarProjection ProjectLiteral(WmlStaticSource source, WmlAuthoredStructure scan)
+    private static WmlStaticScalarProjection ProjectLiteral(WmlStaticSource source, WmlAuthoredStructure scan, WmlEditorAnalysis editor)
     {
         var text = source.Text.ToCharArray();
         foreach (var macro in scan.Macros) Blank(macro.StartOffset, macro.EndOffsetExclusive);
@@ -343,7 +400,7 @@ public static partial class WccScenarioDifficultyFieldPlanner
         // preprocessor references too, or a quoted map include invalidates this
         // lexical owner graph. The shared editor analysis leaves raw Lua opaque;
         // actual expansion and source-edit authority still use the captured evaluation.
-        foreach (var reference in WmlEditorAnalysis.Build(source.Text).References)
+        foreach (var reference in editor.References)
             Blank(reference.StartOffset, reference.StartOffset + reference.Length);
         var definitionStart = -1;
         foreach (var directive in scan.Directives)
@@ -368,6 +425,10 @@ public static partial class WccScenarioDifficultyFieldPlanner
         internal int BodyEnd { get; set; }
         internal int DirectiveCount { get; set; } = 1;
         internal bool HasElse { get; set; }
+        internal string? PairDefine { get; set; }
+        internal bool Negated { get; set; }
+        internal int ElseStart { get; set; }
+        internal int ElseEnd { get; set; }
     }
     private static IReadOnlyList<Condition> Conditions(WmlStaticSource source, WmlAuthoredStructure scan)
     {
@@ -382,26 +443,64 @@ public static partial class WccScenarioDifficultyFieldPlanner
                 var define = directive.Name == "ifdef" && code.StartsWith("#ifdef ", StringComparison.Ordinal) ? code[7..].Trim() : null;
                 if (define is not null && (define.Length == 0 || define.Any(character => !char.IsAsciiLetterOrDigit(character) && character != '_'))) define = null;
                 var condition = new Condition(line.StartOffset, line.EndOffsetExclusive, define);
+                if (directive.Name is "ifdef" or "ifndef")
+                {
+                    var header = WmlInlineCommentSplitter.Split(code[1..]).Value.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+                    if (header is [var keyword, var symbol] && keyword == directive.Name)
+                    { condition.PairDefine = symbol; condition.Negated = keyword == "ifndef"; }
+                }
                 result.Add(condition); stack.Push(condition);
             }
-            else if (directive.Name == "else") { if (stack.Count == 0) throw new InvalidOperationException("An #else has no exact condition."); stack.Peek().HasElse = true; }
+            else if (directive.Name == "else")
+            {
+                if (stack.Count == 0) throw new InvalidOperationException("An #else has no exact condition.");
+                var condition = stack.Peek();
+                condition.HasElse = true;
+                condition.ElseStart = line.StartOffset; condition.ElseEnd = line.EndOffsetExclusive;
+                if (!ExactDelimiter("else")) condition.PairDefine = null;
+            }
             else if (directive.Name == "endif")
             {
                 if (stack.Count == 0) throw new InvalidOperationException("An #endif has no exact condition.");
                 var condition = stack.Pop(); condition.BodyEnd = line.StartOffset; condition.End = line.EndOffsetExclusive;
+                if (!ExactDelimiter("endif")) condition.PairDefine = null;
             }
+            bool ExactDelimiter(string name) =>
+                WmlInlineCommentSplitter.Split(source.Text[line.StartOffset..line.ContentEndOffset].TrimStart()[1..]).Value.Trim() == name;
         }
         if (stack.Count != 0) throw new InvalidOperationException("An authored conditional has no closing #endif.");
         return result;
     }
-    private static bool FieldOnly(WmlAuthoredStructure scan, IReadOnlyList<WmlEditorToken> directives, Condition block, WmlStaticSourceRange assignment)
+    private static bool TryReadPairedArm(WmlStaticSource source, IReadOnlyList<WmlEditorToken> directives,
+        Condition pair, WmlStaticSourceRange assignment, WmlStaticSourceRange value, WmlCampaignEvaluationPlan plan,
+        out WccScenarioDifficultyFieldAssignment[] slots)
     {
-        if (assignment.StartOffset < block.BodyStart || assignment.StartOffset + assignment.Length > block.BodyEnd
-            || scan.Macros.Any(macro => macro.StartOffset < block.BodyEnd && macro.EndOffsetExclusive > block.BodyStart)
-            || directives.Any(token => token.StartOffset >= block.BodyStart && token.StartOffset < block.BodyEnd)) return false;
-        var body = scan.MaskedText[block.BodyStart..block.BodyEnd].ToCharArray();
-        Array.Fill(body, ' ', assignment.StartOffset - block.BodyStart, assignment.Length);
-        return body.All(char.IsWhiteSpace);
+        slots = [];
+        if (!pair.HasElse || pair.DirectiveCount != 3 || pair.PairDefine is null || plan.Difficulties.Count < 2 ||
+            !plan.Difficulties.Any(row => row.Define == pair.PairDefine)) return false;
+        var first = assignment.StartOffset < pair.ElseStart;
+        var start = first ? pair.BodyStart : pair.ElseEnd;
+        var end = first ? pair.ElseStart : pair.BodyEnd;
+        var after = assignment.StartOffset + assignment.Length;
+        if (assignment.StartOffset < start || after > end ||
+            directives.Any(token => token.StartOffset >= start && token.StartOffset < end) ||
+            !OnlyComments(source.Text[start..assignment.StartOffset]) || !OnlyComments(source.Text[after..end])) return false;
+        var region = new WmlStaticSourceRange(source, pair.Start, pair.End - pair.Start);
+        slots = plan.Difficulties.Where(row => ((row.Define == pair.PairDefine) != pair.Negated) == first)
+            .Select(row => new WccScenarioDifficultyFieldAssignment(row.Define, assignment, value, region, value.Text)
+            { PairedBranch = true }).ToArray();
+        return true;
+
+        static bool OnlyComments(string text) => text.Split(['\r', '\n']).All(line =>
+            string.IsNullOrWhiteSpace(line) || line.TrimStart().StartsWith('#'));
+    }
+
+    private static bool CompleteBranchRegions(IReadOnlyList<WccScenarioDifficultyFieldAssignment> assignments)
+    {
+        var regions = assignments.Select(item => (item.Region.StartOffset, item.Region.Length)).Distinct().Count();
+        if (!assignments.Any(item => item.PairedBranch)) return regions == assignments.Count;
+        return regions == 1 && assignments.All(item => item.PairedBranch) &&
+            assignments.Select(item => item.Assignment.StartOffset).Distinct().Count() == 2;
     }
     private static WmlStaticSourceRange WholeStatementLine(WmlStaticSource source, WmlStaticSourceRange assignment)
     {
@@ -412,13 +511,19 @@ public static partial class WccScenarioDifficultyFieldPlanner
         var start = LineStart(source.Text, assignment.StartOffset);
         return new(source, start, end - start);
     }
-    private static string Comments(WccScenarioDifficultyFieldAssignment assignment, string newline, string indent)
+    private static string Comments(WccScenarioDifficultyFieldAssignment assignment, string newline, string indent) =>
+        Comments(assignment.Region, [assignment.Assignment], newline, indent);
+
+    private static string Comments(WmlStaticSourceRange region, IReadOnlyList<WmlStaticSourceRange> assignments, string newline, string indent)
     {
-        var region = assignment.Region; var raw = region.Text.ToCharArray();
-        var start = assignment.Assignment.StartOffset - region.StartOffset;
-        for (var index = start; index < start + assignment.Assignment.Length; index++) if (raw[index] is not ('\r' or '\n')) raw[index] = ' ';
-        var text = new string(raw); var scan = WmlAuthoredStructureScanner.Scan(text); var builder = new StringBuilder();
-        var directives = scan.Directives.Where(item => item.Name is "ifdef" or "endif").Select(item => item.Line).ToHashSet();
+        var raw = region.Text.ToCharArray();
+        foreach (var assignment in assignments)
+        {
+            var start = assignment.StartOffset - region.StartOffset;
+            for (var index = start; index < start + assignment.Length; index++) if (raw[index] is not ('\r' or '\n')) raw[index] = ' ';
+        }
+        var text = new string(raw); var scan = WmlAuthoredStructureScanner.Scan(region.Text); var builder = new StringBuilder();
+        var directives = scan.Directives.Where(item => item.Name is "ifdef" or "ifndef" or "else" or "endif").Select(item => item.Line).ToHashSet();
         for (var index = 0; index < scan.Lines.Count; index++)
         {
             var line = scan.Lines[index]; var comment = text[line.StartOffset..line.ContentEndOffset];
@@ -432,7 +537,9 @@ public static partial class WccScenarioDifficultyFieldPlanner
             }
             if (comment.TrimStart().StartsWith('#'))
             {
-                var inline = wrapperComment || line.StartOffset < start + assignment.Assignment.Length && line.ContentEndOffset > start;
+                var inline = wrapperComment || assignments.Any(assignment =>
+                    region.StartOffset + line.StartOffset < assignment.StartOffset + assignment.Length &&
+                    region.StartOffset + line.ContentEndOffset > assignment.StartOffset);
                 var payload = inline ? indent + comment.TrimStart() : comment;
                 // Moving a comment from behind an assignment must not turn a
                 // directive-shaped comment into executable preprocessor code.

@@ -33,6 +33,23 @@ public static class WccWmlPlainTextCodec
         return true;
     }
 
+    /// <summary>
+    /// Conservative formatted source for graphical authoring. Mixed bare/quoted
+    /// operands need explicit joins; their native implicit form stays display-only.
+    /// Quoted adjacency and existing decoded no-ops keep their operand identity.
+    /// </summary>
+    public static bool TryReadAuthoringLiteral(string? raw, out string text, out bool translated) =>
+        TryReadAuthoringLiteral(raw, out text, out translated, allowQuotedAdjacency: true);
+
+    /// <summary>Nontext callers retain the older explicit-join grammar for every operand boundary.</summary>
+    public static bool TryReadAuthoringLiteral(string? raw, out string text, out bool translated, bool allowQuotedAdjacency)
+    {
+        text = ""; translated = false;
+        return TryReadFragments(raw, out _, out var implicitBareJoin, out var implicitJoin) && !implicitBareJoin &&
+            (allowQuotedAdjacency || !implicitJoin) &&
+            TryReadLiteral(raw, out text, out translated);
+    }
+
     /// <summary>Ordered operand identity, including untranslated pieces and hidden gettext contexts.</summary>
     internal static bool HasSameTranslationIdentity(string? before, string? after) =>
         TryReadFragments(before, out var previous) && TryReadFragments(after, out var current) &&
@@ -47,10 +64,13 @@ public static class WccWmlPlainTextCodec
         var trimmed = input.Trim();
         var explicitlyTranslated = trimmed.StartsWith('_') && trimmed[1..].TrimStart().StartsWith('"');
         var quoted = trimmed.StartsWith('"');
-        if ((explicitlyTranslated || quoted) && TryReadLiteral(input, out _, out _)) return true;
+        var outsideJoin = quoted && Wcc.Core.Wml.WmlAuthoredStructureScanner.Scan("value=" + input).MaskedText.Contains('+');
+        if ((explicitlyTranslated || quoted) && TryReadFragments(input, out var formatted, out var implicitBareJoin) && !implicitBareJoin &&
+            (explicitlyTranslated || outsideJoin || formatted.All(fragment => fragment.Quoted))) return true;
         // Ordinary prose can start with a quotation. An explicit translation prefix or an outside
-        // concatenation operator, however, signals authored syntax that must not be silently repaired.
-        if (explicitlyTranslated || quoted && Wcc.Core.Wml.WmlAuthoredStructureScanner.Scan("value=" + input).MaskedText.Contains('+'))
+        // concatenation operator signals authored syntax. Mixed quoted/bare adjacency is valid
+        // captured WML but remains ambiguous prose input unless its existing decoded no-op matched.
+        if (explicitlyTranslated || outsideJoin)
         { problem = "Use complete quoted text operands joined by +; dynamic or malformed expressions retain RAW editing."; return false; }
         try { encoded = EncodePlainText(input, defaultTranslate, existingRaw); return true; }
         catch (ArgumentException exception) { problem = exception.Message; return false; }
@@ -125,14 +145,24 @@ public static class WccWmlPlainTextCodec
     private static bool Bounded(string value) => value.Length <= MaximumCharacters &&
         !value.Any(character => char.IsControl(character) && character is not ('\r' or '\n' or '\t'));
 
-    private static bool TryReadFragments(string? raw, out List<Fragment> fragments)
+    private static bool TryReadFragments(string? raw, out List<Fragment> fragments) =>
+        TryReadFragments(raw, out fragments, out _);
+
+    private static bool TryReadFragments(string? raw, out List<Fragment> fragments, out bool implicitBareJoin)
+        => TryReadFragments(raw, out fragments, out implicitBareJoin, out _);
+
+    private static bool TryReadFragments(string? raw, out List<Fragment> fragments, out bool implicitBareJoin, out bool implicitJoin)
     {
         fragments = [];
+        implicitBareJoin = false;
+        implicitJoin = false;
         if (raw is null || !Bounded(raw) || raw.IndexOfAny(['{', '}', '$']) >= 0) return false;
-        if (WccScenarioFieldValueCodec.TryDecodeSingleLiteral(raw, out var single, out var translated))
+        if (WccScenarioFieldValueCodec.TryDecodeSingleLiteral(raw, out var single, out var translated) &&
+            (!translated || TranslatedQuoteStart(raw.AsSpan().TrimStart(), 0) >= 0))
         { fragments.Add(new(single, translated)); return true; }
         var source = raw.AsSpan();
         var index = 0;
+        var adjacent = false;
         while (true)
         {
             while (index < source.Length && char.IsWhiteSpace(source[index])) index++;
@@ -142,12 +172,8 @@ public static class WccWmlPlainTextCodec
             // consecutive internal joins; still require a real first/last operand.
             if (source[index] == '+' && fragments.Count != 0) { index++; continue; }
             translated = false;
-            if (source[index] == '_')
-            {
-                var quote = index + 1;
-                while (quote < source.Length && char.IsWhiteSpace(source[quote])) quote++;
-                if (quote < source.Length && source[quote] == '"') { translated = true; index = quote; }
-            }
+            if (TranslatedQuoteStart(source, index) is var quote && quote >= 0)
+            { translated = true; index = quote; }
             var quoted = source[index] == '"';
             var value = new StringBuilder();
             if (quoted)
@@ -166,7 +192,14 @@ public static class WccWmlPlainTextCodec
             else
             {
                 var start = index;
-                while (index < source.Length && source[index] != '+') index++;
+                while (index < source.Length && source[index] is not ('+' or '"' or '\r' or '\n'))
+                {
+                    // A standalone translation marker begins the next quoted
+                    // operand; an underscore inside a bare name stays literal.
+                    if ((index == start || !IsBareNameCharacter(source[index - 1])) &&
+                        TranslatedQuoteStart(source, index) >= 0) break;
+                    index++;
+                }
                 var token = source[start..index].Trim();
                 if (token.IsEmpty) return false;
                 foreach (var character in token)
@@ -174,10 +207,31 @@ public static class WccWmlPlainTextCodec
                 value.Append(string.Join(" ", token.ToString().Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries)));
             }
             if (fragments.Count >= MaximumFragments) return false;
+            if (adjacent)
+            {
+                implicitJoin = true;
+                if (!fragments[^1].Quoted || !quoted) implicitBareJoin = true;
+            }
             fragments.Add(new(value.ToString(), translated, quoted));
+            var separator = index;
             while (index < source.Length && char.IsWhiteSpace(source[index])) index++;
             if (index == source.Length) return true;
-            if (source[index++] != '+') return false;
+            // parse_variable appends adjacent operands on the same line. A
+            // newline outside quotes needs a preceding '+', rather than an
+            // implicit join or a '+' placed on the following line.
+            if (source[separator..index].IndexOfAny('\r', '\n') >= 0) return false;
+            adjacent = source[index] != '+';
+            if (!adjacent) index++;
         }
     }
+
+    private static int TranslatedQuoteStart(ReadOnlySpan<char> source, int index)
+    {
+        if (source[index] != '_') return -1;
+        var quote = index + 1;
+        while (quote < source.Length && source[quote] is ' ' or '\t') quote++;
+        return quote < source.Length && source[quote] == '"' ? quote : -1;
+    }
+
+    private static bool IsBareNameCharacter(char character) => char.IsAsciiLetterOrDigit(character) || character == '_';
 }

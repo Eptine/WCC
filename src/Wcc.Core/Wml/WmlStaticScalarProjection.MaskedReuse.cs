@@ -10,10 +10,38 @@ public sealed partial class WmlStaticScalarProjection
     internal static WmlStaticScalarProjection CreateMasked(WmlStaticEvaluationResult evaluation,
         WmlStaticScalarProjection original, CancellationToken cancellationToken,
         out bool analysisReused, out int reusedContributions, int maximumCachedContributions = 262_144)
+        => CreateMaskedWithDiagnostics(evaluation, original, cancellationToken, out analysisReused,
+            out reusedContributions, out _, out _, maximumCachedContributions);
+
+    internal static WmlStaticScalarProjection CreateMaskedWithDiagnostics(WmlStaticEvaluationResult evaluation,
+        WmlStaticScalarProjection original, CancellationToken cancellationToken,
+        out bool analysisReused, out int reusedContributions, out bool singleRootReplayed, out bool unitBlocksReplayed,
+        int maximumCachedContributions = 262_144)
     {
         ArgumentNullException.ThrowIfNull(evaluation);
         ArgumentNullException.ThrowIfNull(original);
         cancellationToken.ThrowIfCancellationRequested();
+        singleRootReplayed = false;
+        unitBlocksReplayed = false;
+        if (!original.HasCompleteOwnerInventory)
+        {
+            analysisReused = false; reusedContributions = 0;
+            return new Parser(evaluation, cancellationToken).Run();
+        }
+        if (maximumCachedContributions > 0 &&
+            original.TryReplaySingleMaskedRoot(evaluation, cancellationToken, out var local, out reusedContributions))
+        {
+            singleRootReplayed = true;
+            analysisReused = true;
+            return local!;
+        }
+        if (maximumCachedContributions > 0 &&
+            original.TryReplayAmendedUnitBlocks(evaluation, cancellationToken, out var unitBlocks, out reusedContributions))
+        {
+            unitBlocksReplayed = true;
+            analysisReused = true;
+            return unitBlocks!;
+        }
         var roots = maximumCachedContributions > 0
             ? RootMaskReuseScope.Create(evaluation, original, cancellationToken) : null;
         if (roots is not null)

@@ -21,7 +21,7 @@ public partial class AppShellViewModel
         if (exactRuntimeProfile is not null) return exactRuntimeProfile;
         if (_isCurrentProjectMetadataLoadPending ||
             _currentProjectMetadata?.Compatibility?.CoreRevision is not { } pin ||
-            LibrarySnapshot is not { } snapshot)
+            ProjectSourceSnapshot is not { } snapshot)
             return null;
         var resolution = WccProjectCorePinResolver.Resolve(snapshot.Manifest, pin);
         if (resolution is not { IsResolved: true, Revision: { } pinnedRevision, Package: { } package } ||

@@ -3,7 +3,9 @@ namespace Wcc.Core.Library;
 public static class WccLibraryFormat
 {
     public const int CurrentManifestVersion = 1;
-    public const int CurrentFileAnalysisVersion = 10;
+    // Both public 0.2 (10) and development (11) predate current source ownership,
+    // including the distinction between new WML children and amendments.
+    public const int CurrentFileAnalysisVersion = 12;
 }
 
 /// <summary>
@@ -25,6 +27,10 @@ public sealed class WccFileAnalysis
     public required WccSourceFileId SourceFileId { get; init; }
     public required string ContentHash { get; init; }
     public DateTimeOffset AnalyzedAtUtc { get; init; } = DateTimeOffset.UtcNow;
+    // A parser upgrade can drop a spurious earlier declaration. Later edits must
+    // keep the surviving declarations' established IDs instead of renumbering them.
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool HasRetainedIdentities { get; init; }
     public List<WccEntityRecord> Entities { get; init; } = new();
     public List<WccReferenceRecord> References { get; init; } = new();
     public List<WccDiagnosticRecord> Diagnostics { get; init; } = new();

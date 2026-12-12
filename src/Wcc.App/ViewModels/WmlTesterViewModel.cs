@@ -148,7 +148,7 @@ public sealed class WmlTesterViewModel : ViewModelBase, IDisposable
         nameof(CampaignEntryPath), nameof(DifficultyDefine), nameof(DependencyRoots), nameof(CheckWholeCampaign));
 
     public string CoverageText => _report?.CoverageText ?? WmlCheckReport.Coverage;
-    public string SourceActionText => CanEditSelectedSource ? "Edit checked WML" : "View context WML";
+    public string SourceActionText => CanEditSelectedSource ? "Edit RAW" : "View RAW";
     public string Status => _status;
     public string? ErrorMessage => _errorMessage;
     public WmlCheckReport? Report => _report;
@@ -218,11 +218,43 @@ public sealed class WmlTesterViewModel : ViewModelBase, IDisposable
             return matches.Length == 1 ? matches[0] : null;
         }
     }
+    private AppShellViewModel? _campaignHost;
+    internal AppShellViewModel? CampaignHost
+    {
+        get => _campaignHost;
+        set
+        {
+            if (_campaignHost is { } previous)
+            {
+                previous.CampaignEditor.PropertyChanged -= CampaignChanged;
+                previous.PropertyChanged -= CampaignChanged;
+            }
+            _campaignHost = value;
+            _store.IsOpenCampaignPath = value is null ? null : value.IsOpenCampaignPath;
+            if (value is not null)
+            {
+                value.CampaignEditor.PropertyChanged += CampaignChanged;
+                value.PropertyChanged += CampaignChanged;
+            }
+            Notify(_generation, nameof(CanEditSelectedSource));
+        }
+    }
+
+    private void CampaignChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs args)
+    {
+        if (!_disposed && args.PropertyName is nameof(CampaignWindowViewModel.CurrentProject) or
+            nameof(AppShellViewModel.CanSaveCurrentContext) or nameof(AppShellViewModel.LibrarySnapshot))
+            Notify(_generation, nameof(CanEditSelectedSource));
+    }
+    internal WmlCheckSource? SelectedOpenCampaignSource => (SelectedDiagnosticSource ?? SelectedDiagnosticContextSource) is { } source &&
+        CampaignHost?.IsOpenCampaignPath(source.Path) == true ? source : null;
     public bool HasSelectedSource => SelectedDiagnosticSource is not null;
-    public bool CanEditSelectedSource => !_disposed && !IsBusy && HasSelectedSource &&
-        _reportFiles.ContainsKey(SelectedDiagnosticSource!.Path) && _reportCampaignOptions == _campaignOptions &&
-        _reportPaths.SequenceEqual(Files.Select(file => file.Path), PathComparer) && CurrentModulesMatch(_report!);
-    public bool CanOpenSelectedSource => !_disposed && !IsBusy && (CanEditSelectedSource || SelectedDiagnosticContextSource is not null);
+    private bool HasCurrentReportInputs => _report is not null && _reportCampaignOptions == _campaignOptions &&
+        _reportPaths.SequenceEqual(Files.Select(file => file.Path), PathComparer) && CurrentModulesMatch(_report);
+    public bool CanEditSelectedSource => !_disposed && !IsBusy && HasCurrentReportInputs &&
+        (SelectedOpenCampaignSource is { } project ? CampaignHost!.CanOpenProjectFindingRaw(project.Path, project.Text) :
+            SelectedDiagnosticSource is { } input && _reportFiles.ContainsKey(input.Path));
+    public bool CanOpenSelectedSource => !_disposed && !IsBusy && (CanEditSelectedSource || SelectedOpenCampaignSource is not null || SelectedDiagnosticContextSource is not null);
     public WmlCheckSource? SelectedDiagnosticContextSource
     {
         get
@@ -235,15 +267,68 @@ public sealed class WmlTesterViewModel : ViewModelBase, IDisposable
 
     public WmlTesterSourceEdit? CreateSelectedSourceEdit()
     {
-        if (!CanEditSelectedSource || SelectedDiagnosticSource is not { } source ||
+        if (SelectedOpenCampaignSource is not null || !CanEditSelectedSource || SelectedDiagnosticSource is not { } source ||
             SelectedDiagnostic is not { } finding || !_reportFiles.TryGetValue(source.Path, out var snapshot)) return null;
         return new(_report!, snapshot, finding.Location, _reportPaths, _reportCampaignOptions, ApplySourceEditAsync);
     }
 
-    private IReadOnlyList<WmlCheckModuleId> SelectedModules() => Array.AsReadOnly(
-        new[] { (WmlCheckModuleId.Structure, CheckStructure), (WmlCheckModuleId.References, CheckReferences),
-            (WmlCheckModuleId.Formatting, CheckFormatting), (WmlCheckModuleId.Resources, CheckResources) }
-            .Where(item => item.Item2).Select(item => item.Item1).ToArray());
+    public ProjectFindingRawRequest? OpenSelectedProjectSourceEdit()
+    {
+        if (!CanEditSelectedSource || SelectedOpenCampaignSource is not { } source ||
+            SelectedDiagnostic is not { } finding || CampaignHost is not { } shell) return null;
+        var report = _report;
+        var generation = _generation;
+        // The checked writer can call this from its commit thread. File-list mutations
+        // cancel the active source save, and module/option changes wait until it ends.
+        bool Current() => !_disposed && generation == Volatile.Read(ref _generation) && ReferenceEquals(shell, _campaignHost) &&
+            ReferenceEquals(report, _report) && ReferenceEquals(finding, _selectedDiagnostic) &&
+            _sourceSave?.IsCancellationRequested != true;
+        var request = shell.OpenProjectFindingRaw(source.Path, source.Text, finding.Location.StartOffset,
+            finding.Location.Length, Current, isReportCurrentAtCommit: Current);
+        if (request is null) return null;
+        return request with { SaveAsync = SaveAndRecheckAsync };
+
+        async Task SaveAndRecheckAsync(string text)
+        {
+            if (IsBusy || !Current() || !HasCurrentReportInputs)
+                throw new InvalidOperationException("The tester finding changed. Reopen the saved source.");
+            using var save = new CancellationTokenSource();
+            _sourceSave = save;
+            var saved = false;
+            try
+            {
+                Notify(_generation, nameof(IsBusy), nameof(CanRun), nameof(CanSelectFiles), nameof(CanEditSelectedSource));
+                await request.SaveAsync(text);
+                saved = true;
+            }
+            finally
+            {
+                if (ReferenceEquals(_sourceSave, save)) _sourceSave = null;
+                if (!saved) Notify(_generation, nameof(IsBusy), nameof(CanRun), nameof(CanSelectFiles), nameof(CanEditSelectedSource));
+            }
+            if (_disposed) return;
+            try
+            {
+                if (CanRun)
+                {
+                    await RunAsync();
+                    if (_disposed) return;
+                    _status = "File saved. " + _status;
+                }
+                else _status = "File saved. Run the selected checks when ready.";
+                Notify(_generation, nameof(Status), nameof(IsBusy), nameof(CanRun), nameof(CanSelectFiles), nameof(CanEditSelectedSource));
+            }
+            catch (Exception failure)
+            {
+                // A failure publishing a recheck cannot undo a committed project edit.
+                _status = "File saved. Rechecking failed.";
+                _errorMessage = failure.Message;
+            }
+        }
+    }
+
+    private IReadOnlyList<WmlCheckModuleId> SelectedModules() =>
+        new WmlTesterCheckModules(CheckStructure, CheckReferences, CheckFormatting, CheckResources).Selected();
 
     private bool CurrentModulesMatch(WmlCheckReport report) => report.Modules.SequenceEqual(SelectedModules());
 
@@ -277,7 +362,11 @@ public sealed class WmlTesterViewModel : ViewModelBase, IDisposable
             if (edit.CampaignOptions.CheckWholeCampaign)
                 _store.ValidateOwnedSourcePath(edit.Report.TargetScope!.CampaignRootPath, edit.Path);
             if (!string.Equals(text, edit.Snapshot.Text, StringComparison.Ordinal))
+            {
+                if (CampaignHost?.IsOpenCampaignPath(edit.Path) == true)
+                    throw new InvalidOperationException("This source belongs to the open campaign. Use its project editor to save the change.");
                 await _store.SaveAsync(edit.Snapshot, text, cancellation.Token);
+            }
             // This exact buffer has been written even if the owner closes or a
             // later check fails. It must not be presented as an unsaved edit.
             edit.Snapshot = edit.Snapshot with { Text = text };
@@ -733,6 +822,7 @@ public sealed class WmlTesterViewModel : ViewModelBase, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        CampaignHost = null;
         ++_generation;
         var run = _run;
         _run = null;

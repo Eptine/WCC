@@ -11,4 +11,8 @@ public static class WmlPreprocessorToken
         !value.Contains("<<", StringComparison.Ordinal) &&
         value.All(character => !char.IsWhiteSpace(character) && !char.IsControl(character) &&
             character is not ('{' or '}' or '"' or '(' or ')' or '#'));
+
+    public static bool IsLiteralMacroName(string value) => IsLiteralName(value) &&
+        WmlEditorAnalysis.ClassifyReference(value) == WmlEditorReferenceKind.Macro &&
+        value.AsSpan().IndexOfAny("*?[]") < 0;
 }

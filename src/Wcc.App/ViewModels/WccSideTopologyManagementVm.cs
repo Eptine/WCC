@@ -86,9 +86,12 @@ public sealed class WccSideTopologyManagementVm : ViewModelBase, IDisposable
     private void RefreshRows(string? preferred = null)
     {
         _rows = _editor.SideTopologyManagementRows(_token);
-        _selected = _rows.FirstOrDefault(row => row.Identity == (preferred ?? _selected?.Identity))
+        var selection = _rows.FirstOrDefault(row => row.Identity == (preferred ?? _selected?.Identity))
             ?? _rows.LastOrDefault(row => row.State == "Pending addition") ?? _rows.LastOrDefault();
-        OnPropertyChanged(nameof(Rows)); OnPropertyChanged(nameof(SelectedRow)); RaiseActions();
+        // Replacing the ListBox items can clear its two-way selection during this notification.
+        OnPropertyChanged(nameof(Rows));
+        _selected = selection;
+        OnPropertyChanged(nameof(SelectedRow)); RaiseActions();
     }
 
     private void EditorDraftsChanged(object? sender, EventArgs args)

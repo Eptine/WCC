@@ -16,6 +16,7 @@ public sealed record WccWesnothImageRenderContext(
     bool HasUnresolvedNestedReferences)
 {
     public IReadOnlyList<WccImageRenderResourcePin> ReviewedResources { get; init; } = [];
+    internal bool UsesCoreImages { get; init; }
 }
 
 /// <summary>
@@ -42,7 +43,10 @@ public sealed class WccWesnothImageRenderContextBuilder
     public WccWesnothImageRenderContext Build(
         string executablePath,
         WccImageExpression expression,
-        string resolvedBaseImagePath)
+        string resolvedBaseImagePath) => Build(executablePath, expression, resolvedBaseImagePath, null);
+
+    internal WccWesnothImageRenderContext Build(string executablePath, WccImageExpression expression,
+        string resolvedBaseImagePath, IReadOnlyDictionary<string, string>? resolvedOperands)
     {
         Directory.CreateDirectory(_userDataDirectory);
 
@@ -50,33 +54,35 @@ public sealed class WccWesnothImageRenderContextBuilder
             executablePath,
             expression,
             resolvedBaseImagePath);
-        if (coreExpression is not null)
-        {
-            return new WccWesnothImageRenderContext(
-                coreExpression,
-                _userDataDirectory,
-                "core",
-                HasUnresolvedNestedReferences: false);
-        }
-
         var absoluteSourcePath = Path.GetFullPath(resolvedBaseImagePath);
-        using var source = File.OpenRead(absoluteSourcePath);
-        var contentHash = Convert.ToHexString(SHA256.HashData(source)).ToLowerInvariant();
         var nestedReferences = WccImageExpressionNestedReferenceScanner.FindBaseReferences(expression);
-        var imageRoot = TryInferImageRoot(absoluteSourcePath, expression.BaseReference);
+        if (coreExpression is not null && nestedReferences.Count == 0)
+            return new(coreExpression, _userDataDirectory, "core", false)
+            {
+                UsesCoreImages = true,
+                ReviewedResources = resolvedOperands is null ? [] :
+                    [new(expression.BaseReference, absoluteSourcePath, ResourceHash(absoluteSourcePath))]
+            };
+        var baseReference = WccImageExpressionParser.TryParse(coreExpression)?.BaseReference ?? expression.BaseReference;
+        var imageRoot = TryInferImageRoot(absoluteSourcePath, baseReference);
         var resolvedNested = new List<(string LogicalPath, string SourcePath, string ContentHash)>();
         var hasUnresolvedNestedReferences = false;
         foreach (var nestedReference in nestedReferences)
         {
-            if (imageRoot is null ||
-                !TryResolveNestedReference(imageRoot, nestedReference, out var nestedSourcePath))
+            string? nestedSourcePath;
+            if (resolvedOperands is not null)
+            {
+                if (!resolvedOperands.TryGetValue(nestedReference, out nestedSourcePath) || !File.Exists(nestedSourcePath) ||
+                    !SafeLogicalPath(nestedReference))
+                    throw new InvalidOperationException("The animation image operand is unavailable: " + nestedReference);
+            }
+            else if (imageRoot is null || !TryResolveNestedReference(imageRoot, nestedReference, out nestedSourcePath))
             {
                 hasUnresolvedNestedReferences = true;
                 continue;
             }
 
-            using var nestedSource = File.OpenRead(nestedSourcePath);
-            var nestedHash = Convert.ToHexString(SHA256.HashData(nestedSource)).ToLowerInvariant();
+            var nestedHash = ResourceHash(nestedSourcePath);
             resolvedNested.Add((NormalizeLogicalPath(nestedReference), nestedSourcePath, nestedHash));
         }
 
@@ -84,6 +90,12 @@ public sealed class WccWesnothImageRenderContextBuilder
             imageRoot,
             resolvedNested,
             hasUnresolvedNestedReferences);
+        if (coreExpression is not null && resolvedOperands is null)
+            // Ordinary Core rendering lets the engine resolve missing operands.
+            // The explicit review path below checks each operand independently.
+            return new(coreExpression, _userDataDirectory, "core-" + contextIdentity, false) { UsesCoreImages = true };
+
+        var contentHash = ResourceHash(absoluteSourcePath);
         var contextUserDataDirectory = resolvedNested.Count > 0
             ? Path.Combine(_userDataDirectory, "contexts", contextIdentity)
             : _userDataDirectory;
@@ -105,11 +117,25 @@ public sealed class WccWesnothImageRenderContextBuilder
                     nested.LogicalPath.Replace('/', Path.DirectorySeparatorChar)));
         }
 
-        return new WccWesnothImageRenderContext(
+        var context = new WccWesnothImageRenderContext(
             logicalPath + expression.ModifierSuffix,
             contextUserDataDirectory,
             contextIdentity,
             hasUnresolvedNestedReferences);
+        if (resolvedOperands is null) return context;
+        var pins = new List<WccImageRenderResourcePin> { new(expression.BaseReference, absoluteSourcePath, contentHash) { EnginePath = stagedPath } };
+        foreach (var nested in resolvedNested)
+            pins.Add(new(nested.LogicalPath, nested.SourcePath, nested.ContentHash)
+                { EnginePath = Path.Combine(contextUserDataDirectory, "images", nested.LogicalPath) });
+        return context with { ReviewedResources = pins.AsReadOnly() };
+    }
+
+    private static bool SafeLogicalPath(string reference)
+    {
+        var logical = reference.Replace('\\', '/');
+        return logical.Length > 0 && !logical.StartsWith('~') && !Path.IsPathRooted(logical) && !logical.Contains(':') &&
+               logical.Split('/').All(part => part.Length > 0 && part is not ("." or "..") &&
+                   part.IndexOfAny(Path.GetInvalidFileNameChars()) < 0);
     }
 
     /// <summary>Fresh editor review must account for nested resources even when the base is Core-mapped.
@@ -120,7 +146,7 @@ public sealed class WccWesnothImageRenderContextBuilder
         var context = Build(executablePath, expression, resolvedBaseImagePath);
         var mapped = WccImageExpressionParser.TryParse(context.ImageExpression)
             ?? throw new InvalidOperationException("The reviewed engine expression has no exact image base.");
-        var core = context.CacheIdentity == "core";
+        var core = context.UsesCoreImages;
         var source = Path.GetFullPath(resolvedBaseImagePath);
         var root = TryInferImageRoot(source, core ? mapped.BaseReference : expression.BaseReference);
         var engineRoot = core ? root : Path.Combine(context.UserDataDirectory, "images");

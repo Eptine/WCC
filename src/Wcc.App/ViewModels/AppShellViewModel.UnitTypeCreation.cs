@@ -56,17 +56,23 @@ public partial class AppShellViewModel
             binding.Contexts, Current, profile?.AddonsPath), Current, SameContext, this);
     }
 
-    public async Task<UnitTypeCreationViewModel?> CreateLibraryUnitTypeWizardModelAsync(CancellationToken cancellationToken = default)
+    public Task<UnitTypeCreationViewModel?> CreateLibraryUnitTypeWizardModelAsync(CancellationToken cancellationToken = default) =>
+        CreateLibraryUnitFileWizardModelAsync(null, cancellationToken);
+
+    public async Task<UnitTypeCreationViewModel?> CreateLibraryUnitFileWizardModelAsync(string? sourceFile, CancellationToken cancellationToken = default)
     {
-        if (!CanCreateLibraryUnitType || LibrarySnapshot is not { } snapshot ||
-            !TryFindActiveCoreRevision(snapshot, out var package, out var revision) || package.SourceLocation is null) return null;
         var installation = _activeWesnothInstallation;
         var profile = FindActiveWesnothInstallationProfile();
         var profileIdentity = BuildWesnothSourceResourceProfileIdentity(profile);
+        if (!await EnsureStandaloneLibraryCurrentAsync().WaitAsync(cancellationToken) ||
+            !ReferenceEquals(installation, _activeWesnothInstallation) ||
+            profileIdentity != BuildWesnothSourceResourceProfileIdentity(FindActiveWesnothInstallationProfile()) ||
+            !CanCreateLibraryUnitType || LibrarySnapshot is not { } snapshot ||
+            !TryFindActiveCoreRevision(snapshot, out var package, out var revision) || package.SourceLocation is null) return null;
         bool SameContext() => ReferenceEquals(installation, _activeWesnothInstallation) &&
             LibrarySnapshot is { } current && TryFindActiveCoreRevision(current, out _, out var selected) && selected.Id == revision.Id &&
             profileIdentity == BuildWesnothSourceResourceProfileIdentity(FindActiveWesnothInstallationProfile());
-        bool Current() => SameContext() && ReferenceEquals(snapshot, LibrarySnapshot) && CanInteractWithEditors;
+        bool Current() => SameContext() && IsStandaloneLibraryCurrent && ReferenceEquals(snapshot, LibrarySnapshot) && CanInteractWithEditors;
         try
         {
             var capture = await WccStaticSourceCapture.CaptureAsync(snapshot, revision.Id,
@@ -77,8 +83,21 @@ public partial class AppShellViewModel
             var directory = WccManagedLibraryFileStore.GetKindDirectory(_unitCatalogLibraryRoot, WccManagedLibraryFileKind.UnitType);
             string? Validate(WccUnitTypeCreationSpec spec) => UnitCreationCollision(snapshot, _activeLibraryRevisionIds, spec, directory);
             var setup = CreateUnitCreationSetup(snapshot, revision.Id, capture.Sources, "WCC Library", directory, Validate);
+            IReadOnlyList<WccUnitTypeAuthoredCopySource>? loose = null;
+            if (sourceFile is not null && !snapshot.GetStoragePathCandidates(sourceFile).Any())
+            {
+                if (snapshot.PackagesById.Values.Any(sourcePackage => sourcePackage.SourceLocation is { } location &&
+                    Path.IsPathFullyQualified(location) && IsPathInsideRoot(location, sourceFile)) ||
+                    profile?.AddonsPath is { Length: > 0 } addons && IsPathInsideRoot(addons, sourceFile))
+                {
+                    Status = "This file belongs to a package. Refresh its Library index before importing the unit and checking its resources.";
+                    return null;
+                }
+                loose = await Task.Run(() => WccUnitTypeAuthoredCopyPlanner.CaptureLooseFile(sourceFile), cancellationToken);
+            }
+            if (!Current()) return null;
             return new(WithUnitCopyChoices(setup, snapshot, revision.Id, capture.Sources, [new WmlEvaluationContext()], Current,
-                profile?.AddonsPath, capture), Current, SameContext, this);
+                profile?.AddonsPath, capture, loose), Current, SameContext, this);
         }
         catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException)
         { Status = "Could not capture Core choices: " + failure.Message; return null; }
@@ -162,6 +181,7 @@ public partial class AppShellViewModel
         try
         {
             if (!request.IsCurrent() || !await ConfirmSourceNavigationAsync(cancellationToken)) return;
+            if (library && !await EnsureStandaloneLibraryCurrentAsync().WaitAsync(cancellationToken)) return;
             await CampaignEditor.WaitForCampaignFieldProjectionAsync(cancellationToken);
             await ScenarioEditor.WaitForScenarioUiLoadingAsync(cancellationToken);
             bool SameContext() => ReferenceEquals(installation, _activeWesnothInstallation) && request.IsSameContext() &&
@@ -177,7 +197,7 @@ public partial class AppShellViewModel
                     cancellationToken: cancellationToken, configuredAddonsPath: FindActiveWesnothInstallationProfile()?.AddonsPath, includeCoreUnits: true);
                 var spec = request.Spec;
                 if (spec.Base is { } basis) _ = WccUnitTypeCreationPlanner.CaptureCoreBase(snapshot, core.Id, basis.EntityId, basis.Source);
-                if (spec.Copy is { } copy) WccUnitTypeAuthoredCopyPlanner.ValidateSourceEvidence(snapshot, copy);
+                if (spec.Copy is { } copy) WccUnitTypeAuthoredCopyPlanner.ValidateLibrarySourceEvidence(snapshot, copy);
                 var text = WccUnitTypeCreationPlanner.Render(spec, "wesnoth-wcc-library");
                 var runtimeEntry = new WmlStaticSource("wcc-static://unit-creation/library.cfg", "[units]\n" + text + "[/units]\n", false);
                 Status = "Checking the new unit type against the captured Core registry...";

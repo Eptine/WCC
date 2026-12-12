@@ -126,7 +126,7 @@ internal static class CampaignReadIssueTester
         {
             CampaignEntryPath = notice.EntryPath,
             AddonsNamespacePath = notice.AddonsNamespacePath ?? string.Empty,
-            DependencyRoots = string.Join(Environment.NewLine, notice.DependencyRoots),
+            DependencyRoots = string.Join(Environment.NewLine, notice.TesterDependencyRoots ?? notice.DependencyRoots),
             CheckWholeCampaign = true,
             CheckStructure = true,
             CheckReferences = true,

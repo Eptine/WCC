@@ -124,6 +124,7 @@ public static class WmlEmptyAssignmentCheck
 
     private static bool IsDirective(string text, WmlEditorToken token, string name)
     {
+        if (token.CanonicalDirectiveName is { } canonical) return canonical == name;
         var value = text.AsSpan(token.StartOffset, token.Length);
         return value.Length >= name.Length + 1 && value[0] == '#' &&
             value.Slice(1, name.Length).SequenceEqual(name) &&

@@ -87,12 +87,17 @@ public sealed partial class StoryEditorWindowViewModel
 
     /// <summary>References the existing preview loader must decode before centering fresh images in every requested difficulty.</summary>
     public IReadOnlyList<string> PendingNewImageBackgroundReferences
+        => PendingNewImageBackgroundRequests.Select(request => request.Expression).Distinct(StringComparer.Ordinal).ToArray();
+
+    internal IReadOnlyList<(string Define, string Expression)> PendingNewImageBackgroundRequests
     {
         get
         {
             PruneNewImageCenters();
-            return _newImageCenters.Values.SelectMany(seed => seed.Defines.Select(define => NewImageBase(seed.Part, define).Expression))
-                .Where(expression => !string.IsNullOrWhiteSpace(expression)).Cast<string>().Distinct(StringComparer.Ordinal).ToArray();
+            return _newImageCenters.Values.SelectMany(seed => seed.Defines.Select(define =>
+                    (Define: define, Expression: NewImageBase(seed.Part, define).Expression)))
+                .Where(request => !string.IsNullOrWhiteSpace(request.Expression))
+                .Select(request => (request.Define, request.Expression!)).Distinct().ToArray();
         }
     }
     public string? PendingNewImagePlacementProblem
@@ -112,13 +117,19 @@ public sealed partial class StoryEditorWindowViewModel
     public bool TryCenterNewImages(Func<string, StoryPreviewSize?> cachedDimensions)
     {
         ArgumentNullException.ThrowIfNull(cachedDimensions);
+        return TryCenterNewImages((_, expression) => cachedDimensions(expression));
+    }
+
+    public bool TryCenterNewImages(Func<string, string, StoryPreviewSize?> cachedDimensions)
+    {
+        ArgumentNullException.ThrowIfNull(cachedDimensions);
         if (_centeringNewImages || !CanEdit) return false;
         _centeringNewImages = true;
         try
         {
             PruneNewImageCenters();
             var version = DraftVersion;
-            var sizes = new Dictionary<string, StoryPreviewSize?>(StringComparer.Ordinal);
+            var sizes = new Dictionary<(string Define, string Expression), StoryPreviewSize?>();
             var placements = new List<(NewImageCenterSeed Seed, string Define, string X, string Y)>();
             foreach (var seed in _newImageCenters.Values.ToArray()) foreach (var define in seed.Defines.ToArray())
             {
@@ -131,7 +142,8 @@ public sealed partial class StoryEditorWindowViewModel
                 {
                     if (WccImageExpressionParser.TryParse(basis.Expression) is not { HasModifiers: false } ||
                         !WmlResourceReferenceSyntax.ParseImage(basis.Expression, false).IsComplete) continue;
-                    if (!sizes.TryGetValue(basis.Expression, out var size)) sizes[basis.Expression] = size = cachedDimensions(basis.Expression);
+                    var key = (define, basis.Expression);
+                    if (!sizes.TryGetValue(key, out var size)) sizes[key] = size = cachedDimensions(define, basis.Expression);
                     if (DraftVersion != version || !CanEdit) return false;
                     if (size is null) continue;
                     try { transform = StoryPreviewLayout.LayoutBackground(NewImageCanvas, size, basis.Options).BaseTransform; }

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using Wcc.Core.Instrumentation;
 using Wcc.Core.Wml;
 
 namespace Wcc.App.ViewModels;
@@ -52,13 +53,8 @@ public sealed class WmlEditorReferenceEvidence
     public static WmlEditorReferenceEvidence FromEvaluation(WmlStaticEvaluationResult evaluation)
     {
         ArgumentNullException.ThrowIfNull(evaluation);
-        var macros = evaluation.Segments.SelectMany(segment => segment.ExpansionStack)
-            .Select(frame => new { Frame = frame, Invocation = JoinAuthoredOrigins(frame.InvocationOrigins) })
-            .Where(item => item.Invocation is not null)
-            .DistinctBy(item => (item.Frame.MacroName, RangeIdentity(item.Invocation!), RangeIdentity(item.Frame.Definition)))
-            .Where(item => IsValidRange(item.Frame.Definition, true) && HasDefinitionHeader(item.Frame.Definition, item.Frame.MacroName))
-            .Select(item => new MacroUse(item.Frame.MacroName, item.Invocation!, item.Frame.Definition))
-            .ToArray();
+        using var measurement = WccResolverPerformance.Measure("preview.reference-evidence");
+        var macros = ReadMacroUses(evaluation);
         var includes = evaluation.Includes.Where(trace => trace.Resolution.Exists == WmlStaticTruth.True)
             .Select(trace => new { Trace = trace, Invocation = JoinAuthoredOrigins(trace.InvocationOrigins) })
             .Where(item => item.Invocation is not null)
@@ -66,6 +62,58 @@ public sealed class WmlEditorReferenceEvidence
                 .Select(source => new IncludeUse(item.Invocation!, new(source, 0, source.Text.Length))))
             .DistinctBy(use => (RangeIdentity(use.Invocation), RangeIdentity(use.Target))).ToArray();
         return new(Array.AsReadOnly(macros), Array.AsReadOnly(includes));
+    }
+
+    // Expansion frames are frozen by the evaluation and recur throughout its
+    // output. Keep these shortcuts local to this pass; the published evidence
+    // retains only the physical invocation/definition pairs in first-use order.
+    private static MacroUse[] ReadMacroUses(WmlStaticEvaluationResult evaluation)
+    {
+        const int maximumCachedEntries = 65_536;
+        var frames = new HashSet<WmlStaticExpansionFrame>(ReferenceEqualityComparer.Instance);
+        var headers = new Dictionary<(string Name, WmlStaticSourceRange Definition), bool>();
+        var occurrences = new HashSet<(string Name, PhysicalRange Invocation, PhysicalRange Definition)>();
+        var macros = new List<MacroUse>();
+        IReadOnlyList<WmlStaticExpansionFrame>? previousStack = null;
+        long frameChecks = 0, definitionChecks = 0;
+        foreach (var segment in evaluation.Segments)
+        {
+            var stack = segment.ExpansionStack;
+            if (ReferenceEquals(stack, previousStack)) continue;
+            previousStack = stack;
+            for (var i = 0; i < stack.Count; i++)
+            {
+                var frame = stack[i];
+                if (frames.Count < maximumCachedEntries ? !frames.Add(frame) : frames.Contains(frame)) continue;
+                frameChecks++;
+                var invocation = JoinAuthoredOrigins(frame.InvocationOrigins);
+                if (invocation is null) continue;
+                // The first physical occurrence decides, even if its definition
+                // is synthetic or malformed. An equivalent later input cannot
+                // replace that representative with an authored source.
+                if (!occurrences.Add((frame.MacroName, new(invocation), new(frame.Definition))) ||
+                    !IsValidRange(frame.Definition, true)) continue;
+                var key = (frame.MacroName, frame.Definition);
+                if (!headers.TryGetValue(key, out var valid))
+                {
+                    definitionChecks++;
+                    valid = HasDefinitionHeader(frame.Definition, frame.MacroName);
+                    if (headers.Count < maximumCachedEntries) headers.Add(key, valid);
+                }
+                if (valid) macros.Add(new(frame.MacroName, invocation, frame.Definition));
+            }
+        }
+        WccResolverPerformance.Count("preview.reference-frame-checks", frameChecks);
+        WccResolverPerformance.Count("preview.reference-definition-checks", definitionChecks);
+        return macros.ToArray();
+    }
+
+    // Same ordinal components as RangeIdentity without building two formatted
+    // path/hash strings for every observed frame.
+    private readonly record struct PhysicalRange(string Path, string Hash, int Start, int Length)
+    {
+        public PhysicalRange(WmlStaticSourceRange range)
+            : this(range.Source.Path, range.Source.ContentHash, range.StartOffset, range.Length) { }
     }
 
     internal static bool IsValidRange(WmlStaticSourceRange? range, bool authored = false)

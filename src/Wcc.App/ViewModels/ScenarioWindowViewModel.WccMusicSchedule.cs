@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using Wcc.App.ViewModels.Wcc;
+using Wcc.Core.Instrumentation;
 using Wcc.Core.Library;
 using Wcc.Core.Scenarios;
 using Wcc.Core.Wml;
@@ -204,15 +205,17 @@ public partial class ScenarioWindowViewModel
                     // cannot be projected in isolation. It does not replace a working
                     // ordinary planner or invalidate an already opened picker.
                     var capturedChanged = !ReferenceEquals(captured, _musicScheduleCapturedProjection);
-                    var needsCapturedRefresh = capturedChanged && (_musicUsesCapturedAuthoring || _scheduleUsesCapturedAuthoring ||
+                    var inputsChanged = !ReferenceEquals(document, _musicScheduleDisplayedDocument) ||
+                        raw != _musicScheduleDisplayedSource || !ReferenceEquals(definitions, _musicScheduleDefinitions) &&
+                        DefinitionSignature(definitions) != DefinitionSignature(_musicScheduleDefinitions);
+                    var capturedMusic = new Lazy<ScenarioInitialMusicProjection?>(() => CapturedMusicAuthoring(captured, raw, definitions));
+                    var capturedSchedule = new Lazy<WccCapturedScenarioSchedulePreview?>(() => CaptureAuthoringScheduleTimeline(captured, raw));
+                    var needsCapturedRefresh = !inputsChanged && capturedChanged && (_musicUsesCapturedAuthoring || _scheduleUsesCapturedAuthoring ||
                         _wccMusicProjection?.CanEdit != true || _wccScheduleProjection?.CanCompose != true ||
-                        _wccMusicProjection is not null && PreferCapturedMusic(_wccMusicProjection, CapturedMusicAuthoring(captured, raw, definitions)) ||
-                        CapturedScheduleDiffers(captured, raw, _wccScheduleProjection));
+                        PreferCapturedMusic(_wccMusicProjection, capturedMusic.Value) ||
+                        capturedSchedule.Value is { } timeline && !SameScheduleTimeline(timeline.Schedule, _wccScheduleProjection));
                     _musicScheduleCapturedProjection = captured;
-                    if (!ReferenceEquals(document, _musicScheduleDisplayedDocument) || raw != _musicScheduleDisplayedSource ||
-                        needsCapturedRefresh ||
-                        !ReferenceEquals(definitions, _musicScheduleDefinitions) &&
-                        DefinitionSignature(definitions) != DefinitionSignature(_musicScheduleDefinitions))
+                    if (inputsChanged || needsCapturedRefresh)
                     {
                         _musicScheduleDisplayedDocument = document;
                         _musicScheduleDisplayedSource = raw;
@@ -224,12 +227,12 @@ public partial class ScenarioWindowViewModel
                         _wccScheduleEdit = new(ScenarioInitialScheduleEditKind.Preserve);
                         _pickedScheduleMacroName = null;
                         _musicScheduleProblem = null;
-                        _wccMusicProjection = raw is null ? null : ProjectWccMusicAuthoring(raw, definitions);
+                        _wccMusicProjection = raw is null ? null : ProjectWccMusicAuthoring(raw, definitions, capturedMusic.Value);
                         if (raw is null) _musicUsesCapturedAuthoring = false;
                         if (raw is null)
                         { _wccScheduleProjection = null; _scheduleUsesCapturedAuthoring = false; }
                         else
-                            (_wccScheduleProjection, _scheduleUsesCapturedAuthoring) = SelectWccScheduleAuthoring(raw, definitions);
+                            (_wccScheduleProjection, _scheduleUsesCapturedAuthoring) = SelectWccScheduleAuthoring(raw, definitions, capturedSchedule);
                         _wccSchedulePreview = _wccScheduleProjection;
                         _wccMakeFirstTrackIntro = _wccMusicProjection?.HasIntro == true;
                         _wccLetIntroFinish = _wccMusicProjection?.LetIntroFinish == true;
@@ -670,11 +673,20 @@ public partial class ScenarioWindowViewModel
         problem = null;
         if (candidate is null) { problem = "There is no music or schedule source draft."; return false; }
         var definitions = GetWccMusicScheduleDefinitions(_pickedScheduleMacroName is null ? null : [_pickedScheduleMacroName], fresh);
-        if (DefinitionSignature(definitions) != DefinitionSignature(_musicScheduleDefinitions))
+        if (!ReferenceEquals(definitions, _musicScheduleDefinitions) && DefinitionSignature(definitions) != DefinitionSignature(_musicScheduleDefinitions))
         { problem = "A music or schedule definition changed. The pending draft has been retained."; return false; }
         if (_musicScheduleSourceBinding is not { } binding)
         { problem = "The original music and schedule source is unavailable."; return false; }
-        var result = CreateWccMusicScheduleSettings(binding.Range).ComposePreview();
+        var projection = NeedsCapturedMusicScheduleSettings ? _musicScheduleCapturedProjection : null;
+        var preview = binding.Preview;
+        if (preview is null || preview.Version != _musicScheduleDraftVersion ||
+            !ReferenceEquals(preview.Definitions, _musicScheduleDefinitions) || !ReferenceEquals(preview.Projection, projection))
+        {
+            using var measurement = WccResolverPerformance.Measure("scenario.music-schedule.compose-draft");
+            var settings = CreateWccMusicScheduleSettings(binding.Range);
+            binding.Preview = preview = new(_musicScheduleDraftVersion, _musicScheduleDefinitions, projection, settings, settings.ComposePreview());
+        }
+        var result = preview.Result;
         candidate = result.CandidateSource;
         problem = result.Diagnostic;
         return result.IsSuccess;
@@ -738,6 +750,7 @@ public partial class ScenarioWindowViewModel
     private void RaiseWccMusicScheduleChanged()
     {
         if (_raisingWccMusicSchedule) return;
+        using var measurement = WccResolverPerformance.Measure("scenario.music-schedule.notifications");
         _raisingWccMusicSchedule = true;
         try
         {

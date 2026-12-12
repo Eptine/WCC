@@ -21,6 +21,9 @@
                AutoScrollToSelectedItem="False"
                MinHeight="140" MaxHeight="430"
                ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+        <ListBox.ItemsPanel>
+          <ItemsPanelTemplate><controls:WccEventListPanel/></ItemsPanelTemplate>
+        </ListBox.ItemsPanel>
         <ListBox.Styles>
           <Style Selector="ListBoxItem">
             <Setter Property="HorizontalContentAlignment" Value="Stretch"/>

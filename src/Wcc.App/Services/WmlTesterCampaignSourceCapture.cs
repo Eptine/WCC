@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -108,7 +109,8 @@ public sealed class WmlTesterCampaignSourceCapture(StandaloneWmlFileStore? store
                 var dataRoot = Path.GetDirectoryName(coreRoot);
                 if (dataRoot is not null)
                 {
-                    foreach (var identifier in new[] { "themes", "internal", "ai", "lua" })
+                    foreach (var identifier in WccWesnothSharedWmlSourceRoots.Definitions
+                                 .Select(root => root.Identifier).Append("lua"))
                     {
                         cancellationToken.ThrowIfCancellationRequested();
                         var path = Path.Combine(dataRoot, identifier);
@@ -325,13 +327,19 @@ public sealed class WmlTesterCampaignSourceCapture(StandaloneWmlFileStore? store
         string path, string name, WccPackageSourceKindId kind, WccPackageContentKindId content,
         WccPackageStorageMode storage, string? version, WccPackageId? parent = null, string? identifier = null)
     {
-        var packageId = WccPackageId.New();
+        // These run-local manifests mount a physical root once. Stable mount identities
+        // keep the synthetic Core prelude path comparable between otherwise identical
+        // captures. Checked reuse still requires the freshly observed files and includes.
+        path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        var mount = string.Join("\0", kind.ToString(), path, identifier, parent?.ToString());
+        Guid Id(string identity) => new(SHA256.HashData(Encoding.UTF8.GetBytes(identity)).AsSpan(0, 16));
+        var packageId = new WccPackageId(Id("tester-package\0" + mount));
         var revision = new WccPackageRevisionRecord
-            { Id = WccPackageRevisionId.New(), PackageId = packageId, Version = version };
+            { Id = new(Id("tester-revision\0" + mount + "\0" + version)), PackageId = packageId, Version = version };
         var package = new WccPackageRecord
         {
             Id = packageId, Name = name, SourceKind = kind, ContentKind = content, StorageMode = storage,
-            SourceLocation = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)),
+            SourceLocation = path,
             SourceIdentifier = identifier, ParentPackageId = parent, CurrentRevisionId = revision.Id
         };
         manifest.Packages.Add(package); manifest.PackageRevisions.Add(revision);

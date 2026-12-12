@@ -62,7 +62,7 @@ public static class UnitAnimationPreviewProjectionBuilder
                 macroExpansionService,
                 definitions,
                 fallbackResolver);
-            var inheritsBase = ReadsAsTrueOrDefault(variant.EditableBlock, "inherit", defaultValue: true);
+            var inheritsBase = InheritsBase(variant);
             var ordinalsByTag = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
             foreach (var entry in variantEntries)
@@ -221,6 +221,9 @@ public static class UnitAnimationPreviewProjectionBuilder
             return fallback;
         }
     }
+
+    public static bool InheritsBase(UnitGenderVariantDocument variant) =>
+        ReadsAsTrueOrDefault(variant.EditableBlock, "inherit", defaultValue: true);
 
     private static bool ReadsAsTrueOrDefault(
         WmlEditableBlock owner,

@@ -71,6 +71,28 @@ public static class WccAttackIconPathResolver
         };
     }
 
+    /// <summary>Uses the same explicit/default expression policy with the caller's exact display context.</summary>
+    public static WccAttackIconResolution ResolveCapturedFields(string? icon, string? name,
+        WccCapturedImageResourceContext? resources)
+    {
+        if (!TryLiteral(icon, out var explicitIcon)) return new();
+        var inferredDefault = explicitIcon.Length == 0;
+        if (inferredDefault && !TryLiteral(name, out _)) return new();
+        TryLiteral(name, out var attackName);
+        var expression = inferredDefault
+            ? attackName.Length == 0 ? "attacks/blank-attack.png" : "attacks/" + attackName + ".png"
+            : explicitIcon;
+        var quoted = "\"" + expression.Replace("\"", "\"\"", StringComparison.Ordinal) + "\"";
+        var parsed = WccImageExpressionParser.TryParse(quoted);
+        if (parsed is null) return new();
+        return new()
+        {
+            LookupPath = parsed.BaseReference,
+            IsInferredDefault = inferredDefault,
+            ResolvedAbsolutePath = resources?.Resolve(quoted, "attack icon").ResolvedAbsolutePath
+        };
+    }
+
     private static bool TryLiteral(string? raw, out string value)
     {
         value = "";

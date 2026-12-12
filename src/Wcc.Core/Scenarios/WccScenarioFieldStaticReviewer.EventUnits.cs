@@ -12,7 +12,8 @@ internal static partial class WccScenarioFieldStaticReviewer
         Func<WmlStaticSourceRange?, IReadOnlyList<WmlStaticExpansionFrame>, bool> literalOriginProof,
         WmlStaticScalarProjection projection)
     {
-        if (!evaluation.IsComplete || owner.TagName != "event" || owner.IsAmended || owner.HasUnresolvedContributions ||
+        if (!(evaluation.IsComplete || projection.HasOnlyLocalInvocationFailures) ||
+            owner.TagName != "event" || owner.IsAmended || owner.HasUnresolvedContributions ||
             owner.OpeningOrigin is not { } opening || owner.ClosingOrigin is not { } closing ||
             !InsideProposedScalar(opening, body) || !InsideProposedScalar(closing, body) ||
             !literalOriginProof(opening, owner.OpeningExpansionStack) ||

@@ -25,7 +25,8 @@ public partial class AppShellViewModel
     private long _dependencySourceSessionVersion;
     private string[] _campaignDependencySourcePaths = [];
     private sealed record CampaignDependencyEvidence(WccProject Project, WccLibrarySnapshot Snapshot,
-        WccWorkingProjectDependencyReport Report);
+        WccWorkingProjectDependencyReport Report, WccAddonSourceIdIndex? SourceIds = null,
+        IReadOnlyCollection<string>? DiscoveredAddonIds = null);
 
     private void EnsureCampaignDependencySourceSession()
     {
@@ -33,6 +34,7 @@ public partial class AppShellViewModel
         var profileId = ActiveWesnothInstallationProfile?.Id;
         if (ReferenceEquals(project, _dependencySourceSessionProject) &&
             project?.SourcePath == _dependencySourceSessionMain && profileId == _dependencySourceSessionProfileId) return;
+        _collectedSaveCoordinator.DiscardWriterBaselines();
         _dependencySourceSessionProject = project;
         _dependencySourceSessionMain = project?.SourcePath;
         _dependencySourceSessionProfileId = profileId;
@@ -84,7 +86,7 @@ public partial class AppShellViewModel
 
     private bool CanChangeCampaignDependencySources() => !_dependencySourceOperation &&
         !IsLibraryIndexRefreshing && !IsShellBusy && !HasPendingEditorChanges &&
-        !_isCurrentProjectMetadataLoadPending && LibrarySnapshot is not null &&
+        !_isCurrentProjectMetadataLoadPending && ProjectSourceSnapshot is not null &&
         CampaignEditor.CurrentProject is { Kind: WccProjectKind.Campaign, SourcePath: not null } &&
         CampaignDependencyProfile() is { } profile && ReferenceEquals(profile, ActiveWesnothInstallationProfile);
 
@@ -98,7 +100,7 @@ public partial class AppShellViewModel
             _dependencySourceStatus = null;
         }
         var profile = CampaignDependencyProfile();
-        var snapshot = LibrarySnapshot;
+        var snapshot = ProjectSourceSnapshot;
         WccWorkingProjectDependencyReport? report = null;
         if (project is not null && snapshot is not null && project.SourcePath is { } main)
         {
@@ -124,7 +126,7 @@ public partial class AppShellViewModel
             path => ChangeCampaignDependencySourceFromHostAsync(path, false),
             CanChangeCampaignDependencySources, status);
         if (project is not null && snapshot is not null && report is not null &&
-            ReferenceEquals(project, CampaignEditor.CurrentProject) && ReferenceEquals(snapshot, LibrarySnapshot))
+            ReferenceEquals(project, CampaignEditor.CurrentProject) && ReferenceEquals(snapshot, ProjectSourceSnapshot))
             _dependencyNoticeEvidence = new(project, snapshot, report);
         QueueCampaignDependencySourceAvailabilityNotification();
     }
@@ -144,7 +146,7 @@ public partial class AppShellViewModel
 
     private bool HasOnlyCampaignDependencyBatchRefresh(object token) =>
         CampaignEditor.IsCurrentCampaignDependencySourceRefresh(token) && !HasPackageScenarioRawDraft &&
-        !_campaignEditorDirty && !_scenarioEditorDirty && !_unitEditorDirty && !_libraryUnitEditorDirty &&
+        !_campaignEditorDirty && !HasScenarioWorkingCopyChanges && !_unitEditorDirty && !_libraryUnitEditorDirty &&
         !CampaignEditor.HasCampaignSourceChanges && !ScenarioEditor.HasWccInlineDrafts &&
         !ScenarioEditor.HasWccMusicScheduleDrafts && !ScenarioEditor.HasWccSourceRecipeDrafts &&
         !_isDiscardingPendingEditorChanges && !_isGlobalSaveBusy && !IsPendingNavigationDecision;
@@ -156,7 +158,7 @@ public partial class AppShellViewModel
         { _dependencySourceStatus = Status = "Wait for loading and save or discard pending edits before changing dependency sources."; return false; }
         bool SourceOperationAllowed() => dependencyBatchToken is null ? CanChangeCampaignDependencySources() :
             !_dependencySourceOperation && !IsLibraryIndexRefreshing && !IsShellBusy && !_isCurrentProjectMetadataLoadPending &&
-            LibrarySnapshot is not null && CampaignEditor.CurrentProject is { Kind: WccProjectKind.Campaign, SourcePath: not null } &&
+            ProjectSourceSnapshot is not null && CampaignEditor.CurrentProject is { Kind: WccProjectKind.Campaign, SourcePath: not null } &&
             CampaignDependencyProfile() is { } selectedProfile && ReferenceEquals(selectedProfile, ActiveWesnothInstallationProfile) &&
             attach && HasOnlyCampaignDependencyBatchRefresh(dependencyBatchToken);
         var project = CampaignEditor.CurrentProject!;
@@ -206,16 +208,16 @@ public partial class AppShellViewModel
             _campaignDependencySourcePaths = attach ? originalPaths.Append(folder).ToArray()
                 : originalPaths.Where(path => !PathsEqual(path, folder)).ToArray();
             _dependencySourceSessionVersion++;
-            var previousSnapshot = LibrarySnapshot;
+            var previousSnapshot = ProjectSourceSnapshot;
             await RefreshConfiguredLibraryIndexAsync();
             if (!ReferenceEquals(project, CampaignEditor.CurrentProject) || !ReferenceEquals(profile, CampaignDependencyProfile()) ||
                 dependencyBatchToken is not null && !HasOnlyCampaignDependencyBatchRefresh(dependencyBatchToken)) return false;
-            if (ReferenceEquals(previousSnapshot, LibrarySnapshot))
+            if (ReferenceEquals(previousSnapshot, ProjectSourceSnapshot))
             { _dependencySourceStatus = Status = "The folder list changed for this session, but the source inventory could not be refreshed. " + LibraryIndexStatus; return false; }
             _dependencySourceStatus = attach
                 ? "Additional source folder attached for this campaign session. The campaign's WML decides what it loads."
                 : "Additional source folder forgotten. No add-on files or campaign declarations were deleted.";
-            if (attach && (LibrarySnapshot is null || !LibrarySnapshot.PackagesById.Values.Any(package => package.IsAvailable &&
+            if (attach && (ProjectSourceSnapshot is null || !ProjectSourceSnapshot.PackagesById.Values.Any(package => package.IsAvailable &&
                     package.SourceKind == WccPackageSourceKinds.WesnothAddon && PathsEqual(package.SourceLocation, folder))))
             { _dependencySourceStatus = Status = "The folder is attached for this session, but its source could not be indexed. " + LibraryIndexStatus; return false; }
             Status = _dependencySourceStatus;

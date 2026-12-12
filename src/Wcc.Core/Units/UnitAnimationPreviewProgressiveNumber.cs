@@ -39,6 +39,7 @@ public sealed class UnitAnimationPreviewProgressiveNumber
             return false;
 
         var segments = new List<Segment>();
+        long totalExplicitDuration = 0;
         foreach (var rawPart in normalized.Split(',', StringSplitOptions.TrimEntries))
         {
             if (rawPart.Length == 0)
@@ -59,20 +60,18 @@ public sealed class UnitAnimationPreviewProgressiveNumber
                     return false;
                 }
 
+                totalExplicitDuration += parsedDuration;
+                if (totalExplicitDuration > int.MaxValue)
+                    return false;
                 durationMs = parsedDuration;
             }
 
             var rangeParts = valuePart.Split('~', StringSplitOptions.TrimEntries);
-            if (rangeParts.Length is < 1 or > 2 ||
-                !TryParseNumber(rangeParts[0], out var from) ||
-                (rangeParts.Length == 2 && !TryParseNumber(rangeParts[1], out _)))
-            {
+            if (rangeParts.Length is < 1 or > 2 || !TryParseNumber(rangeParts[0], out var from))
                 return false;
-            }
-
-            var to = rangeParts.Length == 2
-                ? double.Parse(rangeParts[1], NumberStyles.Float, CultureInfo.InvariantCulture)
-                : from;
+            var to = from;
+            if (rangeParts.Length == 2 && !TryParseNumber(rangeParts[1], out to))
+                return false;
             segments.Add(new Segment(from, to, durationMs));
         }
 
@@ -85,20 +84,23 @@ public sealed class UnitAnimationPreviewProgressiveNumber
 
     public double Evaluate(double elapsedTimeMs, double availableDurationMs)
     {
-        if (_segments.Count == 0)
-            return 0;
-
-        var durations = AllocateDurations(Math.Max(1, availableDurationMs));
-        var remaining = Math.Max(0, elapsedTimeMs);
+        // Wesnoth progressive_pair gives each untimed entry one equal integer
+        // share of the whole frame, even when another entry specifies its own time.
+        var implicitDuration = Math.Max(1, Math.Floor(availableDurationMs / _segments.Count));
+        var remaining = Math.Max(0, Math.Floor(elapsedTimeMs));
         for (var i = 0; i < _segments.Count; i++)
         {
-            var duration = durations[i];
+            var segment = _segments[i];
+            var duration = segment.DurationMs ?? implicitDuration;
             if (remaining <= duration || i == _segments.Count - 1)
             {
                 if (duration <= 0)
-                    return _segments[i].To;
+                    return segment.To;
                 var progress = Math.Clamp(remaining / duration, 0, 1);
-                return _segments[i].From + ((_segments[i].To - _segments[i].From) * progress);
+                if (progress <= 0) return segment.From;
+                if (progress >= 1) return segment.To;
+                var delta = segment.To - segment.From;
+                return double.IsFinite(delta) ? progress * delta + segment.From : double.Lerp(segment.From, segment.To, progress);
             }
 
             remaining -= duration;
@@ -107,32 +109,12 @@ public sealed class UnitAnimationPreviewProgressiveNumber
         return _segments[^1].To;
     }
 
-    private double[] AllocateDurations(double availableDurationMs)
-    {
-        var result = new double[_segments.Count];
-        var explicitDuration = _segments
-            .Where(x => x.DurationMs.HasValue)
-            .Sum(x => (double)x.DurationMs!.Value);
-        var unspecifiedCount = _segments.Count(x => !x.DurationMs.HasValue);
-        var unspecifiedDuration = unspecifiedCount == 0
-            ? 0
-            : Math.Max(0, availableDurationMs - explicitDuration) / unspecifiedCount;
-
-        if (unspecifiedCount > 0 && unspecifiedDuration <= 0)
-            unspecifiedDuration = availableDurationMs / _segments.Count;
-
-        for (var i = 0; i < _segments.Count; i++)
-            result[i] = _segments[i].DurationMs ?? unspecifiedDuration;
-
-        return result;
-    }
-
     private static bool TryParseNumber(string raw, out double value)
         => double.TryParse(
             raw,
             NumberStyles.Float,
             CultureInfo.InvariantCulture,
-            out value);
+            out value) && double.IsFinite(value);
 
     private sealed record Segment(double From, double To, int? DurationMs);
 }

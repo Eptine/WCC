@@ -61,14 +61,19 @@ public sealed partial class WmlStaticEvaluator
                 AddRangeIdentity(identity, omitted.Closing.Origin); AddIdentity(identity, StackIdentity(omitted.Closing.Stack));
             }
             return new(evaluation, projection, complete, _request.Context, _request.EntrySource,
-                WccContentHash.ComputeText(identity.ToString()), _inspectionOmissions.Count, _request.IncludeResolver);
+                WccContentHash.ComputeText(identity.ToString()), _inspectionOmissions.Count, _request.IncludeResolver)
+                { HasLocallyReadableFields = !_complete && !evaluation.OutputLimitExceeded && scopesProved &&
+                    projection.Diagnostics.Count == 0 && AllBlockingFailuresAreLocal() };
         }
+
+        private bool AllBlockingFailuresAreLocal() => _diagnostics.Any(issue => issue.IsLocalInvocationFailure) &&
+            _diagnostics.All(issue => !issue.IsBlocking || issue.IsLocalInvocationFailure && !issue.InvalidatesDefinitionEnvironment);
 
         private MappedText ProcessValue(MappedText input, IReadOnlyDictionary<string, MappedText> parameters, int depth)
         {
-            if (!_inspectionMode) return Process(input, parameters, depth);
+            if (!_inspectionMode && SelectedBindings is null) return Process(input, parameters, depth, false);
             _inspectionValueDepth++;
-            try { return Process(input, parameters, depth); }
+            try { return Process(input, parameters, depth, false); }
             finally { _inspectionValueDepth--; }
         }
 

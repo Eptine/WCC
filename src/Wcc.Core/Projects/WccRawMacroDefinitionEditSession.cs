@@ -1,6 +1,7 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using Wcc.Core.Library;
 using Wcc.Core.Wml;
+using Wcc.Core.Scenarios;
 
 namespace Wcc.Core.Projects;
 
@@ -12,6 +13,7 @@ public sealed record WccRawMacroDefinitionEditResult(WccRawMacroDefinitionEditSt
 {
     public bool IsSuccess => Status is WccRawMacroDefinitionEditStatus.Saved or WccRawMacroDefinitionEditStatus.Unchanged;
     public bool AuthorizesPersistence => false;
+    public WccProjectSourceEditResult? ProjectResult { get; init; }
 }
 
 /// <summary>
@@ -31,7 +33,7 @@ public sealed class WccRawMacroDefinitionEditSession
     private readonly Func<bool> _isCurrent;
     private readonly string _manifestIdentity;
     private readonly WccTextDiskRevision _disk;
-    private readonly Func<WccTextDiskRevision, string, string, WccTextAtomicReplaceResult> _replace;
+    internal WccTextDiskRevision OpeningRevision => _disk;
     private WccRawMacroDefinitionEditResult? _recovery;
     private int _applying;
     private int _consumed;
@@ -47,7 +49,6 @@ public sealed class WccRawMacroDefinitionEditSession
         _isCurrent = isCurrent;
         _manifestIdentity = manifestIdentity;
         _disk = disk;
-        _replace = WccTextAtomicReplacer.Replace;
         MacroName = macroName;
     }
 
@@ -108,8 +109,11 @@ public sealed class WccRawMacroDefinitionEditSession
         { return "The shared definition could not be validated: " + error.Message; }
     }
 
-    public WccRawMacroDefinitionEditResult Apply(string text)
+    public WccRawMacroDefinitionEditResult Apply(string text) => Apply(text, new WccProjectSourceEditCoordinator());
+
+    public WccRawMacroDefinitionEditResult Apply(string text, WccProjectSourceEditCoordinator coordinator)
     {
+        ArgumentNullException.ThrowIfNull(coordinator);
         if (Recovery is { } recovery) return recovery;
         if (Interlocked.CompareExchange(ref _applying, 1, 0) != 0)
             return new(WccRawMacroDefinitionEditStatus.Refused, "A definition Apply is already running.");
@@ -117,37 +121,43 @@ public sealed class WccRawMacroDefinitionEditSession
         {
             if (Validate(text) is { } problem)
                 return new(IsConsumed ? WccRawMacroDefinitionEditStatus.Stale : WccRawMacroDefinitionEditStatus.Refused, problem);
-            var captured = WccTextDiskRevisionCapture.Capture(_projectRoot, SourcePath, _definition.Source.Text);
-            if (!captured.IsCaptured || captured.Revision is null || !_disk.IsSameRevisionAs(captured.Revision))
-                return new(WccRawMacroDefinitionEditStatus.Stale,
-                    captured.ErrorMessage ?? "The containing file or filesystem route changed. Reopen the definition.");
+            var prepared = coordinator.PrepareLinkedDefinitionAsync(this, text).AsTask().GetAwaiter().GetResult();
+            if (!prepared.IsPrepared || prepared.Ticket is null) return Outcome(prepared);
+            // The parent editor and pending buffer belong to the caller's thread. This is the last host
+            // callback; the native guard uses only the opened scope, ticket and disk revision.
             if (CheckCurrent() is { } changed) return new(WccRawMacroDefinitionEditStatus.Stale, changed);
-            if (string.Equals(text, OriginalText, StringComparison.Ordinal))
-                return new(WccRawMacroDefinitionEditStatus.Unchanged, "The definition is unchanged; no file was written.");
-            var candidate = _definition.Source.Text[.._definition.StartOffset] + text +
-                _definition.Source.Text[(_definition.StartOffset + _definition.Length)..];
-            // Consume before entering the non-public mutator. A fresh disk/ownership capability
-            // is required after any changed attempt; native recovery must never retry itself.
-            Interlocked.Exchange(ref _consumed, 1);
-            var save = _replace(_disk, candidate, WccContentHash.ComputeText(candidate));
-            WccRawMacroDefinitionEditResult result = save.Status switch
-            {
-                WccTextAtomicReplaceStatus.Succeeded => new WccRawMacroDefinitionEditResult(
-                    WccRawMacroDefinitionEditStatus.Saved, "The shared macro definition was saved. Affected campaign previews need refreshing.", save),
-                WccTextAtomicReplaceStatus.SucceededWithCleanupWarning => new(
-                    WccRawMacroDefinitionEditStatus.Saved, save.ErrorMessage ?? "Saved; a baseline backup was retained.", save),
-                WccTextAtomicReplaceStatus.RecoveryRequired => new(WccRawMacroDefinitionEditStatus.RecoveryRequired,
-                    save.ErrorMessage ?? "The replacement needs recovery. Inspect its retained paths before editing again.", save),
-                WccTextAtomicReplaceStatus.StaleRevision or WccTextAtomicReplaceStatus.UnsafePath => new(
-                    WccRawMacroDefinitionEditStatus.Stale, save.ErrorMessage ?? "The source revision or route changed.", save),
-                _ => new(WccRawMacroDefinitionEditStatus.Refused, save.ErrorMessage ?? "The shared definition was not saved.", save)
-            };
-            if (result.Status == WccRawMacroDefinitionEditStatus.RecoveryRequired) Volatile.Write(ref _recovery, result);
-            return result;
+            if (text != OriginalText) Interlocked.Exchange(ref _consumed, 1);
+            return Outcome(coordinator.CommitAsync(prepared.Ticket).AsTask().GetAwaiter().GetResult());
         }
         catch (Exception error) when (IsExpectedFailure(error))
         { return new(WccRawMacroDefinitionEditStatus.Refused, "The shared definition was not saved: " + error.Message); }
-        finally { Volatile.Write(ref _applying, 0); }
+        finally
+        {
+            coordinator.ReleaseLinkedDefinition(this);
+            Volatile.Write(ref _applying, 0);
+        }
+    }
+
+    private WccRawMacroDefinitionEditResult Outcome(WccProjectSourceEditResult project)
+    {
+        var save = project.Files.FirstOrDefault(file => PathComparer.Equals(file.SourcePath, SourcePath))?.Save;
+        var status = project.Status switch
+        {
+            WccProjectSourceEditStatus.Succeeded or WccProjectSourceEditStatus.SucceededWithCleanupWarning =>
+                save is null ? WccRawMacroDefinitionEditStatus.Unchanged : WccRawMacroDefinitionEditStatus.Saved,
+            WccProjectSourceEditStatus.RecoveryRequired => WccRawMacroDefinitionEditStatus.RecoveryRequired,
+            WccProjectSourceEditStatus.DiskRevisionRefused or WccProjectSourceEditStatus.StaleSession or
+                WccProjectSourceEditStatus.SessionUnavailable => WccRawMacroDefinitionEditStatus.Stale,
+            _ when save?.Status is WccTextAtomicReplaceStatus.StaleRevision or WccTextAtomicReplaceStatus.UnsafePath =>
+                WccRawMacroDefinitionEditStatus.Stale,
+            _ => WccRawMacroDefinitionEditStatus.Refused
+        };
+        var diagnostic = project.Status == WccProjectSourceEditStatus.Succeeded ? status == WccRawMacroDefinitionEditStatus.Unchanged
+            ? "The definition is unchanged; no file was written." : "The shared macro definition was saved. Affected campaign previews need refreshing."
+            : save?.ErrorMessage ?? project.Diagnostic;
+        var result = new WccRawMacroDefinitionEditResult(status, diagnostic, save) { ProjectResult = project };
+        if (status == WccRawMacroDefinitionEditStatus.RecoveryRequired) Volatile.Write(ref _recovery, result);
+        return result;
     }
 
     private string? CheckCurrent()
@@ -155,6 +165,11 @@ public sealed class WccRawMacroDefinitionEditSession
         // This host callback is deliberately outside Core/native locks. It may revoke
         // access or create pending intent; repeat the immutable scope check afterwards.
         if (!_isCurrent()) return "The campaign source, access or pending editing context changed. Reopen the definition.";
+        return CheckCapturedScope();
+    }
+
+    internal string? CheckCapturedScope()
+    {
         if (_manifestIdentity != ManifestIdentity(_snapshot))
             return "The captured campaign source index changed. Reopen the definition.";
         return CheckOwnership(_snapshot, _rootRevisionId, _projectRoot, _definition);
@@ -202,7 +217,7 @@ public sealed class WccRawMacroDefinitionEditSession
             !relative.StartsWith(".." + Path.AltDirectorySeparatorChar, StringComparison.Ordinal);
     }
 
-    private static bool TryAuthenticateDefinition(WmlStaticSourceRange range, out string? name, out string? problem)
+    internal static bool TryAuthenticateDefinition(WmlStaticSourceRange range, out string? name, out string? problem)
     {
         name = null;
         problem = "One exact complete physical #define ... #enddef range is required.";

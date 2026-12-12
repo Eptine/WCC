@@ -32,7 +32,6 @@ public sealed record ScenarioInitialChildTagDefinition(string TagName, string La
 
 /// <summary>
 /// Singleplayer scenario, side and leader scalar inventory for the installed Wesnoth 1.19.26/1.20 profile.
-/// See .chats/scenario-field-coverage-1.20.md and .chats/side-field-coverage-1.20.md for sources and coverage.
 /// This catalog neither authors defaults nor grants source editing authority.
 /// </summary>
 public static class ScenarioInitialFieldCatalog

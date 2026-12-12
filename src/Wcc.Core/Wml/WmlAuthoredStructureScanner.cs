@@ -19,10 +19,12 @@ internal sealed record WmlAuthoredStructure(
 
 internal static class WmlAuthoredStructureScanner
 {
-    public static WmlAuthoredStructure Scan(string text)
+    public static WmlAuthoredStructure Scan(string text) => Scan(text, CancellationToken.None);
+
+    internal static WmlAuthoredStructure Scan(string text, CancellationToken cancellationToken, bool includeArgumentDirectives = false)
     {
         ArgumentNullException.ThrowIfNull(text);
-        var lines = SplitLines(text);
+        var lines = SplitLines(text, cancellationToken);
         var masked = text.ToCharArray();
         var macros = new List<WmlAuthoredMacroSpan>();
         var directives = new List<WmlAuthoredDirective>();
@@ -36,6 +38,7 @@ internal static class WmlAuthoredStructureScanner
 
         for (var lineIndex = 0; lineIndex < lines.Count; lineIndex++)
         {
+            if ((lineIndex & 1023) == 0) cancellationToken.ThrowIfCancellationRequested();
             var line = lines[lineIndex];
             var raw = text.AsSpan(line.StartOffset, line.ContentEndOffset - line.StartOffset);
             var hashIndex = FindOutsideComment(raw, stringState);
@@ -44,13 +47,13 @@ internal static class WmlAuthoredStructureScanner
             if (lineIndex == 0 && raw.Length > 0 && raw[0] == '\uFEFF')
                 masked[line.StartOffset] = ' ';
 
-            var directiveName = hashIndex >= 0 ? ReadDirective(raw[hashIndex..]) : null;
+            var directiveName = hashIndex >= 0 ? ReadDirective(raw[hashIndex..], includeArgumentDirectives) : null;
             var directiveAtStart = hashIndex >= 0 && raw[..hashIndex].Trim().IsEmpty;
             // A macro argument's text is opaque here, including any directives.
             // Inline #enddef is valid after a definition's scalar body.
             var definitionEnd = directiveName == "enddef" && definitionDepth > 0;
             var isDirective = macroDepth == 0 && directiveName is not null &&
-                              (directiveAtStart || definitionEnd);
+                              (directiveAtStart || definitionEnd || directiveName == "endarg");
             var wasInDefinition = definitionDepth > 0;
             if (isDirective)
             {
@@ -115,14 +118,15 @@ internal static class WmlAuthoredStructureScanner
     public static bool IsConditionalStart(string directive)
         => directive is "ifdef" or "ifndef" or "ifhave" or "ifnhave" or "ifver" or "ifnver";
 
-    private static string? ReadDirective(ReadOnlySpan<char> value)
+    private static string? ReadDirective(ReadOnlySpan<char> value, bool includeArgumentDirectives)
     {
         if (value.IsEmpty || value[0] != '#') return null;
         var end = 1;
         while (end < value.Length && char.IsLetter(value[end])) end++;
         if (end < value.Length && !char.IsWhiteSpace(value[end])) return null;
         var name = value[1..end].ToString().ToLowerInvariant();
-        return name is "define" or "enddef" or "else" or "endif" or "textdomain" || IsConditionalStart(name) ? name : null;
+        return name is "define" or "enddef" or "else" or "endif" or "textdomain" || IsConditionalStart(name)
+            || includeArgumentDirectives && name is ("arg" or "endarg") ? name : null;
     }
 
     private static int FindOutsideComment(ReadOnlySpan<char> line, WmlStringScanState state)
@@ -147,12 +151,13 @@ internal static class WmlAuthoredStructureScanner
             if (characters[offset] is not ('\r' or '\n')) characters[offset] = ' ';
     }
 
-    private static IReadOnlyList<WmlPhysicalSourceLine> SplitLines(string text)
+    internal static IReadOnlyList<WmlPhysicalSourceLine> SplitLines(string text, CancellationToken cancellationToken)
     {
         var result = new List<WmlPhysicalSourceLine>();
         var start = 0;
         for (var offset = 0; offset < text.Length; offset++)
         {
+            if ((offset & 65535) == 0) cancellationToken.ThrowIfCancellationRequested();
             if (text[offset] is not ('\r' or '\n')) continue;
             var contentEnd = offset;
             if (text[offset] == '\r' && offset + 1 < text.Length && text[offset + 1] == '\n') offset++;

@@ -43,7 +43,7 @@
           </Border>
           <Border Classes="panel" BorderThickness="1" Padding="16">
             <StackPanel Spacing="8">
-              <RadioButton GroupName="UnitCreationMode" Content="Copy a WCC Library unit" IsChecked="{Binding IsCopyLibraryMode, Mode=TwoWay}"/>
+              <RadioButton GroupName="UnitCreationMode" Content="{Binding LibraryCopyTitle}" IsChecked="{Binding IsCopyLibraryMode, Mode=TwoWay}"/>
               <TextBlock Text="{Binding LibraryCopyGuidance}" TextWrapping="Wrap" Margin="26,0,0,0"/>
               <CheckBox Content="Use its original ID and name in this campaign" IsChecked="{Binding UseLibraryIdentity, Mode=TwoWay}"
                         IsVisible="{Binding CanUseLibraryIdentity}" Margin="26,0,0,0"/>
@@ -56,6 +56,19 @@
             </StackPanel>
             <Button Grid.Column="1" Content="Choose source..." icons:WccButtonIcon.Action="Select" ToolTip.Tip="Choose the unit type to copy" Click="PickCopyClicked" IsEnabled="{Binding CanPickCopy}" VerticalAlignment="Center"/>
           </Grid>
+          <StackPanel Spacing="6" IsVisible="{Binding HasCopyConditions}" IsEnabled="{Binding CanInteract}">
+            <TextBlock Text="Conditions to use in this copy" FontWeight="SemiBold"/>
+            <ItemsControl ItemsSource="{Binding CopyConditions}">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="vm:UnitImportCondition">
+                  <Grid ColumnDefinitions="*,*" ColumnSpacing="10" Margin="0,2">
+                    <TextBlock Text="{Binding Label}" VerticalAlignment="Center"/>
+                    <ComboBox Grid.Column="1" ItemsSource="{Binding Choices}" SelectedItem="{Binding Selected,Mode=TwoWay}" HorizontalAlignment="Stretch"/>
+                  </Grid>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </StackPanel>
           <TextBlock Text="{Binding StartingPointGuidance}" TextWrapping="Wrap" Opacity="0.7"/>
         </StackPanel>
         <StackPanel IsVisible="{Binding IsEssentialsPage}" Spacing="16">

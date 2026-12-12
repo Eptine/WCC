@@ -79,7 +79,7 @@ internal static partial class WccScenarioFieldStaticReviewer
             foreach (var (start, end) in ranges)
                 for (var index = start; index < end; index++)
                     if (mask[index] is not ('\r' or '\n')) mask[index] = ' ';
-            return CreateSelectedCampaignScopedEvaluation(evaluated, mask);
+            return CreateSelectedCampaignScopedEvaluation(evaluated, mask, ranges);
         }
         // Unsupported or amended boundaries keep the previous complete parser
         // path. This fast path does not introduce approximate menu ownership.
@@ -117,27 +117,37 @@ internal static partial class WccScenarioFieldStaticReviewer
         return CreateSelectedCampaignScopedEvaluation(evaluated, masked);
     }
 
-    private static PairedEvaluation CreateSelectedCampaignScopedEvaluation(PairedEvaluation evaluated, char[] masked)
+    private static PairedEvaluation CreateSelectedCampaignScopedEvaluation(PairedEvaluation evaluated, char[] masked,
+        IReadOnlyList<(int Start, int End)>? exactMenuRanges = null)
     {
         var evaluation = evaluated.Evaluation.WithSelectedEntryMenuMask(new string(masked));
-        evaluated.Diagnostics?.Add(WccSourceSaveCount.ScalarProjections);
         evaluated.Diagnostics?.Add(WccSourceSaveCount.SelectedCampaignMaskProjections);
-        WmlStaticScalarProjection projection;
-        using (evaluated.Diagnostics?.Measure(WccSourceSavePhase.ScalarProjection))
+        WmlStaticScalarProjection? projection;
+        IReadOnlyList<(int Start, int End)>? provenRanges = null;
+        if (exactMenuRanges is not null && evaluated.Projection.TryCreateCampaignMenuView(evaluation, exactMenuRanges,
+                evaluated.CancellationToken, out projection, out var retainedContributions))
         {
-            // Share the common root-mask proof. An unsupported menu view keeps
-            // its original cold parser, without building a doomed contribution index.
-            var reused = WmlStaticScalarProjection.TryCreateRootMasked(evaluation, evaluated.Projection,
-                evaluated.CancellationToken, out var rootProjection, out var contributions);
-            projection = reused ? rootProjection!
-                : WmlStaticScalarProjection.Create(evaluation, evaluated.CancellationToken);
-            evaluated.Diagnostics?.Add(reused ? WccSourceSaveCount.MaskedAnalysisReuses
-                : WccSourceSaveCount.MaskedAnalysisFallbacks);
-            evaluated.Diagnostics?.Add(WccSourceSaveCount.MaskedContributionReuses, contributions);
+            provenRanges = exactMenuRanges;
+            evaluated.Diagnostics?.Add(WccSourceSaveCount.SelectedCampaignOwnerViews);
+            evaluated.Diagnostics?.Add(WccSourceSaveCount.MaskedAnalysisReuses);
+            evaluated.Diagnostics?.Add(WccSourceSaveCount.MaskedContributionReuses, retainedContributions);
         }
-        evaluated.Diagnostics?.ObserveProjection(projection);
-        var scoped = new PairedEvaluation(evaluation, projection)
-            { Diagnostics = evaluated.Diagnostics, CancellationToken = evaluated.CancellationToken };
+        else
+        {
+            evaluated.Diagnostics?.Add(WccSourceSaveCount.ScalarProjections);
+            using (evaluated.Diagnostics?.Measure(WccSourceSavePhase.ScalarProjection))
+            {
+                var reused = WmlStaticScalarProjection.TryCreateRootMasked(evaluation, evaluated.Projection,
+                    evaluated.CancellationToken, out projection, out var contributions);
+                if (!reused) projection = WmlStaticScalarProjection.Create(evaluation, evaluated.CancellationToken);
+                evaluated.Diagnostics?.Add(reused ? WccSourceSaveCount.MaskedAnalysisReuses
+                    : WccSourceSaveCount.MaskedAnalysisFallbacks);
+                evaluated.Diagnostics?.Add(WccSourceSaveCount.MaskedContributionReuses, contributions);
+            }
+        }
+        evaluated.Diagnostics?.ObserveProjection(projection!);
+        var scoped = new PairedEvaluation(evaluation, projection!)
+            { Diagnostics = evaluated.Diagnostics, CancellationToken = evaluated.CancellationToken, SelectedMenuRanges = provenRanges };
         RequireComplete(scoped);
         return scoped;
     }

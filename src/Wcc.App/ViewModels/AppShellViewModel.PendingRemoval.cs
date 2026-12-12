@@ -20,7 +20,7 @@ public partial class AppShellViewModel
                     DiscardPackageScenarioRawDraft));
             if (_campaignEditorDirty || CampaignEditor.HasCampaignSourceChanges)
                 Applied("Campaign", "Main source and structured changes", CampaignEditor.LoadedPath ?? "");
-            if (_scenarioEditorDirty) Applied("Scenario", "Source and structured changes", ScenarioEditor.LoadedPath ?? "");
+            if (HasScenarioWorkingCopyChanges) Applied("Scenario", "Source and structured changes", ScenarioEditor.LoadedPath ?? "");
             if (_unitEditorDirty) Applied("Unit", "Source and structured changes", UnitEditor.LoadedPath ?? "");
             if (_libraryUnitEditorDirty) Applied("Library unit", "Source and structured changes", LibraryUnitEditor.LoadedPath ?? "");
             return proposals.Select(proposal =>
@@ -47,7 +47,7 @@ public partial class AppShellViewModel
     private string? PendingRowRemovalProblem(PendingEditorIdentity identity, string stamp)
     {
         if (IsGlobalSaveBusy || _globalSaveTask is { IsCompleted: false } || IsPendingNavigationDecision ||
-            _isDiscardingPendingEditorChanges || _collectedSaveCoordinator.Recovery is not null)
+            _isDiscardingPendingEditorChanges || ProjectSourceRecovery is not null)
             return "Finish the current Save, navigation decision or source recovery before removing pending changes.";
         if (!identity.IsCurrent(this) || stamp != CapturePendingEditorStamp())
             return "The source, difficulty or pending edits changed. Select the current pending row before removing it.";

@@ -22,7 +22,7 @@ public partial class CampaignWindowViewModel
                 WmlDefinitionSourcePublication.SamePath(sourcePath, project.SourcePath) && version == EditVersion &&
                 loadRequest == _campaignLoadRequestVersion && !IsReadOnly && !IsCampaignSourceLoading &&
                 !HasCampaignSourceDrafts && !_campaignHasRawSourceChanges && !IsCampaignFieldSaveBusy &&
-                !_campaignFieldSession.IsBusy && _campaignFieldSession.Recovery is null;
+                !_collectedSaveRecoveryPending;
             bool IsCurrent()
             {
                 lock (_campaignFieldGate)
@@ -40,7 +40,7 @@ public partial class CampaignWindowViewModel
                 WmlDefinitionSourcePublication.SamePath(sourcePath, project.SourcePath) &&
                 version == EditVersion && loadRequest == _campaignLoadRequestVersion &&
                 !IsReadOnly && !IsCampaignSourceLoading && !HasCampaignSourceDrafts && !_campaignHasRawSourceChanges &&
-                !IsCampaignFieldSaveBusy && !_campaignFieldSession.IsBusy && _campaignFieldSession.Recovery is null;
+                !IsCampaignFieldSaveBusy && !_collectedSaveRecoveryPending;
             bool PublishingCurrent() => PublishedCurrent() && _campaignFieldGeneration == generation + 1 &&
                 ReferenceEquals(configuration, _campaignFieldConfiguration);
             bool Publish()

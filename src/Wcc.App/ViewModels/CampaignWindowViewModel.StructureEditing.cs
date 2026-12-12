@@ -148,7 +148,8 @@ public partial class CampaignWindowViewModel
         if (HasCampaignStructureDrafts || _publishingCampaignStructure) return;
         var binding = _campaignProjectionBinding;
         var authoring = AuthoringKey(_campaignAuthoring);
-        var structure = _campaignProjection?.Source is { } source && source.Text == GetCurrentMainSourceRawWml()
+        var structure = (_deferredStructureInventory is null || _campaignStructureInventory is not null) &&
+            _campaignProjection?.Source is { } source && source.Text == GetCurrentMainSourceRawWml()
             ? _campaignStructureInventory is { } inventory && _campaignStructureInventoryAuthoringKey == authoring &&
                 ReferenceEquals(inventory.Snapshot.Source, source)
                 ? inventory.Snapshot : WccCampaignStructurePlanner.Read(source, _campaignAuthoring) : null;
@@ -213,7 +214,14 @@ public partial class CampaignWindowViewModel
             if (_campaignStructureDirty)
             {
                 _campaignDraftBinding ??= new(_project!, _project!.Campaign!, _campaignFieldConfiguration!, _campaignFieldGeneration);
-                try { CaptureCampaignStructureEdit(); }
+                try
+                {
+                    // Pasting the same description can change only the control's line endings.
+                    // The Save queue tracks the WML the planner would actually write.
+                    var edit = CaptureCampaignStructureEdit()!;
+                    _campaignStructureDirty = !edit.DifficultyRows.SequenceEqual(_campaignStructure.DifficultyRows) ||
+                        !edit.PathRows.SequenceEqual(_campaignStructure.PathRows);
+                }
                 catch (Exception error) when (error is ArgumentException or InvalidOperationException)
                 { _campaignStructureValidation = error.Message; }
             }

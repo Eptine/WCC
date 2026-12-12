@@ -5,6 +5,9 @@ public sealed class WmlFieldSafetyState
     public required string Key { get; init; }
     public required WmlFieldSafetyKind Kind { get; init; }
 
+    /// <summary>No direct assignment exists. A root macro or directive triggered the original guard.</summary>
+    public bool IsAbsentBesideCode { get; init; }
+
     /// <summary>
     /// Only populated when the field is a single plain editable top-level value.
     /// </summary>

@@ -31,7 +31,7 @@ public partial class CampaignWindowViewModel
                 _publishingCampaignStructure || _changingCampaignStructure || _publishingCampaignCredits || _changingCampaignCredits ||
                 _changingCampaignPresets || _changingCampaignScenarioCreation || _changingCampaignUnitTypeCreation)
                 return "Wait for the campaign to finish loading before changing package structure.";
-            if (IsCampaignFieldSaveBusy || _campaignFieldSession.IsBusy || _campaignFieldSession.Recovery is not null || _collectedSaveRecoveryPending)
+            if (IsCampaignFieldSaveBusy || _collectedSaveRecoveryPending)
                 return "Finish the current Save or source recovery before changing package structure.";
             if (HasNonPackageCampaignDrafts || _campaignHasRawSourceChanges ||
                 HasCampaignPackageEditDraft && (!allowDependencyBatch || _campaignDependencyBatch is null))
@@ -60,7 +60,7 @@ public partial class CampaignWindowViewModel
             if (!SamePresentationSource(edit.Source, main) || edit.Source.Text != main.Text)
             { Status = "The captured package source changed. Reopen the structural wizard."; return false; }
             var draftBinding = new CampaignDraftBinding(_project!, _project!.Campaign!, _campaignFieldConfiguration!, _campaignFieldGeneration);
-            _campaignFieldSession.Invalidate();
+            _campaignSaveCoordinator.InvalidateSession();
             CollectedSaveAuthorityChanging?.Invoke();
             if (!IsCurrentCampaignBinding(binding) || CampaignPackageAuthoringProblem is not null)
             { Status = "The campaign changed while staging package structure. Reopen the wizard."; return false; }
@@ -95,7 +95,7 @@ public partial class CampaignWindowViewModel
     {
         lock (_campaignFieldGate)
         {
-            if (IsCampaignFieldSaveBusy || _campaignFieldSession.IsBusy || _campaignFieldSession.Recovery is not null || _collectedSaveRecoveryPending ||
+            if (IsCampaignFieldSaveBusy || _collectedSaveRecoveryPending ||
                 _publishingCampaignProjection || IsSynchronizingUi || IsCampaignDependencySourceRefreshing || !HasCampaignPackageEditDraft) return;
             ClearCampaignPackageEditDraft();
             CollectedSaveAuthorityChanging?.Invoke();

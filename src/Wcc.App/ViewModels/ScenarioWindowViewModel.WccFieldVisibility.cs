@@ -77,7 +77,7 @@ public partial class ScenarioWindowViewModel
         return group;
     }
 
-    private void RefreshWccFieldPresentation()
+    private void RefreshWccFieldPresentation(bool rowsAlreadyRefreshed = false)
     {
         lock (_wccInitialFieldRefreshGate)
         {
@@ -85,7 +85,8 @@ public partial class ScenarioWindowViewModel
             _refreshingWccFieldPresentation = true;
             try
             {
-                foreach (var row in CurrentWccPresentationRows.ToArray()) row.RefreshPresentation();
+                if (!rowsAlreadyRefreshed)
+                    foreach (var row in CurrentWccPresentationRows.ToArray()) row.RefreshPresentation();
                 foreach (var group in WccScenarioFieldGroups.Concat(WccSideFieldGroups).Concat(WccLeaderFieldGroups).ToArray()) group.RefreshVisibility();
                 UpdateWccScenarioPresentationColumns();
                 WccFieldVisibilityChanged?.Invoke(this, EventArgs.Empty);

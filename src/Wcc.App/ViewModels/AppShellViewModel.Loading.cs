@@ -63,6 +63,7 @@ public partial class AppShellViewModel
                 _libraryRefreshRequestedAgain = true;
                 return _libraryRefreshTask;
             }
+            _libraryRefreshRequestedAgain = false;
             completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
             // Both full discovery and owned-package refreshes use this task slot.
             // Install it before any callback, including without a UI context.
@@ -84,11 +85,14 @@ public partial class AppShellViewModel
         {
             while (true)
             {
-                lock (_libraryRefreshRequestGate) _libraryRefreshRequestedAgain = false;
                 await RefreshConfiguredLibraryIndexCoreAsync(cancellationToken);
                 lock (_libraryRefreshRequestGate)
                 {
-                    if (_libraryRefreshRequestedAgain && !cancellationToken.IsCancellationRequested) continue;
+                    if (_libraryRefreshRequestedAgain && !cancellationToken.IsCancellationRequested)
+                    {
+                        _libraryRefreshRequestedAgain = false;
+                        continue;
+                    }
                     // Finish under the request gate so a last-moment request
                     // either joins the next pass or starts a fresh registered task.
                     completion.TrySetResult();

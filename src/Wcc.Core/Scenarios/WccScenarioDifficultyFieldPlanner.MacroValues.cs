@@ -20,10 +20,11 @@ public static partial class WccScenarioDifficultyFieldPlanner
         try
         {
             if (plan.Contexts.Count is < 1 or > 16 || !owner.Fields.TryGetValue(key, out var field)
-                || !field.IsKnown || field.Contributions.Count != 1 || field.WinningContribution is not { } current
+                || !field.IsKnown || field.WinningContribution is not { } current
+                || field.Contributions.Count > 1 && owner.HasUnresolvedContributions
                 || current.CompositeAssignmentKeys.Count != 0
                 || !WccScenarioFieldValueCodec.TryGetDefinition(owner.TagName, key, out var definition))
-                throw new InvalidOperationException("A difficulty helper needs one known scalar contribution and fixed contexts.");
+                throw new InvalidOperationException("A difficulty helper needs one known winning scalar contribution, resolved history and fixed contexts.");
             var routes = plan.Contexts.Select(context => WccScenarioFieldRouteAnalyzer.Analyze(owner, key, source, context)).ToArray();
             var route = routes.FirstOrDefault(candidate => candidate.Kind == WccScenarioFieldRouteKind.ScalarArgument
                 && candidate.Invocation is not null && candidate.Target is not null && candidate.ArgumentIndex.HasValue);
@@ -82,10 +83,12 @@ public static partial class WccScenarioDifficultyFieldPlanner
                 if (!evaluated.IsComplete || evaluated.Diagnostics.Count != 0 || evaluated.Includes.Count != 0
                     || evaluated.Invocations.Any(call => call.Outcome is not (WmlStaticInvocationOutcome.Expanded or WmlStaticInvocationOutcome.Parameter)))
                     throw new InvalidOperationException("The isolated helper does not have a complete pure scalar expansion in every declared context.");
-                foreach (var call in evaluated.Invocations.Where(call => call.Outcome == WmlStaticInvocationOutcome.Expanded))
+                var calls = new List<WccScenarioDifficultyMacroCall>(evaluated.Invocations.Count);
+                foreach (var call in evaluated.Invocations)
                 {
-                    if (call.Definition is null) throw new InvalidOperationException("An active helper has no exact captured definition.");
-                    _ = RemapMacroDefinition(call.Definition, closure);
+                    if (call.Outcome == WmlStaticInvocationOutcome.Expanded && call.Definition is null)
+                        throw new InvalidOperationException("An active helper has no exact captured definition.");
+                    calls.Add(new(call.Name, call.Definition is { } activeDefinition ? RemapMacroDefinition(activeDefinition, closure) : null));
                 }
                 var projected = WmlStaticScalarProjection.Create(evaluated);
                 if (projected.Diagnostics.Count != 0 || projected.Owners.Count != 1 || projected.Owners[0] is not { } scalar
@@ -111,7 +114,7 @@ public static partial class WccScenarioDifficultyFieldPlanner
                 if (active.Length == 0) throw new InvalidOperationException("The pure scalar helper has no active immutable definition chain.");
                 slots.Add(new(context.DifficultyDefine!, context.SemanticKey, index,
                     new(source, invocation.StartOffset + argument.Span.StartOffset, argument.Span.Length), literal,
-                    Array.AsReadOnly(active)));
+                    Array.AsReadOnly(active)) { Calls = calls.AsReadOnly() });
             }
             if (slots.Select(slot => slot.ArgumentIndex).Distinct().Count() != plan.Contexts.Count)
                 throw new InvalidOperationException("The helper does not select a different required argument for each declared difficulty.");
@@ -132,7 +135,8 @@ public static partial class WccScenarioDifficultyFieldPlanner
         contribution = null;
         var slots = contract.Slots.Where(slot => slot.ContextSemanticKey == context.SemanticKey && slot.Define == context.DifficultyDefine).ToArray();
         if (slots.Length != 1 || !owner.Fields.TryGetValue(key, out var field) || !field.IsKnown
-            || field.Contributions.Count != 1 || field.WinningContribution is not { } current
+            || field.WinningContribution is not { } current
+            || field.Contributions.Count > 1 && owner.HasUnresolvedContributions
             || current.CompositeAssignmentKeys.Count != 0 || !current.ValueMappingIsExact || field.ValueText != slots[0].Literal)
             return false;
         var route = WccScenarioFieldRouteAnalyzer.Analyze(owner, key, contract.Invocation.Source, context);
@@ -156,6 +160,9 @@ public static partial class WccScenarioDifficultyFieldPlanner
             slot.Define != right.Slots[index].Define || slot.ContextSemanticKey != right.Slots[index].ContextSemanticKey
             || slot.ArgumentIndex != right.Slots[index].ArgumentIndex || slot.Literal != right.Slots[index].Literal
             || !SameRange(slot.Argument, right.Slots[index].Argument)
+            || slot.Calls.Count != right.Slots[index].Calls.Count
+            || slot.Calls.Where((call, position) => !call.Matches(right.Slots[index].Calls[position].Name,
+                right.Slots[index].Calls[position].Definition)).Any()
             || slot.ActiveDefinitions.Count != right.Slots[index].ActiveDefinitions.Count
             || slot.ActiveDefinitions.Where((definition, position) => !SameRange(definition, right.Slots[index].ActiveDefinitions[position])).Any()).Any();
 

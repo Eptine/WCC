@@ -12,7 +12,7 @@ public partial class AppShellViewModel
 {
     private long _unitNavigationVersion;
 
-    private sealed record UnitNavigationRequest(long Version, PendingEditorIdentity Identity, string Profile);
+    private sealed record UnitNavigationRequest(long Version, PendingEditorIdentity Identity, string Profile, bool LibraryOnly);
     private sealed record IndexedUnitDestination(WccPackageId Package, string PackageRoot,
         WccPackageSourceKindId SourceKind, WccPackageStorageMode StorageMode, string RelativePath,
         string StoragePath, string? ExportSymbol, string Fingerprint, int Start, int End)
@@ -20,15 +20,16 @@ public partial class AppShellViewModel
         public WccProject? Project { get; init; }
     }
 
-    private UnitNavigationRequest BeginUnitNavigation() => new(++_unitNavigationVersion,
-        CapturePendingEditorIdentity(), BuildWesnothSourceResourceProfileIdentity(FindActiveWesnothInstallationProfile()));
+    private UnitNavigationRequest BeginUnitNavigation(bool libraryOnly = false) => new(++_unitNavigationVersion,
+        CapturePendingEditorIdentity(), BuildWesnothSourceResourceProfileIdentity(FindActiveWesnothInstallationProfile()), libraryOnly);
 
     private bool IsCurrentUnitNavigation(UnitNavigationRequest request) => request.Version == _unitNavigationVersion &&
-        request.Identity.IsCurrent(this) && request.Profile == BuildWesnothSourceResourceProfileIdentity(FindActiveWesnothInstallationProfile()) &&
-        !HasPendingEditorChanges && !IsGlobalSaveBusy;
+        (request.LibraryOnly ? request.Identity.IsLibraryCurrent(this) : request.Identity.IsCurrent(this)) &&
+        request.Profile == BuildWesnothSourceResourceProfileIdentity(FindActiveWesnothInstallationProfile()) &&
+        !(request.LibraryOnly ? _libraryUnitEditorDirty : HasPendingEditorChanges) && !IsGlobalSaveBusy;
 
     private async Task<bool> ConfirmUnitNavigationAsync(UnitNavigationRequest request) =>
-        await ConfirmSourceNavigationAsync() && IsCurrentUnitNavigation(request);
+        await ConfirmSourceNavigationAsync(request.LibraryOnly, default) && IsCurrentUnitNavigation(request);
 
     private bool IsShowingIndexedUnit(MainWindowViewModel editor, UnitTypeCatalogEntryVm entry)
     {
@@ -60,7 +61,7 @@ public partial class AppShellViewModel
     private IndexedUnitDestination? CaptureIndexedUnitDestination(WccEntityId entityId, bool projectScope)
     {
         var project = projectScope ? CampaignEditor.CurrentProject : null;
-        if (LibrarySnapshot is not { } snapshot || projectScope && project is null) return null;
+        if ((projectScope ? ProjectSourceSnapshot : LibrarySnapshot) is not { } snapshot || projectScope && project is null) return null;
         var visible = GetIndexedUnitVisibleRevisions(snapshot, project);
         if (!snapshot.EntitiesById.TryGetValue(entityId, out var entity) ||
             entity.EntityType != WccEntityTypes.UnitType || !snapshot.SourceFilesById.TryGetValue(entity.SourceFileId, out var file) ||
@@ -75,7 +76,7 @@ public partial class AppShellViewModel
 
     private WccEntityId? ResolveIndexedUnitDestination(IndexedUnitDestination receipt, out WccLibrarySnapshot? snapshot)
     {
-        snapshot = LibrarySnapshot;
+        snapshot = receipt.Project is null ? LibrarySnapshot : ProjectSourceSnapshot;
         if (snapshot is null || !snapshot.PackagesById.TryGetValue(receipt.Package, out var package) ||
             package.SourceKind != receipt.SourceKind || package.StorageMode != receipt.StorageMode ||
             !PathsEqual(package.SourceLocation, receipt.PackageRoot)) return null;

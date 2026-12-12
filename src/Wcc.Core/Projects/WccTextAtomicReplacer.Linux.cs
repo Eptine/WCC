@@ -10,7 +10,11 @@ public sealed partial class WccTextAtomicReplacer
     // publication is relative to those descriptors and verifies the live route
     // again; a detected move retains evidence instead of attempting rollback.
     private static void WriteExclusiveLinux(WccTextDiskRouteLease lease, string stagePath,
-        byte[] bytes, out WccWindowsFileIdentity? identity)
+        byte[] bytes, out WccWindowsFileIdentity? identity) =>
+        WriteExclusiveLinux(lease, stagePath, stream => stream.Write(bytes), out identity);
+
+    private static void WriteExclusiveLinux(WccTextDiskRouteLease lease, string stagePath,
+        Action<Stream> write, out WccWindowsFileIdentity? identity)
     {
         identity = null;
         lease.VerifyCurrentRoute();
@@ -25,7 +29,7 @@ public sealed partial class WccTextAtomicReplacer
         RejectExtendedAccessAclLinux(handle);
         using (var stream = new FileStream(handle, FileAccess.ReadWrite))
         {
-            stream.Write(bytes);
+            write(stream);
             stream.Flush(flushToDisk: true);
         }
         lease.VerifyCurrentRoute();
@@ -67,7 +71,8 @@ public sealed partial class WccTextAtomicReplacer
     }
 
     private static int CreateLinux(string stagePath, string destinationPath, WccWindowsFileIdentity stageIdentity,
-        WccTextDiskRouteLease stagingLease, WccTextDiskRouteLease destinationLease, byte[] reviewedBytes)
+        WccTextDiskRouteLease stagingLease, WccTextDiskRouteLease destinationLease, long reviewedLength,
+        string reviewedHash)
     {
         stagingLease.VerifyCurrentRoute(); destinationLease.VerifyCurrentRoute();
         using var stage = OpenPublicationFileLinux(stagingLease, stagePath);
@@ -75,7 +80,7 @@ public sealed partial class WccTextAtomicReplacer
         RejectExtendedAccessAclLinux(stage);
         var candidate = CapturePublicationFileLinux(stage);
         if (candidate.Metadata.Identity != stageIdentity || candidate.Metadata.LinkCount != 1
-            || candidate.Metadata.Length != reviewedBytes.LongLength || candidate.Hash != HashBytes(reviewedBytes))
+            || candidate.Metadata.Length != reviewedLength || candidate.Hash != reviewedHash)
             throw new WccTextDiskRouteChangedException("The Linux creation stage no longer has its verified inode.");
         var result = RenameAtLinux(WccLinuxDiskNative.Descriptor(stagingLease.ParentHandle), Path.GetFileName(stagePath),
             WccLinuxDiskNative.Descriptor(destinationLease.ParentHandle), Path.GetFileName(destinationPath), 1); // RENAME_NOREPLACE
@@ -91,20 +96,11 @@ public sealed partial class WccTextAtomicReplacer
     private static (LinuxFileSnapshot Metadata, string Hash) CapturePublicationFileLinux(SafeFileHandle handle)
     {
         var before = WccLinuxDiskNative.ReadSnapshot(handle);
-        if (!before.IsRegular || before.Length > Array.MaxLength)
-            throw new IOException("The Linux publication descriptor is not a bounded regular file.");
-        var bytes = new byte[(int)before.Length];
-        var offset = 0;
-        while (offset < bytes.Length)
-        {
-            var read = RandomAccess.Read(handle, bytes.AsSpan(offset), offset);
-            if (read == 0) throw new IOException("A Linux publication inode changed while reading.");
-            offset += read;
-        }
-        Span<byte> probe = stackalloc byte[1];
-        if (RandomAccess.Read(handle, probe, bytes.LongLength) != 0 || before != WccLinuxDiskNative.ReadSnapshot(handle))
+        if (!before.IsRegular) throw new IOException("The Linux publication descriptor is not a regular file.");
+        var hash = WccTextDiskRevisionCapture.HashFileContents(handle, before.Length);
+        if (before != WccLinuxDiskNative.ReadSnapshot(handle))
             throw new IOException("A Linux publication inode changed while verifying its bytes.");
-        return (before, HashBytes(bytes));
+        return (before, hash);
     }
 
     private static void FlushAndVerifyLinuxRoute(WccTextDiskRouteLease lease)

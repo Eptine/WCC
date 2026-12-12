@@ -151,7 +151,8 @@ public static class WccManagedLibraryFileStore
                     "The managed cfg changed on disk after it was indexed or loaded.");
             }
 
-            File.Delete(fullPath);
+            lock (WccLibraryFilePublication.ForPath(fullPath))
+                File.Delete(fullPath);
             return new WccManagedLibraryMutationResult(
                 WccManagedLibraryMutationStatus.Success,
                 fullPath);
@@ -281,7 +282,7 @@ public static class WccManagedLibraryFileStore
         try
         {
             File.WriteAllText(temporaryPath, rawText, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-            File.Move(temporaryPath, path, overwrite: true);
+            WccLibraryFilePublication.PublishOverwrite(temporaryPath, path);
         }
         finally
         {

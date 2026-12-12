@@ -11,11 +11,12 @@ public sealed class ProjectUnitRaceGroupVm : ViewModelBase
         RaceKey = raceKey;
         DisplayName = displayName;
         _isExpanded = isExpanded;
+        Units.CollectionChanged += (_, _) => OnPropertyChanged(nameof(DisplayNameWithCount));
     }
 
     public string RaceKey { get; }
     public string DisplayName { get; }
-    public ObservableCollection<ProjectUnitWorkspaceEntryVm> Units { get; } = new();
+    public UnitBrowserCollection<ProjectUnitWorkspaceEntryVm> Units { get; } = new();
 
     public bool IsExpanded
     {

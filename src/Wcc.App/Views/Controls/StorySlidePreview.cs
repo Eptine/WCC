@@ -17,6 +17,8 @@ using Wcc.App.ViewModels.Wcc;
 using Wcc.Core.Projects;
 using Wcc.Core.References;
 using Wcc.Core.Scenarios;
+using StoryImageCacheKey = Wcc.App.ViewModels.StoryEditorWindowViewModel.StoryImageCacheKey;
+using StoryImagePreviewResources = Wcc.App.ViewModels.StoryEditorWindowViewModel.StoryImagePreviewResources;
 
 namespace Wcc.App.Views.Controls;
 
@@ -26,7 +28,6 @@ public sealed class StorySlidePreview : Control, IDisposable
     private static readonly StoryPreviewSize CanvasSize = new(1920, 1080);
     private static readonly FontFamily StoryFont = new("avares://Wcc.App/Assets/Wesnoth/Story/Fonts#Lato");
     private static readonly FontFamily TitleFont = new("avares://Wcc.App/Assets/Wesnoth/Story/Fonts#WesScript");
-    private const string GuiPrefix = "@wcc-story-gui/";
     private static readonly string[] GuiTextures = ["dialogs/translucent65-background.png", "dialogs/translucent65-border-top.png", "dialogs/translucent65-border-bottom.png", "dialogs/story_title_decor.png", "misc/ornate_big_arrow_decor_left.png", "misc/ornate_big_arrow_decor_right.png", "misc/dots.png"];
     // GUI chrome lives at <install>/images, separately from Core unit artwork.
     // This display-only lookup accepts only the fixed Story viewer texture names.
@@ -41,12 +42,16 @@ public sealed class StorySlidePreview : Control, IDisposable
         var path = System.IO.Path.Combine(install.FullName, "images", reference.Replace('/', System.IO.Path.DirectorySeparatorChar));
         return System.IO.File.Exists(path) ? path : null;
     }
-    private readonly Dictionary<string, Bitmap?> _images = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, Bitmap?> _thumbnailImages = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, string?> _imageIdentities = new(StringComparer.Ordinal);
+    private readonly Dictionary<StoryImageCacheKey, Bitmap?> _images = [];
+    private readonly Dictionary<StoryImageCacheKey, Bitmap?> _thumbnailImages = [];
+    private readonly Dictionary<string, Bitmap?> _guiImages = new(StringComparer.Ordinal);
+    private IReadOnlyDictionary<string, StoryImagePreviewResources> _resourceSnapshots = new Dictionary<string, StoryImagePreviewResources>();
     private readonly List<(StoryChildVm Child, StoryPreviewRect Bounds)> _hitTargets = [];
     private StoryEditorWindowViewModel? _vm;
     private CancellationTokenSource? _loading;
+    private Task _loadingTask = Task.CompletedTask;
+    private readonly object _imageLoadGate = new();
+    private readonly HashSet<Task> _imageLoadTasks = [];
     private bool _disposed;
     private long _version;
     private StoryPreviewBaseTransform _base = StoryPreviewBaseTransform.Identity;
@@ -70,6 +75,11 @@ public sealed class StorySlidePreview : Control, IDisposable
     public void Attach(StoryEditorWindowViewModel vm)
     {
         if (_vm is not null) _vm.DraftChanged -= Changed;
+        if (!ReferenceEquals(_vm, vm))
+        {
+            foreach (var bitmap in _images.Values.Concat(_thumbnailImages.Values).Concat(_guiImages.Values)) bitmap?.Dispose();
+            _images.Clear(); _thumbnailImages.Clear(); _guiImages.Clear();
+        }
         _vm = vm; vm.DraftChanged += Changed; vm.Disposed += (_, _) => Dispose();
         Refresh();
     }
@@ -77,7 +87,8 @@ public sealed class StorySlidePreview : Control, IDisposable
     public Bitmap? Thumbnail(StoryPartVm part)
     {
         var define = ThumbnailDefine(part);
-        Bitmap? Thumb(string? expression) => expression is null ? null : _thumbnailImages.GetValueOrDefault(expression);
+        Bitmap? Thumb(string? expression) => expression is not null && _resourceSnapshots.TryGetValue(define, out var resources) && resources.IsCurrent
+            ? _thumbnailImages.GetValueOrDefault(resources.Key(expression)) : null;
         return Thumb(part.Field("background").Decoded(define)) ?? part.BackgroundLayers.Where(c => c.AvailableDefines.Contains(define)).Select(c => Thumb(c.Field("image").Decoded(define))).FirstOrDefault(b => b is not null);
     }
     private string ThumbnailDefine(StoryPartVm part) => _vm is { } model
@@ -91,70 +102,114 @@ public sealed class StorySlidePreview : Control, IDisposable
     public void SelectImage(StoryChildVm? image) { SelectedImage = image; InvalidateVisual(); }
     public void Refresh()
     {
+        if (_disposed) return;
         _baseReady = false;
         if (_drag is not null && (!ReferenceEquals(_dragPart, _vm?.SelectedPart) || _dragDefine != _vm?.PreviewDefine)) _drag = null;
-        foreach (var expression in _images.Keys.Concat(_thumbnailImages.Keys).Distinct().ToArray())
-            if (_imageIdentities.GetValueOrDefault(expression) != _vm?.PreviewUploadIdentity(expression))
-            { _images.GetValueOrDefault(expression)?.Dispose(); _images.Remove(expression); _thumbnailImages.GetValueOrDefault(expression)?.Dispose(); _thumbnailImages.Remove(expression); _imageIdentities.Remove(expression); }
+        _loading?.Cancel(); _loading?.Dispose(); _loading = new();
+        var token = _loading.Token;
+        var version = ++_version;
+        _resourceSnapshots = _vm is { } vm ? vm.Session.Snapshot.Contexts.ToDictionary(context => context.Define,
+            context => vm.CapturePreviewImageResources(context.Define), StringComparer.Ordinal)
+            : new Dictionary<string, StoryImagePreviewResources>();
+        foreach (var key in _images.Keys.Concat(_thumbnailImages.Keys).Distinct().ToArray())
+            if (!_resourceSnapshots.TryGetValue(key.Define, out var resources) || !resources.IsCurrent || resources.Key(key.Expression) != key)
+            { _images.GetValueOrDefault(key)?.Dispose(); _images.Remove(key); _thumbnailImages.GetValueOrDefault(key)?.Dispose(); _thumbnailImages.Remove(key); }
         AssetsLoaded?.Invoke(this, EventArgs.Empty);
         InvalidateVisual();
-        _loading?.Cancel(); _loading?.Dispose(); _loading = new();
-        _ = LoadImagesAsync(++_version, _loading.Token);
+        if (_disposed || version != _version) return;
+        var loading = LoadImagesAsync(version, token);
+        if (version == _version) _loadingTask = loading;
+        TrackImageLoad(loading);
+    }
+
+    private void TrackImageLoad(Task task)
+    {
+        lock (_imageLoadGate) _imageLoadTasks.Add(task);
+        _ = task.ContinueWith(completed =>
+        {
+            _ = completed.Exception;
+            lock (_imageLoadGate) _imageLoadTasks.Remove(completed);
+        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+    }
+
+    internal async Task WaitForImageLoadsAsync(CancellationToken cancellationToken = default)
+    {
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var current = _loadingTask;
+            await current.WaitAsync(cancellationToken);
+            Task[] tasks;
+            lock (_imageLoadGate) tasks = _imageLoadTasks.ToArray();
+            if (tasks.Length == 0 && ReferenceEquals(current, _loadingTask)) return;
+            await Task.WhenAll(tasks).WaitAsync(cancellationToken);
+        }
     }
     private async Task LoadImagesAsync(long version, CancellationToken token)
     {
         if (_vm is not { } vm || !vm.Session.IsCurrent || _disposed) return;
         var define = vm.PreviewDefine;
+        var resourcesByDefine = _resourceSnapshots;
         var expressions = new[] { vm.SelectedPart?.Field("background").Decoded(define) }
-            .Concat(vm.SelectedPart?.Images.Select(i => ImageExpression(i, define)) ?? [])
+            .Concat(vm.SelectedPart?.Images.Where(i => i.AvailableDefines.Contains(define)).Select(i => ImageExpression(i, define)) ?? [])
             .Concat(WccScenarioStoryPlanner.SupportedTravelMacros.Select(WccScenarioStoryPlanner.TravelPreviewImage))
-            .Concat(vm.SelectedPart?.BackgroundLayers.Select(i => i.Field("image").Decoded(define)) ?? [])
-            .Concat(vm.PendingNewImageBackgroundReferences)
-            .Concat(GuiTextures.Select(reference => GuiPrefix + reference))
+            .Concat(vm.SelectedPart?.BackgroundLayers.Where(i => i.AvailableDefines.Contains(define)).Select(i => i.Field("image").Decoded(define)) ?? [])
             .Where(e => !string.IsNullOrWhiteSpace(e)).Cast<string>().Distinct(StringComparer.Ordinal).ToArray();
-        var thumbs = vm.Parts.Select(p => p.Field("background").Decoded(ThumbnailDefine(p)))
-            .Concat(vm.Parts.SelectMany(p => p.BackgroundLayers.Where(l => l.AvailableDefines.Contains(ThumbnailDefine(p))).Select(l => l.Field("image").Decoded(ThumbnailDefine(p)))))
-            .Where(e => !string.IsNullOrWhiteSpace(e)).Cast<string>().Distinct(StringComparer.Ordinal).ToArray();
-        foreach (var previous in _images.Keys.Except(expressions, StringComparer.Ordinal).ToArray()) { _images[previous]?.Dispose(); _images.Remove(previous); }
+        var requests = expressions.Select(expression => (Define: define, Expression: expression))
+            .Concat(vm.PendingNewImageBackgroundRequests).Where(request => resourcesByDefine.ContainsKey(request.Define)).Distinct().ToArray();
+        var thumbs = vm.Parts.SelectMany(part =>
+        {
+            var context = ThumbnailDefine(part);
+            return new[] { part.Field("background").Decoded(context) }
+                .Concat(part.BackgroundLayers.Where(layer => layer.AvailableDefines.Contains(context)).Select(layer => layer.Field("image").Decoded(context)))
+                .Where(expression => !string.IsNullOrWhiteSpace(expression)).Select(expression => (Define: context, Expression: expression!));
+        }).Where(request => resourcesByDefine.ContainsKey(request.Define)).Distinct().ToArray();
+        var imageKeys = requests.Select(request => resourcesByDefine[request.Define].Key(request.Expression)).ToHashSet();
+        var thumbnailKeys = thumbs.Select(request => resourcesByDefine[request.Define].Key(request.Expression)).ToHashSet();
+        PruneImages(_images, imageKeys);
+        PruneImages(_thumbnailImages, thumbnailKeys);
+        bool Current() => !_disposed && !token.IsCancellationRequested && version == _version && ReferenceEquals(vm, _vm) && vm.Session.IsCurrent;
         try
         {
-            foreach (var expression in expressions)
+            foreach (var reference in GuiTextures)
             {
-                if (_images.ContainsKey(expression)) continue;
-                string? path;
-                if (expression.StartsWith(GuiPrefix, StringComparison.Ordinal))
-                    path = ResolveGuiTexturePath(vm.Session.SourceInstallPath, expression[GuiPrefix.Length..]) ??
-                        ResolveGuiTexturePath(vm.Session.RuntimeInstallPath, expression[GuiPrefix.Length..]);
-                else
-                {
-                    path = vm.PreviewUploadPath(expression);
-                    path ??= await Task.Run(() => WccUnitPreviewPathResolver.ResolveRawImageExpression(vm.Session.SourcePath,
-                        WccSourceOrigin.ImportedExternal, expression, WccAssetReferenceKind.Image, vm.Session.SourceInstallPath).ResolvedAbsolutePath, token);
-                }
-                var capturedBytes = vm.PreviewUploadBytes(expression);
-                var bitmap = await Task.Run(() => expression.StartsWith(GuiPrefix, StringComparison.Ordinal)
-                    ? LoadGuiBitmap(expression[GuiPrefix.Length..], path) : LoadBitmap(path, capturedBytes), token);
-                if (_disposed || token.IsCancellationRequested || version != _version || !vm.Session.IsCurrent)
-                { bitmap?.Dispose(); return; }
-                _images[expression] = bitmap;
-                _imageIdentities[expression] = vm.PreviewUploadIdentity(expression);
+                if (_guiImages.ContainsKey(reference)) continue;
+                var path = ResolveGuiTexturePath(vm.Session.SourceInstallPath, reference) ?? ResolveGuiTexturePath(vm.Session.RuntimeInstallPath, reference);
+                var bitmap = await Task.Run(() => LoadGuiBitmap(reference, path), token);
+                if (!Current()) { bitmap?.Dispose(); return; }
+                _guiImages[reference] = bitmap;
             }
-            if (_disposed || token.IsCancellationRequested || version != _version || !ReferenceEquals(vm, _vm) || !vm.Session.IsCurrent) return;
-            if (vm.TryCenterNewImages(expression => Size(Get(expression)))) return;
-            if (_disposed || token.IsCancellationRequested || version != _version || !ReferenceEquals(vm, _vm) || !vm.Session.IsCurrent) return;
+            foreach (var request in requests)
+            {
+                var resources = resourcesByDefine[request.Define];
+                var key = resources.Key(request.Expression);
+                if (_images.ContainsKey(key) || !resources.IsCurrent) continue;
+                var resolution = await Task.Run(() => resources.Resolve(request.Expression), token);
+                if (!Current()) return;
+                if (!resources.IsCurrent) continue;
+                var bitmap = await Task.Run(() => LoadBitmap(resolution.ResolvedAbsolutePath, resources.UploadBytes(request.Expression)), token);
+                if (!Current()) { bitmap?.Dispose(); return; }
+                if (!resources.IsCurrent) { bitmap?.Dispose(); continue; }
+                _images[key] = bitmap;
+            }
+            if (!Current()) return;
+            if (vm.TryCenterNewImages((context, expression) => Size(GetForDefine(expression, context)))) return;
+            if (!Current()) return;
             InvalidateVisual(); AssetsLoaded?.Invoke(this, EventArgs.Empty);
-            foreach (var expression in thumbs)
+            foreach (var request in thumbs)
             {
-                if (_thumbnailImages.ContainsKey(expression)) continue;
-                var path = vm.PreviewUploadPath(expression);
-                path ??= await Task.Run(() => WccUnitPreviewPathResolver.ResolveRawImageExpression(vm.Session.SourcePath, WccSourceOrigin.ImportedExternal,
-                    expression, WccAssetReferenceKind.Image, vm.Session.SourceInstallPath).ResolvedAbsolutePath, token);
-                var capturedBytes = vm.PreviewUploadBytes(expression);
-                var thumbnail = await Task.Run(() => LoadThumbnail(path, capturedBytes), token);
-                if (_disposed || token.IsCancellationRequested || version != _version || !vm.Session.IsCurrent) { thumbnail?.Dispose(); return; }
-                _thumbnailImages[expression] = thumbnail; _imageIdentities[expression] = vm.PreviewUploadIdentity(expression);
+                var resources = resourcesByDefine[request.Define];
+                var key = resources.Key(request.Expression);
+                if (_thumbnailImages.ContainsKey(key) || !resources.IsCurrent) continue;
+                var resolution = await Task.Run(() => resources.Resolve(request.Expression), token);
+                if (!Current()) return;
+                if (!resources.IsCurrent) continue;
+                var thumbnail = await Task.Run(() => LoadThumbnail(resolution.ResolvedAbsolutePath, resources.UploadBytes(request.Expression)), token);
+                if (!Current()) { thumbnail?.Dispose(); return; }
+                if (!resources.IsCurrent) { thumbnail?.Dispose(); continue; }
+                _thumbnailImages[key] = thumbnail;
             }
-            if (_disposed || version != _version) return;
+            if (!Current()) return;
             var missing = expressions.Where(e => Get(e) is null).Count();
             var modified = expressions.Any(e => !WccStoryImageCanvas.IsReference(e) && WccImageExpressionParser.TryParse(e)?.HasModifiers == true);
             PreviewDiagnostic = missing > 0 ? $"{missing} image(s) could not be resolved. " : "";
@@ -165,8 +220,16 @@ public sealed class StorySlidePreview : Control, IDisposable
         catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException or ArgumentException)
         { if (!_disposed && version == _version) { PreviewDiagnostic = ex.Message; AssetsLoaded?.Invoke(this, EventArgs.Empty); } }
     }
-    private Bitmap? Get(string? expression) => expression is not null ? _images.GetValueOrDefault(expression) : null;
-    private Bitmap? GetGui(string reference) => Get(GuiPrefix + reference);
+    private static void PruneImages(Dictionary<StoryImageCacheKey, Bitmap?> images, HashSet<StoryImageCacheKey> requested)
+    {
+        foreach (var previous in images.Keys.Where(key => !requested.Contains(key)).ToArray())
+        { images[previous]?.Dispose(); images.Remove(previous); }
+    }
+    private Bitmap? Get(string? expression) => _vm is { } vm ? GetForDefine(expression, vm.PreviewDefine) : null;
+    private Bitmap? GetForDefine(string? expression, string define) => expression is not null &&
+        _resourceSnapshots.TryGetValue(define, out var resources) && resources.IsCurrent
+            ? _images.GetValueOrDefault(resources.Key(expression)) : null;
+    private Bitmap? GetGui(string reference) => _guiImages.GetValueOrDefault(reference);
     private static Bitmap? LoadGuiBitmap(string reference, string? fallbackPath)
     {
         try
@@ -336,6 +399,8 @@ public sealed class StorySlidePreview : Control, IDisposable
         if (_disposed) return; _disposed = true; _loading?.Cancel(); _loading?.Dispose();
         if (_vm is not null) _vm.DraftChanged -= Changed;
         foreach (var bitmap in _images.Values) bitmap?.Dispose(); _images.Clear();
-        foreach (var bitmap in _thumbnailImages.Values) bitmap?.Dispose(); _thumbnailImages.Clear(); _imageIdentities.Clear();
+        foreach (var bitmap in _thumbnailImages.Values) bitmap?.Dispose(); _thumbnailImages.Clear();
+        foreach (var bitmap in _guiImages.Values) bitmap?.Dispose(); _guiImages.Clear();
+        _resourceSnapshots = new Dictionary<string, StoryImagePreviewResources>();
     }
 }

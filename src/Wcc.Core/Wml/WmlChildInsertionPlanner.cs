@@ -56,6 +56,6 @@ public static class WmlChildInsertionPlanner
             }
         }
 
-        return parentBlock.ClosingTagLineIndex;
+        return parentBlock.GetClosingLineInsertionIndex();
     }
 }

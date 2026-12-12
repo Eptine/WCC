@@ -198,7 +198,7 @@ public partial class CampaignWindowViewModel
             var edit = WccCampaignPackageEdit.ForDependencies(WccCampaignDependencyAuthoringPlanner.Plan(baseline, desired), pins);
             var next = new DependencyBatch(baseline, Array.AsReadOnly(desired.ToArray()), Array.AsReadOnly(pins.ToArray()));
             var changes = DependencyPendingChanges(next);
-            _campaignFieldSession.Invalidate(); CollectedSaveAuthorityChanging?.Invoke();
+            _campaignSaveCoordinator.InvalidateSession(); CollectedSaveAuthorityChanging?.Invoke();
             if (!CanModifyCampaignDependencies || version != _campaignPackageDraftVersion) return false;
             if (changes.Count == 0)
             {

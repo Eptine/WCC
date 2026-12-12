@@ -20,7 +20,15 @@ public static class WmlSingleBlockValidator
             : block;
     }
 
-    public static WmlSingleBlockValidationResult Validate(string rawWml, string tagName)
+    public static WmlSingleBlockValidationResult Validate(string rawWml, string tagName) =>
+        ValidateBlock(rawWml, tagName, structured: false);
+
+    // A range-based edit has its own physical source bounds. Its validation-only
+    // projection can represent nested closers that share one source line.
+    internal static WmlSingleBlockValidationResult ValidateStructuredBlock(string rawWml, string tagName) =>
+        ValidateBlock(rawWml, tagName, structured: true);
+
+    private static WmlSingleBlockValidationResult ValidateBlock(string rawWml, string tagName, bool structured)
     {
         if (string.IsNullOrWhiteSpace(rawWml))
             return new WmlSingleBlockValidationResult(false, $"[{tagName}] WML cannot be empty.");
@@ -35,14 +43,15 @@ public static class WmlSingleBlockValidator
         var last = Array.FindLastIndex(lines, line => !string.IsNullOrWhiteSpace(line));
         if (first < 0 ||
             !string.Equals(structuralLines[first].Trim(), $"[{tagName}]", StringComparison.OrdinalIgnoreCase) ||
-            !string.Equals(structuralLines[last].Trim(), $"[/{tagName}]", StringComparison.OrdinalIgnoreCase))
+            (!structured && !string.Equals(structuralLines[last].Trim(), $"[/{tagName}]", StringComparison.OrdinalIgnoreCase)))
         {
             return new WmlSingleBlockValidationResult(
                 false,
                 $"The editor must contain exactly one complete [{tagName}]...[/{tagName}] block.");
         }
 
-        if ((ValidateDirectives(structure.Directives) ?? ValidateTagBalance(structuralLines)) is { } structureProblem)
+        if ((ValidateDirectives(structure.Directives) ??
+             ValidateTagBalance(structuralLines, structured, lines)) is { } structureProblem)
             return new(false, structureProblem);
         var tree = WmlProjectionTreeParser.Parse(structure.MaskedText);
         if (tree.Roots.Count != 1 ||
@@ -57,11 +66,7 @@ public static class WmlSingleBlockValidator
 
         foreach (var node in tree.Roots[0].DescendantsAndSelf())
         {
-            var closingLine = structuralLines[Math.Clamp(node.EndLineExclusive - 1, 0, structuralLines.Length - 1)].Trim();
-            if (!string.Equals(
-                    closingLine,
-                    $"[/{node.TagName}]",
-                    StringComparison.OrdinalIgnoreCase))
+            if (!node.HasClosingTag || (!structured && !node.HasStandaloneClosingLine))
             {
                 return new WmlSingleBlockValidationResult(
                     false,
@@ -74,8 +79,31 @@ public static class WmlSingleBlockValidator
 
     /// <summary>Literal source balance only; does not expand macros or validate game semantics.</summary>
     public static WmlSingleBlockValidationResult ValidateSourceStructure(string rawWml)
+        => ValidateSourceStructure(WmlAuthoredStructureScanner.Scan(rawWml));
+
+    // A replacement for one physical block must keep its literal tag partners even when
+    // an individual conditional arm is inactive. Definition bodies and invocation arguments
+    // do not own tags in that block.
+    internal static string? FindUnclosedConditionalTag(string rawWml)
     {
         var structure = WmlAuthoredStructureScanner.Scan(rawWml);
+        if (!structure.Directives.Any(directive => directive.DefinitionDepth == 0 &&
+            WmlAuthoredStructureScanner.IsConditionalStart(directive.Name))) return null;
+        var text = structure.MaskedText.ToCharArray();
+        foreach (var directive in structure.Directives.Where(directive => directive.DefinitionDepth == 0 &&
+                     (WmlAuthoredStructureScanner.IsConditionalStart(directive.Name) || directive.Name is "else" or "endif")))
+        {
+            var line = structure.Lines[directive.Line];
+            rawWml.AsSpan(line.StartOffset, line.ContentEndOffset - line.StartOffset).CopyTo(text.AsSpan(line.StartOffset));
+        }
+        var unpaired = WmlEditorAnalysis.Build(new string(text)).TagOccurrences.FirstOrDefault(tag =>
+            tag.IsComplete && !tag.IsComputedName && tag.MatchingTagIndex is null);
+        return unpaired is null ? null : "The literal [" + (unpaired.IsClosing ? "/" : "") + unpaired.Name +
+            "] tag has no matching partner in the same conditional branch of the edited block.";
+    }
+
+    internal static WmlSingleBlockValidationResult ValidateSourceStructure(WmlAuthoredStructure structure)
+    {
         var problem = structure.Problem ?? ValidateDirectives(structure.Directives) ??
             ValidateTagBalance(structure.MaskedText.Replace("\r\n", "\n", StringComparison.Ordinal)
                 .Replace('\r', '\n').Split('\n'), allowCompactClosingSequences: true);
@@ -107,39 +135,23 @@ public static class WmlSingleBlockValidator
         return conditionals.Count == 0 ? null : "A preprocessor conditional is missing its #endif.";
     }
 
-    private static string? ValidateTagBalance(IReadOnlyList<string> lines, bool allowCompactClosingSequences = false)
+    private static string? ValidateTagBalance(IReadOnlyList<string> lines, bool allowCompactClosingSequences = false,
+        IReadOnlyList<string>? originalLines = null)
     {
         var tags = new Stack<string>();
-        foreach (var sourceLine in lines)
+        for (var index = 0; index < lines.Count; index++)
         {
-            var line = sourceLine.Trim();
+            var line = lines[index].Trim();
             if (!line.StartsWith('[') || !line.EndsWith(']')) continue;
-            if (allowCompactClosingSequences && line.StartsWith("[/", StringComparison.Ordinal)
-                && line.IndexOf(']') < line.Length - 1)
+            if (WmlProjectionTreeParser.IsCompactClosingLine(line))
             {
-                // Authored sources may close nested nonempty tags on one line.
-                // Reuse the shared header reader over already masked source; each
-                // closer must match the real stack, with no intervening WML text.
-                // The stricter RAW single-block editor retains its projection and
-                // standalone closing-line requirements above.
-                var closers = WmlEditorAnalysis.ReadMaskedTagOccurrences(line, line.Length,
-                    default, static () => { });
-                if (closers is { Count: > 1 } && closers.All(tag => tag.IsClosing))
-                {
-                    var cursor = 0;
-                    foreach (var closer in closers)
-                    {
-                        if (!closer.IsComplete || closer.IsComputedName || closer.Name.Length == 0
-                            || !line.AsSpan(cursor, closer.StartOffset - cursor).Trim().IsEmpty)
-                            return "A compact WML closing sequence contains malformed tags or surrounding code.";
-                        if (tags.Count == 0 || !tags.Pop().Equals(closer.Name, StringComparison.OrdinalIgnoreCase))
-                            return $"The closing [/{closer.Name}] tag does not match an open literal tag.";
-                        cursor = closer.StartOffset + closer.Length;
-                    }
-                    if (!line.AsSpan(cursor).Trim().IsEmpty)
-                        return "A compact WML closing sequence contains surrounding code.";
-                    continue;
-                }
+                var code = originalLines is null ? line : WmlInlineCommentSplitter.Split(originalLines[index]).Value;
+                var closers = allowCompactClosingSequences ? WmlProjectionTreeParser.ReadCompactClosingTags(code) : null;
+                if (closers is null) return "A compact WML closing sequence contains unexpected tags or surrounding code.";
+                foreach (var closer in closers)
+                    if (tags.Count == 0 || !tags.Pop().Equals(closer.Name, StringComparison.OrdinalIgnoreCase))
+                        return $"The closing [/{closer.Name}] tag does not match an open literal tag.";
+                continue;
             }
             if (line.Contains("][", StringComparison.Ordinal))
             {

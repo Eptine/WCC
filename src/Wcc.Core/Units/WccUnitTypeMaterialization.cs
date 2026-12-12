@@ -70,6 +70,7 @@ public sealed class WccContentMaterializationPlan
 
 public sealed class WccUnitTypeMaterializationPlan
 {
+    internal WccTransferResourceReads? ResourceReads { get; init; }
     internal WccUnitTypeMaterializationPlan(WccUnitTypeAuthoredCopySource source, WccStaticSourceCaptureResult capture,
         IEnumerable<WccContentHelperReceipt> helpers, IEnumerable<WccContentResourceTransferReceipt> resources,
         IEnumerable<WccContentDependencyIssue> issues, WccContentDependencyPlan? dependencies = null,
@@ -165,6 +166,7 @@ public static partial class WccUnitTypeMaterializationPlanner
         WccStaticSourceCaptureResult managedCapture, WmlEvaluationContext context,
         WccUnitTypeCoreCampaignHelperCapture? externalHelpers, CancellationToken cancellationToken)
     {
+        using var reads = new WccTransferResourceReads();
         ArgumentNullException.ThrowIfNull(source); ArgumentNullException.ThrowIfNull(managedCapture); ArgumentNullException.ThrowIfNull(context);
         var issues = new List<WccContentDependencyIssue>(); var helpers = new List<WccContentHelperReceipt>();
         var transfers = new List<WccContentResourceTransferReceipt>(); var registries = new List<WccContentRegistryReceipt>();
@@ -366,7 +368,8 @@ public static partial class WccUnitTypeMaterializationPlanner
         draft = new(source, managedCapture, helpers, transfers, issues, registries: registries, coreCampaignHelpers: external);
         preview = BuildCandidate(draft, null, null, preview.Source.Path);
         var dependencies = WccUnitTypeDependencyPlanner.ProbeMaterialization(source, managedCapture, context, preview, cancellationToken);
-        return new(source, managedCapture, helpers, transfers, issues.Concat(dependencies.Issues), dependencies, registries, external);
+        return new(source, managedCapture, helpers, transfers, issues.Concat(dependencies.Issues), dependencies, registries, external)
+            { ResourceReads = reads };
     }
 
     public static void ValidateSpec(WccUnitTypeCreationSpec spec)
@@ -499,7 +502,8 @@ public static partial class WccUnitTypeMaterializationPlanner
     {
         ArgumentNullException.ThrowIfNull(plan);
         if (WccUnitTypeAuthoredCopyPlanner.VerifySourceFreshness(plan.OriginalSource) is { } error) return error;
-        if (!plan.OriginalSource.IsCore && WccStaticSourceCapture.VerifyCapturedRootInventory(plan.Capture, plan.OriginalSource.RevisionId) is { } inventoryError)
+        if (WccStaticSourceCapture.VerifyCapturedMacroClosure(plan.Capture, plan.ResourceReads,
+                plan.OriginalSource.IsCore ? [] : [plan.OriginalSource.RevisionId]) is { } inventoryError)
             return "The captured Library helper/resource inventory changed: " + inventoryError;
         if (VerifyCoreCampaignHelpers(plan) is { } externalError) return externalError;
         foreach (var helper in plan.Helpers.DistinctBy(item => item.Source.Path))

@@ -20,6 +20,17 @@ public sealed class WccFieldImagePreviewVm : ViewModelBase, IDisposable
     internal object? RequestIdentity { get; private set; }
     internal ImageEditorFieldContext? EditorContext { get; set; }
     internal Task LoadingTask { get; private set; } = Task.CompletedTask;
+    internal string? BitmapHash { get; private set; }
+    internal sealed record Raster(Bitmap Bitmap, string ContentHash);
+
+    internal Raster? TakeRaster()
+    {
+        if (_bitmap is null || BitmapHash is null) return null;
+        var raster = new Raster(_bitmap, BitmapHash);
+        _bitmap = null;
+        BitmapHash = null;
+        return raster;
+    }
 
     public Bitmap? Bitmap => _bitmap;
     public bool HasBitmap => Bitmap is not null;
@@ -32,7 +43,7 @@ public sealed class WccFieldImagePreviewVm : ViewModelBase, IDisposable
     public bool IsLoading => _isLoading;
     public string SourceLabel => IsInherited ? "Unit type preview" : "Local preview";
 
-    internal (long Version, CancellationToken Token, TaskCompletionSource Completion) Begin(object identity)
+    internal (long Version, CancellationToken Token, TaskCompletionSource Completion) Begin(object identity, Raster? placeholder = null)
     {
         Cancel();
         RequestIdentity = identity;
@@ -42,19 +53,20 @@ public sealed class WccFieldImagePreviewVm : ViewModelBase, IDisposable
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         LoadingTask = completion.Task;
         _bitmap?.Dispose();
-        _bitmap = null;
+        _bitmap = placeholder?.Bitmap;
+        BitmapHash = placeholder?.ContentHash;
         _resolvedPath = null;
         _expression = null;
         _inheritedValue = null;
         _isInherited = false;
         _isLoading = true;
-        _status = "Loading image preview…";
+        _status = placeholder is null ? "Loading image preview…" : "Updating the leader preview for this context…";
         RaiseChanged();
         return (version, token, completion);
     }
 
     internal bool Publish(long version, Bitmap? bitmap, string? path, string? expression,
-        string status, bool inherited, string? inheritedValue = null)
+        string status, bool inherited, string? inheritedValue = null, string? bitmapHash = null)
     {
         if (version != _version || _cancellation?.IsCancellationRequested != false)
         {
@@ -62,7 +74,9 @@ public sealed class WccFieldImagePreviewVm : ViewModelBase, IDisposable
             return false;
         }
         var previous = _bitmap;
+        if (bitmap is null && bitmapHash is not null && bitmapHash == BitmapHash) bitmap = previous;
         _bitmap = bitmap;
+        BitmapHash = bitmapHash;
         _resolvedPath = path;
         _expression = expression;
         _inheritedValue = inheritedValue;
@@ -90,6 +104,7 @@ public sealed class WccFieldImagePreviewVm : ViewModelBase, IDisposable
         Cancel();
         _bitmap?.Dispose();
         _bitmap = null;
+        BitmapHash = null;
         _resolvedPath = null;
         _expression = null;
         _inheritedValue = null;

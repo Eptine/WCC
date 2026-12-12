@@ -8,10 +8,10 @@ namespace Wcc.Core.Scenarios;
 
 internal static partial class WccScenarioFieldStaticReviewer
 {
-    private static void ValidateUnitInstanceBinding(WccScenarioUnitInstanceEdit edit,
+    private static WccScenarioFieldSourcePatch ValidateUnitInstanceBinding(WccScenarioUnitInstanceEdit edit,
         WccScenarioFieldEditSessionState state,
         WmlStaticScalarOwner scenario, WmlStaticScalarOwner side, WmlStaticScalarProjection projection,
-        WccStaticSourceCaptureResult capture)
+        WccStaticSourceCaptureResult capture, WccScenarioUnitInstanceSnapshot? fresh = null)
     {
         var snapshot = edit.Snapshot;
         if (state.ReviewScope != WccScenarioFieldReviewScope.Scenario || state.Plan is null || snapshot.Plan is null ||
@@ -20,11 +20,11 @@ internal static partial class WccScenarioFieldStaticReviewer
             !PathComparer.Equals(state.Plan.CampaignMainSourcePath, snapshot.Plan.CampaignMainSourcePath) ||
             !state.Plan.Contexts.Select(context => context.SemanticKey).SequenceEqual(snapshot.Plan.Contexts.Select(context => context.SemanticKey)))
             throw new InvalidOperationException("Initial unit placement no longer belongs to the exact side publication and declared contexts.");
-        var currentPresets = WccCampaignLocalPresetCatalog.Build(capture, state.Plan).Entries;
-        var fresh = WccScenarioUnitInstancePlanner.Read(state.Source, side, state.Plan, projection, currentPresets);
+        fresh ??= WccScenarioUnitInstancePlanner.Read(state.Source, side, state.Plan, projection,
+            WccCampaignLocalPresetCatalog.Build(capture, state.Plan).Entries);
         if (!WccScenarioUnitInstancePlanner.SameLayout(snapshot, fresh))
             throw new InvalidOperationException("The initial unit source or exact side layout changed; reopen placement.");
-        _ = WccScenarioUnitInstancePlanner.PlanPatch(edit);
+        return WccScenarioUnitInstancePlanner.PlanPatch(edit);
     }
 
     private static void ValidateProjectUnitInstances(WccProjectComposedFile file, PairedEvaluation baseline, PairedEvaluation proposed,
@@ -33,8 +33,13 @@ internal static partial class WccScenarioFieldStaticReviewer
     {
         if (file.Request.UnitInstances.Count == 0) return;
         if (context.CampaignDefine is null) return;
-        foreach (var edit in file.Request.UnitInstances)
+        var regions = file.Regions.Where(region => region.UnitInstance is not null).ToArray();
+        if (regions.Length != file.Request.UnitInstances.Count)
+            throw new InvalidOperationException("Each initial unit edit needs its own composed source range.");
+        var unitTypes = new List<(string Type, string? GenderToCheck)>();
+        foreach (var region in regions)
         {
+            var edit = region.UnitInstance!;
             var snapshot = edit.Snapshot;
             var oldSide = before.DirectChildren.SingleOrDefault(snapshot.SameOwner)
                 ?? throw new InvalidOperationException("Initial unit placement has no exact side in a declared difficulty.");
@@ -44,7 +49,6 @@ internal static partial class WccScenarioFieldStaticReviewer
             var key = OwnerKey(oldSide, change) ?? throw new InvalidOperationException("Initial unit placement loses its parent side identity.");
             var newSide = after.DirectChildren.SingleOrDefault(side => OwnerKey(side, null) == key)
                 ?? throw new InvalidOperationException("Initial unit placement has no unique candidate side.");
-            var region = file.Regions.Single(region => region.Kind == "UnitInstance" && ReferenceEquals(region.UnitInstance, edit));
             var expectedPatch = WccScenarioUnitInstancePlanner.PlanPatch(edit);
             if (region.Before.StartOffset != expectedPatch.Start || region.Before.Length != expectedPatch.Length || region.After.Text != expectedPatch.ReplacementText)
                 throw new InvalidOperationException("The initial unit region differs from its exact immutable source recipe.");
@@ -68,8 +72,8 @@ internal static partial class WccScenarioFieldStaticReviewer
             if (!evaluated.IsComplete || desired.Diagnostics.Count != 0 || roots.Length != 1 || roots[0].TagName != "unit")
                 throw new InvalidOperationException("The initial unit literal recipe cannot be independently verified.");
             ValidateUnitTree(newUnits[0], roots[0], region.After, edit.Spec!.Preset, change);
-            // Values equal to the captured preset default emit no local assignment;
-            // their candidate value follows the shared replacement, as RenderUnit does.
+            // For inherited fields, ValidateUnitTree checks the proposed preset body
+            // together with any retained explicit assignment in its actual source order.
             foreach (var pair in edit.Spec!.Values.Where(pair => edit.Spec.Preset?.Payload?.Values.GetValueOrDefault(pair.Key) != pair.Value))
             {
                 WccScenarioFieldValueCodec.TryGetDefinition("leader", pair.Key, out var definition);
@@ -77,30 +81,37 @@ internal static partial class WccScenarioFieldStaticReviewer
                     throw new InvalidOperationException("The initial unit field differs from its requested literal: " + pair.Key);
             }
             ValidateMapPlacement(after, edit.Spec);
+            var type = WccScenarioFieldValueCodec.DecodeLiteral(newUnits[0].GetKnownValue("type"));
+            var gender = newUnits[0].GetKnownValue("gender") is { } value ? WccScenarioFieldValueCodec.DecodeLiteral(value) : null;
+            var retainsGender = edit.Entry is { } existing && existing.Values.GetValueOrDefault("type") == type &&
+                existing.Values.GetValueOrDefault("gender") == gender && existing.DifficultyDefine == edit.Spec.DifficultyDefine;
+            unitTypes.Add((type, retainsGender ? null : gender));
         }
-        ValidateInitialUnitIds(after);
-        var requestedTypes = file.Request.UnitInstances.Where(edit => edit.Spec is not null &&
-            (edit.Spec.DifficultyDefine is null || edit.Spec.DifficultyDefine == context.DifficultyDefine)).Select(edit => ProposedUnitValue(edit.Spec!, "type", change)!).Distinct(StringComparer.Ordinal).ToArray();
-        if (requestedTypes.Length != 0)
-            ValidateUnitInstanceTypes(file, requestedTypes, context, change, capture, environment, proposed.CancellationToken);
+        // A bounded invocation has no emitted units. Check the IDs of the actual
+        // projected units and leaders, including those in the other declared sides.
+        ValidateInitialUnitIds(InitialUnitOwners(after));
+        if (unitTypes.Count != 0)
+        {
+            using var registryTiming = proposed.Diagnostics?.Measure(WccSourceSavePhase.UnitRegistryValidation);
+            ValidateRequestedUnitTypes(unitTypes, context, change, capture, environment, proposed.CancellationToken,
+                file.Request.UnitInstances[0].Snapshot.Plan!, proposed.Diagnostics, proposed.Projection.HasOnlyLocalInvocationFailures);
+        }
 
         static void ValidateFootprint(PairedEvaluation view, WmlStaticSourceRange range, IReadOnlyList<WmlStaticScalarOwner> units)
         {
             var spans = view.GetProjectRegionSpans(range);
-            var mask = WmlAuthoredStructureScanner.Scan(view.Evaluation.Text).MaskedText;
-            bool Inside(int offset) => spans.Any(span => offset >= span.Start && offset < span.End);
+            var unitSpans = new List<(int Start, int End)>();
             foreach (var unit in units)
             {
                 if (!IsProjectLiteralOpening(unit, range) || unit.IsAmended || unit.HasUnresolvedContributions || unit.ClosingOrigin is not { } close ||
                     !InsideProposedScalar(close, range) || unit.OpeningOutputOffset is not { } start || unit.ClosingOutputOffset is not { } end)
                     throw new InvalidOperationException("An initial unit has no complete exact local subtree.");
-                for (var offset = start; offset < end + close.Length; offset++)
-                    if (!Inside(offset) && !char.IsWhiteSpace(mask[offset])) throw new InvalidOperationException("An initial unit consumes output outside its approved source region.");
+                unitSpans.Add((start, end + close.Length));
             }
-            foreach (var span in spans)
-                for (var offset = span.Start; offset < span.End; offset++)
-                    if (!char.IsWhiteSpace(mask[offset]) && !units.Any(unit => offset >= unit.OpeningOutputOffset!.Value && offset < unit.ClosingOutputOffset!.Value + unit.ClosingOrigin!.Length))
-                        throw new InvalidOperationException("An initial unit recipe emits another side field or unrelated subtree.");
+            if (HasUncoveredWml(view, unitSpans, spans))
+                throw new InvalidOperationException("An initial unit consumes output outside its approved source region.");
+            if (HasUncoveredWml(view, spans, unitSpans))
+                throw new InvalidOperationException("An initial unit recipe emits another side field or unrelated subtree.");
         }
     }
 
@@ -150,17 +161,37 @@ internal static partial class WccScenarioFieldStaticReviewer
             throw new InvalidOperationException("Choose one playable numeric map hex in every difficulty where this initial unit is present.");
     }
 
-    private static void ValidateInitialUnitIds(WmlStaticScalarOwner scenario)
+    private static IEnumerable<WmlStaticScalarOwner> InitialUnitOwners(WmlStaticScalarOwner scenario,
+        Func<WmlStaticScalarOwner, string?>? noLeader = null, IReadOnlySet<string>? requestedIds = null)
+    {
+        foreach (var child in scenario.DirectChildren)
+        {
+            if (child.TagName == "unit") yield return child;
+            if (child.TagName != "side") continue;
+            if (requestedIds is null || requestedIds.Contains(WccScenarioFieldValueCodec.DecodeLiteral(child.GetKnownValue("id"))))
+            {
+                var type = WccScenarioFieldValueCodec.DecodeLiteral(child.GetKnownValue("type"));
+                // A side with a literal ID and an uncertain type can still
+                // conflict with a requested unit ID as a possible inline leader.
+                if (type is not ("" or "null") || child.HasUnresolvedDirectContents &&
+                    child.GetKnownValue("id") is not null && child.ResolveField("type").State == WmlStaticScalarResolutionState.Unresolved)
+                {
+                    var suppressed = noLeader is null ? WccScenarioFieldValueCodec.DecodeLiteral(child.GetKnownValue("no_leader")) : noLeader(child);
+                    if (suppressed is not ("yes" or "true")) yield return child;
+                }
+            }
+            foreach (var unit in child.DirectChildren.Where(owner => owner.TagName is "leader" or "unit")) yield return unit;
+        }
+    }
+
+    private static void ValidateInitialUnitIds(IEnumerable<WmlStaticScalarOwner> units)
     {
         var ids = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var side in scenario.DirectChildren.Where(side => side.TagName == "side"))
-        foreach (var unit in new[] { side }.Where(owner => owner.GetKnownValue("type") is { } type &&
-                     WccScenarioFieldValueCodec.DecodeLiteral(type) is not ("" or "null") &&
-                     WccScenarioFieldValueCodec.DecodeLiteral(owner.GetKnownValue("no_leader")) is not ("yes" or "true"))
-                 .Concat(side.DirectChildren.Where(child => child.TagName is "leader" or "unit")))
+        foreach (var unit in units)
         {
             var identity = unit.ResolveField("id");
-            if (identity.State == WmlStaticScalarResolutionState.ProvenAbsent) continue;
+            if (identity.State == WmlStaticScalarResolutionState.ProvenAbsent ||
+                identity.State == WmlStaticScalarResolutionState.Unresolved && unit.HasUnresolvedDirectContents) continue;
             if (identity.State != WmlStaticScalarResolutionState.Known || identity.ValueText is null || !WccScenarioFieldValueCodec.IsSupportedLiteralWml(identity.ValueText))
                 throw new InvalidOperationException("Unique initial unit and leader IDs need complete literal identity context.");
             var id = WccScenarioFieldValueCodec.DecodeLiteral(identity.ValueText);
@@ -168,31 +199,39 @@ internal static partial class WccScenarioFieldStaticReviewer
         }
     }
 
-    private static void ValidateUnitInstanceTypes(WccProjectComposedFile file, IReadOnlyList<string> requested,
-        WmlEvaluationContext context, WccScenarioFieldSourceChange change, WccStaticSourceCaptureResult capture, WmlStaticSingleplayerEnvironment environment, CancellationToken cancellationToken)
-    {
-        var plan = file.Request.UnitInstances[0].Snapshot.Plan!;
-        var unitRequests = file.Request.UnitInstances.Where(edit => edit.Spec is not null)
-            .Select(edit => (Spec: edit.Spec!, Entry: edit.Entry)).ToArray();
-        ValidateRequestedUnitTypes(requested, context, change, capture, environment, cancellationToken, plan, unitRequests);
-    }
-
-    private static void ValidateRequestedUnitTypes(IReadOnlyList<string> requested, WmlEvaluationContext context,
+    private static void ValidateRequestedUnitTypes(IReadOnlyList<(string Type, string? GenderToCheck)> units, WmlEvaluationContext context,
         WccScenarioFieldSourceChange change, WccStaticSourceCaptureResult capture,
-        WmlStaticSingleplayerEnvironment environment, CancellationToken cancellationToken, WmlCampaignEvaluationPlan plan,
-        (WccScenarioUnitInstanceSpec Spec, WccScenarioUnitInstanceEntry? Entry)[] unitRequests)
+        WmlStaticSingleplayerEnvironment environment, CancellationToken cancellationToken, WmlCampaignEvaluationPlan plan, WccSourceSaveDiagnosticCollector? diagnostics,
+        bool requiresFullRegistryProjection = false)
     {
         if (!capture.HasCompleteCoreUnitPrelude) throw new InvalidOperationException("Initial unit placement needs the exact captured Core unit registry.");
 
         var undefined = plan.Difficulties.Select(row => row.Define).Concat(["EDITOR", "MULTIPLAYER"])
             .Where(symbol => !context.DefinedSymbols.Contains(symbol)).Distinct(StringComparer.Ordinal).ToArray();
-        var registered = new WmlStaticEvaluator().Evaluate(new(change.Substitute(capture.EntrySource!), context,
+        var request = new WmlStaticEvaluationRequest(change.Substitute(capture.EntrySource!), context,
             new[] { environment.DefinitionsSource }.Concat(capture.PreludeSources).Concat(capture.CoreUnitPreludeSources).Select(change.Substitute).ToArray(),
             undefined, true, new CandidateResolver(capture.IncludeResolver, change),
-            WmlStaticEvaluationLimits.Campaign), cancellationToken);
-        var projection = WmlStaticScalarProjection.Create(registered, cancellationToken);
-        var inventory = WmlUnitReferenceProjection.Create(registered, projection, cancellationToken);
-        if (!inventory.HasCompleteDeclaredInventory) throw new InvalidOperationException("The captured Core, campaign and declared dependency type registration inventory is incomplete.");
+            WmlStaticEvaluationLimits.Campaign);
+        WmlStaticEvaluationResult? registered = null;
+        WmlStaticScalarProjection? projection = null;
+        WmlUnitReferenceProjection? inventory = null;
+        IReadOnlyList<(string Id, WmlStaticSourceRange? Opening)>? declarations;
+        if (requiresFullRegistryProjection || units.Any(unit => unit.GenderToCheck is not null))
+        {
+            // Effective gender can come from an inherited [base_unit] or a variant subtree.
+            diagnostics?.Add(WccSourceSaveCount.EffectiveUnitRegistryChecks);
+            registered = new WmlStaticEvaluator().Evaluate(request, cancellationToken);
+            projection = WmlStaticScalarProjection.Create(registered, cancellationToken);
+            inventory = WmlUnitReferenceProjection.Create(registered, projection, cancellationToken);
+            declarations = inventory.HasCompleteDeclaredInventory
+                ? inventory.Declarations.Select(type => (type.Id, type.Owner.OpeningOrigin)).ToArray() : null;
+        }
+        else
+        {
+            diagnostics?.Add(WccSourceSaveCount.ScopedUnitRegistryChecks);
+            declarations = new WmlStaticEvaluator().ReadRegisteredUnitOrigins(request, cancellationToken);
+        }
+        if (declarations is null) throw new InvalidOperationException("The captured Core, campaign and declared dependency type registration inventory is incomplete.");
         var core = capture.IncludeResolver.Resolve("core/units.cfg", capture.EntrySource!).Sources;
         if (core.Count != 1) throw new InvalidOperationException("The captured Core type root is ambiguous.");
         // The capture contains only the selected revision and its declared
@@ -200,33 +239,28 @@ internal static partial class WccScenarioFieldStaticReviewer
         // unrelated installed or indexed add-ons cannot contribute candidates.
         var captured = capture.Sources.Concat(capture.PreludeSources).Concat(capture.CoreUnitPreludeSources)
             .DistinctBy(source => (source.Path, source.ContentHash)).ToArray();
-        foreach (var id in requested)
+        foreach (var group in units.GroupBy(unit => unit.Type, StringComparer.Ordinal))
         {
-            var matches = inventory.Declarations.Where(type => type.Id == id).ToArray();
-            if (matches.Length != 1 || matches[0].Owner.OpeningOrigin is not { } opening ||
-                !opening.Source.IsAuthored || captured.Count(source => PathComparer.Equals(source.Path, opening.Source.Path)
-                                                                       && source.ContentHash == opening.Source.ContentHash && source.Text == opening.Source.Text && source.IsAuthored) != 1)
+            var id = group.Key;
+            var matches = declarations.Where(type => type.Id == id).Take(2).ToArray();
+            if (matches.Length != 1 || matches[0].Opening is not { } opening ||
+                captured.Count(source => change.MatchesCapturedSource(source, opening.Source)) != 1)
                 throw new InvalidOperationException("Unit type '" + id + "' needs one uniquely registered captured Core, campaign or declared dependency definition in this difficulty.");
             IReadOnlyList<string>? availableGenders = null;
             var gendersResolved = false;
-            foreach (var edit in unitRequests.Where(edit => edit.Spec is { } spec && ProposedUnitValue(spec, "type", change) == id &&
-                                                            (spec.DifficultyDefine is null || spec.DifficultyDefine == context.DifficultyDefine)))
+            foreach (var gender in group.Select(unit => unit.GenderToCheck).OfType<string>().Distinct(StringComparer.Ordinal))
             {
-                var spec = edit.Spec!;
-                var gender = ProposedUnitValue(spec, "gender", change);
-                // Unrelated edits preserve imported literal data. A newly chosen
-                // gender, type or broader scope needs a fresh all-context proof.
-                if (gender is null || edit.Entry is { } entry && entry.Values.GetValueOrDefault("gender") == gender &&
-                    entry.Values.GetValueOrDefault("type") == id && entry.DifficultyDefine == spec.DifficultyDefine) continue;
                 if (!gendersResolved)
                 {
-                    availableGenders = WccUnitTypeGenderOptions.Read(WccUnitTypeEffectiveDisplay.Create(registered, projection, matches[0].Owner, inventory, cancellationToken));
+                    var declaration = inventory!.Declarations.Single(type => type.Id == id);
+                    availableGenders = WccUnitTypeGenderOptions.Read(WccUnitTypeEffectiveDisplay.Create(registered!, projection!, declaration.Owner, inventory, cancellationToken));
                     gendersResolved = true;
                 }
                 if (availableGenders is null || !availableGenders.Contains(gender, StringComparer.Ordinal))
                     throw new InvalidOperationException("Gender '" + gender + "' is not available for unit type '" + id + "' in " + context.DisplayName + ".");
             }
         }
+
     }
 
     private static string? ProposedUnitValue(WccScenarioUnitInstanceSpec spec, string key, WccScenarioFieldSourceChange change)

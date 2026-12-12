@@ -1,4 +1,7 @@
+using System;
 using System.IO;
+using System.Linq;
+using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
@@ -7,6 +10,9 @@ using Wcc.App.ViewModels;
 using Avalonia.Input;
 using Wcc.App.Views;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
+using Wcc.App.ViewModels.Wcc;
+using Wcc.Core.Units;
 
 namespace Wcc.App.Views.Controls;
 
@@ -32,6 +38,11 @@ public partial class UnitEditorView : UserControl
     public UnitEditorView()
     {
         InitializeComponent();
+        InitializePresetPanelVisibility();
+        DataContextChanged += (_, _) =>
+        {
+            if (DataContext is MainWindowViewModel model) model.EnableUnitConditions();
+        };
     }
 
     private async void OpenClicked(object? sender, RoutedEventArgs e)
@@ -95,20 +106,13 @@ public partial class UnitEditorView : UserControl
 
         if (file is null) return;
 
-        await File.WriteAllTextAsync(file.Path.LocalPath, patched);
+        if (top.DataContext is AppShellViewModel shell && shell.IsOpenCampaignPath(file.Path.LocalPath))
+        {
+            if (await shell.WriteOpenCampaignExportAsync(file.Path.LocalPath, patched) is { } problem)
+            { vm.Status = problem; return; }
+        }
+        else await File.WriteAllTextAsync(file.Path.LocalPath, patched);
         vm.Status = "Saved patched file.";
-    }
-
-    private void AddAbilityClicked(object? sender, RoutedEventArgs e)
-    {
-        if (DataContext is MainWindowViewModel vm)
-            vm.AddAbilityMacro();
-    }
-
-    private void RemoveAbilityClicked(object? sender, RoutedEventArgs e)
-    {
-        if (DataContext is MainWindowViewModel vm)
-            vm.RemoveSelectedAbilityMacro();
     }
 
     private void RemoveAbilityApplicationClicked(object? sender, RoutedEventArgs e)
@@ -123,29 +127,12 @@ public partial class UnitEditorView : UserControl
             vm.RemoveSelectedAbilityRegistryId();
     }
 
-    private void AddAttackSpecialClicked(object? sender, RoutedEventArgs e)
-    {
-        if (DataContext is MainWindowViewModel vm)
-            vm.AddAttackSpecialMacro();
-    }
-
-    private void RemoveAttackSpecialClicked(object? sender, RoutedEventArgs e)
-    {
-        if (DataContext is MainWindowViewModel vm)
-            vm.RemoveSelectedAttackSpecialMacro();
-    }
-
     private void RemoveAttackSpecialApplicationClicked(object? sender, RoutedEventArgs e)
     {
         if (DataContext is MainWindowViewModel vm)
             vm.RemoveSelectedAttackSpecialApplication();
     }
 
-    private void RemoveAttackSpecialRegistryIdClicked(object? sender, RoutedEventArgs e)
-    {
-        if (DataContext is MainWindowViewModel vm)
-            vm.RemoveSelectedAttackSpecialRegistryId();
-    }
     private void UnitFieldRawPointerEntered(object? sender, PointerEventArgs e)
     {
         if (DataContext is not MainWindowViewModel vm)
@@ -154,7 +141,7 @@ public partial class UnitEditorView : UserControl
         if (sender is not Button button || button.Tag is not string key)
             return;
 
-        ToolTip.SetTip(button, vm.GetUnitFieldReason(key) ?? "This field is read-only in v0.1.");
+        ToolTip.SetTip(button, vm.GetUnitFieldReason(key) ?? "Inspect the WML for this field.");
     }
 
     private void AttackFieldRawPointerEntered(object? sender, PointerEventArgs e)
@@ -165,7 +152,12 @@ public partial class UnitEditorView : UserControl
         if (sender is not Button button || button.Tag is not string key)
             return;
 
-        ToolTip.SetTip(button, vm.GetAttackFieldReason(key) ?? "This field is read-only in v0.1.");
+        ToolTip.SetTip(button, vm.GetAttackFieldReason(key) ?? "Inspect the WML for this field.");
+    }
+
+    private void ResetUnitRecallCostClicked(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is MainWindowViewModel vm) vm.ResetUnitRecallCost();
     }
 
     private void OpenUnitFieldRawClicked(object? sender, RoutedEventArgs e)
@@ -184,9 +176,9 @@ public partial class UnitEditorView : UserControl
         var window = new RawCodeEditorWindow(
             title: $"Raw code - unit field '{key}'",
             initialText: text,
-            onSave: MainWindowViewModel.GuardRawEditorApply(
+            onSave: !vm.CanEditDocument ? null : MainWindowViewModel.GuardRawEditorApply(
                 () => ReferenceEquals(DataContext, vm) && isCurrent(), text,
-                edited => vm.ApplyUnitFieldRawText(key, edited)))
+                edited => vm.ApplyUnitFieldRawText(key, edited)), isReadOnly: !vm.CanEditDocument)
         { InitialSourceSelection = WmlEditorInitialSelection.FieldFragment(text, key) };
 
         if (TopLevel.GetTopLevel(this) is Window owner)
@@ -211,9 +203,9 @@ public partial class UnitEditorView : UserControl
         var window = new RawCodeEditorWindow(
             title: $"Raw code - attack field '{key}'",
             initialText: text,
-            onSave: MainWindowViewModel.GuardRawEditorApply(
+            onSave: !vm.CanEditSelectedAttackRaw ? null : MainWindowViewModel.GuardRawEditorApply(
                 () => ReferenceEquals(DataContext, vm) && isCurrent(), text,
-                edited => vm.ApplyAttackFieldRawText(key, edited)))
+                edited => vm.ApplyAttackFieldRawText(key, edited)), isReadOnly: !vm.CanEditSelectedAttackRaw)
         { InitialSourceSelection = WmlEditorInitialSelection.FieldFragment(text, key) };
 
         if (TopLevel.GetTopLevel(this) is Window owner)
@@ -221,6 +213,23 @@ public partial class UnitEditorView : UserControl
         else
             window.Show();
     }
+    private async void ChooseBaseUnitClicked(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is not MainWindowViewModel { CanPickBaseUnit: true } vm || TopLevel.GetTopLevel(this) is not Window owner) return;
+        var current = vm.CaptureRawEditorApplyGuard();
+        var original = vm.UnitBaseId;
+        var picker = new CatalogPickerWindow(new CatalogPickerWindowViewModel(vm.GetBaseUnitOptions(), original,
+            allowMultiple: false, titleText: "Choose base unit", descriptionText: "Choose the unit type to inherit from."));
+        await picker.ShowDialog(owner);
+        if (ReferenceEquals(DataContext, vm) && current() && vm.UnitBaseId == original && picker.SelectedCsv is { Length: > 0 } id)
+            vm.UnitBaseId = id;
+    }
+
+    private void ClearBaseUnitClicked(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is MainWindowViewModel { CanClearBaseUnit: true } vm) vm.UnitBaseId = "";
+    }
+
     private async void OpenAdvancesToPickerClicked(object? sender, RoutedEventArgs e)
     {
         if (DataContext is not MainWindowViewModel vm)
@@ -244,19 +253,64 @@ public partial class UnitEditorView : UserControl
         if (window.SelectedCsv is not null)
             vm.SetUnitAdvancesToFromPicker(window.SelectedCsv, window.SelectedSelections);
     }
+    private int _scrollRequest;
+
     public void ScrollToTop()
     {
+        var request = ++_scrollRequest;
         Dispatcher.UIThread.Post(() =>
         {
-            if (EditorScrollViewer is not null)
+            if (request == _scrollRequest && EditorScrollViewer is not null)
                 EditorScrollViewer.Offset = new Vector(0, 0);
+        }, DispatcherPriority.Background);
+    }
+    internal void RevealProblemAttack(AttackVm attack, string? field)
+    {
+        var request = ++_scrollRequest;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (request != _scrollRequest || !IsEffectivelyVisible || DataContext is not MainWindowViewModel vm || vm.SelectedAttack != attack)
+                return;
+            Control target = AttackList;
+            if (field is not null)
+            {
+                Control panel = AttackEditorColumns;
+                if (field is "alignment" or "min_range" or "max_range" || AttackSchema.CombatParameters.Contains(field))
+                {
+                    AdvancedAttackOptions.IsExpanded = true;
+                    UpdateLayout();
+                    panel = AdvancedAttackOptions;
+                }
+                var raw = panel.GetVisualDescendants().OfType<Button>().FirstOrDefault(button =>
+                    button.Tag as string == field && button.Parent is Grid && Grid.GetColumn(button) == 2);
+                if (raw?.Parent is Grid grid)
+                {
+                    var editor = grid.Children.OfType<Control>().FirstOrDefault(control =>
+                        Grid.GetRow(control) == Grid.GetRow(raw) && Grid.GetColumn(control) == 1);
+                    if (raw.IsEffectivelyVisible && raw.IsEffectivelyEnabled) target = raw;
+                    else if (editor is { IsEffectivelyVisible: true, IsEffectivelyEnabled: true })
+                        target = editor.Focusable ? editor : editor.GetVisualDescendants().OfType<TextBox>().FirstOrDefault() ?? editor;
+                }
+            }
+            target.BringIntoView();
+            // The virtualized list may have no rows while its section is outside the outer viewport.
+            // Reaching the section lets its template realize the selected row.
+            UpdateLayout();
+            AttackList.ScrollIntoView(attack);
+            if (target == AttackList && AttackList.ContainerFromItem(attack) is Control row)
+                target = row;
+            target.Focus(NavigationMethod.Tab);
         }, DispatcherPriority.Background);
     }
     private void UnitSelectionChanged(object? sender, SelectionChangedEventArgs e)
     {
-        if (e.AddedItems.Count > 0)
-            ScrollToTop();
+        if (e.AddedItems.Count == 0 || e.AddedItems[0] is not UnitDocVm unit || DataContext is not MainWindowViewModel model) return;
+        var identity = (model.LoadedPath, unit.Document.InternalId);
+        if (_visibleUnit == identity) return;
+        _visibleUnit = identity;
+        ScrollToTop();
     }
+    private (string? Path, string Id)? _visibleUnit;
     private async void OpenRacePickerClicked(object? sender, RoutedEventArgs e)
     {
         if (DataContext is not MainWindowViewModel vm)
@@ -280,6 +334,16 @@ public partial class UnitEditorView : UserControl
         if (window.SelectedCsv is not null)
             vm.SetUnitRaceFromPicker(window.SelectedCsv, window.SelectedSelections);
     }
+    private void MovementChoicesOpened(object? sender, EventArgs e)
+    {
+        if (sender is ComboBox picker && DataContext is MainWindowViewModel vm)
+        {
+            var choices = vm.GetUnitMovementTypeChoices();
+            if (!picker.Items.Cast<string>().SequenceEqual(choices))
+                picker.ItemsSource = choices;
+        }
+    }
+
     private async void OpenMovementTypePickerClicked(object? sender, RoutedEventArgs e)
 {
     if (DataContext is not MainWindowViewModel vm)
@@ -315,7 +379,7 @@ private async void OpenAbilityPickerClicked(object? sender, RoutedEventArgs e)
         allowMultiple: true,
         titleText: "Pick Abilities",
         descriptionText: "Select registry IDs or macro invocations. WCC keeps the chosen source representation when writing the unit.",
-        currentSelections: vm.GetCurrentAbilityCatalogSelections());
+        currentSelections: vm.GetCurrentAbilityCatalogSelections()) { CheckNewSelectionsAsync = vm.CheckNewUnitMacroSelectionsAsync };
 
     var window = new CatalogPickerWindow(pickerVm);
 
@@ -326,29 +390,6 @@ private async void OpenAbilityPickerClicked(object? sender, RoutedEventArgs e)
 
     if (window.WasAccepted)
         vm.SetAbilityApplicationsFromPicker(window.SelectedSelections);
-}
-
-private async void OpenAbilityRegistryPickerClicked(object? sender, RoutedEventArgs e)
-{
-    if (DataContext is not MainWindowViewModel vm)
-        return;
-
-    var pickerVm = new CatalogPickerWindowViewModel(
-        vm.GetAbilityRegistryCatalogOptions(),
-        vm.GetCurrentAbilityRegistryIdsCsv(),
-        allowMultiple: true,
-        titleText: "Pick Wesnoth 1.20 Abilities",
-        descriptionText: "Select registry ids written to abilities_list. Unknown existing ids remain available and are never discarded automatically.",
-        currentLibraryEntityIds: vm.GetCurrentAbilityIdBindingEntityIds());
-
-    var window = new CatalogPickerWindow(pickerVm);
-    if (TopLevel.GetTopLevel(this) is Window owner)
-        await window.ShowDialog(owner);
-    else
-        await window.ShowDialog((Window)null!);
-
-    if (window.SelectedCsv is not null)
-        vm.SetAbilityRegistryIdsFromPicker(window.SelectedCsv, window.SelectedSelections);
 }
 
 private async void OpenAttackSpecialPickerClicked(object? sender, RoutedEventArgs e)
@@ -362,7 +403,7 @@ private async void OpenAttackSpecialPickerClicked(object? sender, RoutedEventArg
         allowMultiple: true,
         titleText: "Pick Weapon Specials",
         descriptionText: "Select registry IDs or macro invocations. WCC keeps the chosen source representation when writing the attack.",
-        currentSelections: vm.GetCurrentAttackSpecialCatalogSelections());
+        currentSelections: vm.GetCurrentAttackSpecialCatalogSelections()) { CheckNewSelectionsAsync = vm.CheckNewUnitMacroSelectionsAsync };
 
     var window = new CatalogPickerWindow(pickerVm);
 
@@ -375,30 +416,6 @@ private async void OpenAttackSpecialPickerClicked(object? sender, RoutedEventArg
         vm.SetSelectedAttackSpecialApplicationsFromPicker(window.SelectedSelections);
 }
 
-private async void OpenAttackSpecialRegistryPickerClicked(object? sender, RoutedEventArgs e)
-{
-    if (DataContext is not MainWindowViewModel vm)
-        return;
-
-    var pickerVm = new CatalogPickerWindowViewModel(
-        vm.GetWeaponSpecialRegistryCatalogOptions(),
-        vm.GetCurrentAttackSpecialRegistryIdsCsv(),
-        allowMultiple: true,
-        titleText: "Pick Wesnoth 1.20 Weapon Specials",
-        descriptionText: "Select registry ids written to specials_list on this attack. Unknown existing ids remain available.",
-        currentLibraryEntityIds: vm.GetCurrentAttackSpecialIdBindingEntityIds());
-
-    var window = new CatalogPickerWindow(pickerVm);
-    if (TopLevel.GetTopLevel(this) is Window owner)
-        await window.ShowDialog(owner);
-    else
-        await window.ShowDialog((Window)null!);
-
-    if (window.SelectedCsv is not null)
-        vm.SetSelectedAttackSpecialRegistryIdsFromPicker(
-            window.SelectedCsv,
-            window.SelectedSelections);
-}
 private AppShellViewModel? TryGetShellViewModel()
 {
     if (TopLevel.GetTopLevel(this) is Window owner)
@@ -407,63 +424,30 @@ private AppShellViewModel? TryGetShellViewModel()
     return null;
 }
 
-private void OpenRacePresetManagerClicked(object? sender, RoutedEventArgs e)
+private async void OpenRacePresetManagerClicked(object? sender, RoutedEventArgs e)
+    => await OpenPresetManagerAsync(editor => new RacePresetManagerAdapter(editor));
+
+private async void OpenAbilityPresetManagerClicked(object? sender, RoutedEventArgs e)
+    => await OpenPresetManagerAsync(editor => new AbilityPresetManagerAdapter(editor));
+
+private async void OpenMovementTypePresetManagerClicked(object? sender, RoutedEventArgs e)
+    => await OpenPresetManagerAsync(editor => new MovementTypePresetManagerAdapter(editor));
+
+private async void OpenWeaponSpecialPresetManagerClicked(object? sender, RoutedEventArgs e)
+    => await OpenPresetManagerAsync(editor => new WeaponSpecialPresetManagerAdapter(editor));
+
+private async void ManageAmlaPresetsClicked(object? sender, RoutedEventArgs e)
+    => await OpenPresetManagerAsync(editor => new AmlaPresetManagerAdapter(editor));
+
+private async Task OpenPresetManagerAsync(Func<MainWindowViewModel, IPresetManagerAdapter> createAdapter)
 {
-    var shell = TryGetShellViewModel();
-    if (shell is null)
-        return;
-
+    if (TryGetShellViewModel() is not { } shell || DataContext is not MainWindowViewModel editor ||
+        TopLevel.GetTopLevel(this) is not Window owner) return;
+    if (!await shell.EnsureStandaloneLibraryCurrentAsync() || !IsEffectivelyVisible ||
+        !ReferenceEquals(DataContext, editor) || !ReferenceEquals(TopLevel.GetTopLevel(this), owner) ||
+        !ReferenceEquals(TryGetShellViewModel(), shell)) return;
     shell.EnsureDirectPresetCatalogsReady();
-
-    if (TopLevel.GetTopLevel(this) is Window owner)
-    {
-        var window = new PresetManagerWindow(shell, new RacePresetManagerAdapter(DataContext as MainWindowViewModel));
-        window.Show(owner);
-    }
-}
-
-private void OpenAbilityPresetManagerClicked(object? sender, RoutedEventArgs e)
-{
-    var shell = TryGetShellViewModel();
-    if (shell is null)
-        return;
-
-    shell.EnsureDirectPresetCatalogsReady();
-
-    if (TopLevel.GetTopLevel(this) is Window owner)
-    {
-        var window = new PresetManagerWindow(shell, new AbilityPresetManagerAdapter(DataContext as MainWindowViewModel));
-        window.Show(owner);
-    }
-}
-private void OpenMovementTypePresetManagerClicked(object? sender, RoutedEventArgs e)
-{
-    var shell = TryGetShellViewModel();
-    if (shell is null)
-        return;
-
-    shell.EnsureDirectPresetCatalogsReady();
-
-    if (TopLevel.GetTopLevel(this) is Window owner)
-    {
-        var window = new PresetManagerWindow(shell, new MovementTypePresetManagerAdapter(DataContext as MainWindowViewModel));
-        window.Show(owner);
-    }
-}
-
-private void OpenWeaponSpecialPresetManagerClicked(object? sender, RoutedEventArgs e)
-{
-    var shell = TryGetShellViewModel();
-    if (shell is null)
-        return;
-
-    shell.EnsureDirectPresetCatalogsReady();
-
-    if (TopLevel.GetTopLevel(this) is Window owner)
-    {
-        var window = new PresetManagerWindow(shell, new WeaponSpecialPresetManagerAdapter(DataContext as MainWindowViewModel));
-        window.Show(owner);
-    }
+    new PresetManagerWindow(shell, createAdapter(editor)).Show(owner);
 }
 private void AddAttackClicked(object? sender, RoutedEventArgs e)
 {
@@ -498,12 +482,6 @@ private void EditSelectedAttackRawClicked(object? sender, RoutedEventArgs e)
         window.Show(owner);
     else
         window.Show();
-}
-
-private void AddAnimationClicked(object? sender, RoutedEventArgs e)
-{
-    if (DataContext is MainWindowViewModel vm)
-        vm.AddNewAnimation();
 }
 
 private void RemoveSelectedAnimationClicked(object? sender, RoutedEventArgs e)
@@ -541,22 +519,10 @@ private void ToggleAnimationPreviewPlaybackClicked(object? sender, RoutedEventAr
         vm.ToggleAnimationPreviewPlayback();
 }
 
-private void RestartAnimationPreviewClicked(object? sender, RoutedEventArgs e)
+private void NextMatchingTakeClicked(object? sender, RoutedEventArgs e)
 {
     if (DataContext is MainWindowViewModel vm)
-        vm.RestartAnimationPreview();
-}
-
-private void PreviousAnimationPreviewFrameClicked(object? sender, RoutedEventArgs e)
-{
-    if (DataContext is MainWindowViewModel vm)
-        vm.StepAnimationPreviewPrevious();
-}
-
-private void NextAnimationPreviewFrameClicked(object? sender, RoutedEventArgs e)
-{
-    if (DataContext is MainWindowViewModel vm)
-        vm.StepAnimationPreviewNext();
+        vm.NextAnimationPreviewTake();
 }
 
 private void EditSelectedGenderVariantRawClicked(object? sender, RoutedEventArgs e)

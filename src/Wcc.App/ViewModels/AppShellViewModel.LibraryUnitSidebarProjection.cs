@@ -17,6 +17,15 @@ public partial class AppShellViewModel
     private readonly Dictionary<string, UnitSidebarRaceGroupVm> _catalogInspectorUnitGroupsByRace = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<UnitTypeCatalogEntryVm> _catalogInspectorUnitEntrySet = new();
 
+    private UnitTypeCatalogEntryVm? FindLibraryUnitPickerPresentation(WccLibrarySnapshot snapshot, WccEntityRecord entity)
+    {
+        lock (_unitDisplaySync)
+            return ReferenceEquals(snapshot, LibrarySnapshot) &&
+                snapshot.SourceFilesById.TryGetValue(entity.SourceFileId, out var file) && file.StoragePath is { } path &&
+                _libraryUnitCatalogRowsByPath.TryGetValue(path, out var rows)
+                ? rows.FirstOrDefault(row => row.LibraryEntityId == entity.Id) : null;
+    }
+
     // Only current detached summaries enter here. A background batch never
     // rebuilds the catalog, picker, selection or unaffected race-group controls.
     private void ApplyLibraryUnitSidebarSummaries(IEnumerable<string> sourcePaths)
@@ -24,6 +33,7 @@ public partial class AppShellViewModel
         lock (_unitDisplaySync)
         {
             if (LibrarySnapshot is not { } snapshot) return;
+            var sidebarQuery = new UnitSearchQuery(UnitSidebarSearchText);
             Dictionary<string, string>? raceNames = null;
             foreach (var path in sourcePaths.Distinct(_libraryUnitCatalogRowsByPath.Comparer))
             {
@@ -45,11 +55,7 @@ public partial class AppShellViewModel
                     if (string.Equals(oldRace, race, StringComparison.OrdinalIgnoreCase)) continue;
                     raceNames ??= RaceCatalog.Entries.GroupBy(entry => entry.Id, StringComparer.OrdinalIgnoreCase)
                         .ToDictionary(group => group.Key, group => ResolveRaceDisplayName(group.First()), StringComparer.OrdinalIgnoreCase);
-                    var query = UnitSidebarSearchText?.Trim();
-                    var visible = string.IsNullOrWhiteSpace(query) ||
-                        row.UnitTypeId.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-                        row.DisplayName.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-                        row.RaceId?.Contains(query, StringComparison.OrdinalIgnoreCase) == true;
+                    var visible = sidebarQuery.Matches(row.SearchText, row.RaceId);
                     UpdateLibraryUnitRaceMembership(row, oldRace, race, UnitSidebarGroups, _unitSidebarGroupsByRace,
                         raceNames, visible, inspector: false);
                     UpdateLibraryUnitRaceMembership(row, oldRace, race, CatalogInspectorUnitRaceGroups,

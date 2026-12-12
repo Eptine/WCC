@@ -61,12 +61,34 @@ public sealed class WccCampaignFieldEditorVm : ViewModelBase
     public bool IsWmlExpression => WccScenarioFieldValueCodec.InferInputKind(Value) == WccScenarioFieldValueInputKind.WmlExpression;
     public bool ShowsImagePreview => Definition.Kind == ScenarioInitialFieldKind.Image;
     public WccFieldImagePreviewVm ImagePreview => _editor.GetCampaignFieldImagePreview(this);
-    internal string? PreviewExpression => Draft is { } draft
-        ? draft.Operation != WmlFieldOperation.Remove && draft.ValidationError is null &&
-          draft.ValueInputKind == WccScenarioFieldValueInputKind.Literal
-            ? PreviewTextInput(draft.Text) : null
-        : Resolution.State == WmlStaticScalarResolutionState.Known
-            ? DisplayText(Resolution.ValueText) : null;
+    internal string? PreviewExpression
+    {
+        get
+        {
+            if (Draft is not { } draft)
+                return Resolution.State == WmlStaticScalarResolutionState.Known ? DisplayText(Resolution.ValueText) : null;
+            if (draft.Operation == WmlFieldOperation.Remove)
+                return TryReadValueAfterRemoval(draft.Route, Definition, out var inherited) ? DisplayText(inherited) : null;
+            return draft.ValidationError is null && draft.ValueInputKind == WccScenarioFieldValueInputKind.Literal
+                ? PreviewTextInput(draft.Text) : null;
+        }
+    }
+
+    internal static bool TryReadValueAfterRemoval(WccScenarioFieldRoute route, ScenarioInitialFieldDefinition definition, out string? value)
+    {
+        value = null;
+        if (route.Kind != WccScenarioFieldRouteKind.DirectToken || route.Assignment is null ||
+            route.Owner.HasUnresolvedContributions || !route.Owner.Fields.TryGetValue(route.Key, out var field) ||
+            field.WinningContribution?.AssignmentOrigin != route.Assignment) return false;
+        if (field.Contributions.Count == 1) return true;
+        var previous = field.Contributions[^2];
+        if (previous.AssignmentOrigin == route.Assignment || previous is not
+            { ValueMappingIsExact: true, ValueOrigins: [var origin], ValueExpansionStack.Count: 0 } ||
+            origin.Length != previous.ValueOutputLength ||
+            !WccScenarioFieldValueCodec.IsSupportedResolvedValue(definition, origin.Text)) return false;
+        value = origin.Text;
+        return true;
+    }
 
     internal string? PreviewTextInput(string? input)
     {
@@ -112,6 +134,11 @@ public sealed class WccCampaignFieldEditorVm : ViewModelBase
         set
         {
             if (string.Equals(value, TextValue, StringComparison.Ordinal)) return;
+            if (Key is "start_year" or "end_year" && IsUsingDefault && value == Value)
+            {
+                _editor.ClearCampaignTextInput(this);
+                return;
+            }
             if (!_editor.BufferCampaignTextInput(this, value, false)) return;
             OnPropertyChanged(nameof(TextValue));
             _editor.RefreshCampaignMenuPreview(this);
@@ -136,6 +163,12 @@ public sealed class WccCampaignFieldEditorVm : ViewModelBase
     {
         OnPropertyChanged(nameof(TextValue)); OnPropertyChanged(nameof(BooleanTextValue));
         _editor.RefreshCampaignMenuPreview(this);
+    }
+    internal void RefreshInheritedDate()
+    {
+        OnPropertyChanged(nameof(Value));
+        OnPropertyChanged(nameof(TextValue));
+        OnPropertyChanged(nameof(CanSetDefault));
     }
     public bool? BooleanValue
     {
@@ -201,7 +234,9 @@ public sealed class WccCampaignFieldEditorVm : ViewModelBase
     }
 
     internal bool UsesDefaultMenuBackground => Key == "background" && (Draft is { } draft
-        ? draft.Operation == WmlFieldOperation.Remove || draft.ValidationError is null &&
+        ? draft.Operation == WmlFieldOperation.Remove
+            ? TryReadValueAfterRemoval(draft.Route, Definition, out var inherited) && string.IsNullOrWhiteSpace(DisplayText(inherited))
+            : draft.ValidationError is null &&
             draft.ValueInputKind == WccScenarioFieldValueInputKind.Literal && string.IsNullOrWhiteSpace(WccScenarioFieldValueCodec.DecodeLiteral(draft.Text))
         : Resolution.State == WmlStaticScalarResolutionState.ProvenAbsent ||
             Resolution.State == WmlStaticScalarResolutionState.Known && string.IsNullOrWhiteSpace(WccScenarioFieldValueCodec.DecodeLiteral(Resolution.ValueText)));
@@ -289,7 +324,12 @@ public sealed class WccCampaignFieldEditorVm : ViewModelBase
         _booleanOverrideDraft = null;
         _settingBooleanOverride = false;
     }
-    public void RemoveOverride() => _editor.RemoveCampaignFieldOverride(Owner, Key);
+    public void RemoveOverride()
+    {
+        if (!CanRemoveOverride) return;
+        _editor.ClearCampaignTextInput(this);
+        _editor.RemoveCampaignFieldOverride(Owner, Key);
+    }
     public void SetDefault()
     {
         if (CanSetDefault) _editor.SetCampaignFieldValue(Owner, Key, AbsentDefaultValue, WccScenarioFieldValueInputKind.Literal);

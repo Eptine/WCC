@@ -1,8 +1,10 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using Wcc.App.Services;
+using Wcc.Core.Library;
 using Wcc.Core.Projects;
 
 namespace Wcc.App.ViewModels;
@@ -74,7 +76,7 @@ public partial class AppShellViewModel
             project is not { Kind: WccProjectKind.Campaign, SourcePath: { } entryPath } ||
             _dependencyNoticeInFlight || IsLibraryIndexRefreshing || IsShellBusy || HasPendingEditorChanges ||
             _isCurrentProjectMetadataLoadPending || !_currentProjectOpeningTask.IsCompleted ||
-            LibrarySnapshot is not { } snapshot || IsCampaignEntryNavigationBusy) return;
+            ProjectSourceSnapshot is not { } snapshot || IsCampaignEntryNavigationBusy) return;
         if (CampaignDependencyNoticeAsync is not null && CampaignEditor.CanAttachCampaignDependencySource && !_dependencyNoticeShown) return;
         var pinnedCore = _currentProjectMetadata?.Compatibility?.CoreRevision;
         var unavailableCorePin = pinnedCore is not null && !IsPinnedCoreRevisionAvailable(snapshot, pinnedCore)
@@ -112,7 +114,7 @@ public partial class AppShellViewModel
         var selectedEntry = CampaignEditor.SelectedCampaignEntry;
         bool CurrentAnalysis()
         {
-            if (!SameOpening() || !ReferenceEquals(snapshot, LibrarySnapshot) ||
+            if (!SameOpening() || !ReferenceEquals(snapshot, ProjectSourceSnapshot) ||
                 !ReferenceEquals(selectedEntry, CampaignEditor.SelectedCampaignEntry) || HasPendingEditorChanges ||
                 IsLibraryIndexRefreshing || _dependencyNoticeInFlight) return false;
             var ready = CampaignEditor.TryCaptureCampaignReadNoticeSource(snapshot, out var currentCatalog, out var currentUnavailable);
@@ -122,19 +124,32 @@ public partial class AppShellViewModel
         }
         var memberships = _campaignEntryMemberships.Values.ToArray();
         var folders = CampaignDependencySourcePaths(profile).ToArray();
+        var testerFolders = CaptureCampaignReadTesterDependencyRoots(snapshot, FindCurrentProjectRevisionId(snapshot), entryPath, folders);
         _readNoticeInFlight = true;
         try
         {
             // Keep the ordinary opening veil until the retained-context check
             // finishes. The modal host takes over before the veil is released.
             SetCampaignReadAssessmentBusy(true);
-            var assessment = unavailableCorePin is not null || catalog is null
-                ? new CampaignReadIssueAssessment(true, "WCC could not fully read this campaign.",
+            CampaignReadIssueAssessment assessment;
+            if (unavailableCorePin is not null || catalog is null)
+                assessment = new CampaignReadIssueAssessment(true, "WCC could not fully read this campaign.",
                     (unavailableCorePin is not null
                         ? "The campaign's exact pinned Core context is unavailable. WCC needs that Core to validate this campaign."
                         : unavailable ?? "The campaign source could not be captured.") +
-                    "\n\nWorking fields and RAW source remain available. Run a full WCC Tester scan before editing, then reload after saving any fixes.")
-                : await Task.Run(() => CampaignReadIssueAssessment.Inspect(catalog, selectedEntry, memberships));
+                    "\n\nWorking fields and RAW source remain available. Run a full WCC Tester scan before editing, then reload after saving any fixes.");
+            else
+            {
+                var timingStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+                var timingVersion = System.Threading.Volatile.Read(ref _campaignElapsedReports).Version;
+                var timingOutcome = "failed";
+                try
+                {
+                    assessment = await Task.Run(() => CampaignReadIssueAssessment.Inspect(catalog, selectedEntry, memberships));
+                    timingOutcome = "completed";
+                }
+                finally { PublishCampaignReadElapsed(timingVersion, timingStarted, timingOutcome, CurrentAnalysis); }
+            }
             if (!CurrentAnalysis()) return;
             _readNoticeShown = true;
             if (!assessment.HasBlockingIssues) return;
@@ -143,6 +158,7 @@ public partial class AppShellViewModel
                     unavailableCorePin + "\n\n" + assessment.Details)
             {
                 DependencyRoots = Array.AsReadOnly(folders), AddonsNamespacePath = addonsPath,
+                TesterDependencyRoots = testerFolders,
                 InstallationPath = installationPath, ExactVersion = pinnedCore?.ExactWesnothVersion ?? catalog?.Capture.CoreVersion,
                 IsCurrent = SameOpening
             };
@@ -162,6 +178,67 @@ public partial class AppShellViewModel
             _readNoticeInFlight = false;
             QueueCampaignDependencySourceAvailabilityNotification();
         }
+    }
+
+    private static IReadOnlyList<string> CaptureCampaignReadTesterDependencyRoots(WccLibrarySnapshot snapshot,
+        WccPackageRevisionId? revisionId, string entryPath, IReadOnlyList<string> manualFolders)
+    {
+        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var projectRoot = Path.TrimEndingDirectorySeparator(Path.GetDirectoryName(Path.GetFullPath(entryPath))!);
+        var reservedRoots = new List<string> { projectRoot };
+        var candidates = new List<(string Id, string Path)>();
+        foreach (var folder in manualFolders) Add(folder, expectedIdentifier: null);
+        if (revisionId is { } root)
+        {
+            var visible = WccLibraryRevisionVisibility.GetVisibleRevisionIds(snapshot, root);
+            // Multiple visible revisions of one package are not one proven source
+            // selection, even if their paths happen to match.
+            foreach (var group in visible.Select(id => snapshot.RevisionsById[id]).GroupBy(revision => revision.PackageId))
+            {
+                if (!snapshot.PackagesById.TryGetValue(group.Key, out var package) ||
+                    !package.IsAvailable || string.IsNullOrWhiteSpace(package.SourceLocation)) continue;
+                if (package.SourceKind != WccPackageSourceKinds.WesnothAddon)
+                {
+                    try { reservedRoots.Add(Path.TrimEndingDirectorySeparator(Path.GetFullPath(package.SourceLocation))); }
+                    catch (Exception failure) when (failure is ArgumentException or NotSupportedException or PathTooLongException) { }
+                    continue;
+                }
+                if (group.Count() != 1 ||
+                    package.StorageMode != WccPackageStorageMode.ExternalReadOnly ||
+                    visible.Select(id => snapshot.RevisionsById[id].PackageId).Distinct()
+                        .Count(id => snapshot.PackagesById.TryGetValue(id, out var other) &&
+                            other.SourceKind == WccPackageSourceKinds.WesnothAddon &&
+                            comparer.Equals(other.SourceLocation, package.SourceLocation)) != 1) continue;
+                Add(package.SourceLocation, package.SourceIdentifier ?? group.Single().AddonMetadata?.AddonId);
+            }
+        }
+        var distinct = candidates.DistinctBy(candidate => candidate.Path, comparer).ToArray();
+        var ambiguousIds = distinct.GroupBy(candidate => candidate.Id, StringComparer.OrdinalIgnoreCase)
+            .Where(group => group.Count() != 1).Select(group => group.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return Array.AsReadOnly(distinct.Where(candidate => !ambiguousIds.Contains(candidate.Id) &&
+                !reservedRoots.Any(reserved => Contains(reserved, candidate.Path) || Contains(candidate.Path, reserved)) &&
+                !distinct.Any(other => !comparer.Equals(candidate.Path, other.Path) &&
+                    (Contains(candidate.Path, other.Path) || Contains(other.Path, candidate.Path))))
+            .Select(candidate => candidate.Path).Order(comparer).ToArray());
+
+        void Add(string folder, string? expectedIdentifier)
+        {
+            string path;
+            try { path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder)); }
+            catch (Exception failure) when (failure is ArgumentException or NotSupportedException or PathTooLongException) { return; }
+            var identifier = Path.GetFileName(path);
+            // The existing Tester path field derives the logical add-on name from
+            // the folder. Do not silently remount aliases or ambiguous source names.
+            if (identifier.Length == 0 || identifier is "." or ".." || identifier.Any(character =>
+                    char.IsWhiteSpace(character) || "/\\~{}$*?[]():\"'|<>#".Contains(character)) ||
+                expectedIdentifier is not null && identifier != expectedIdentifier ||
+                Contains(projectRoot, path) || Contains(path, projectRoot)) return;
+            candidates.Add((identifier, path));
+        }
+
+        bool Contains(string parent, string child) => comparer.Equals(parent, child) ||
+            child.StartsWith(parent + Path.DirectorySeparatorChar, comparison);
     }
 
     private async Task ReloadCampaignFromReadIssueNoticeAsync(CampaignReadIssueNotice request)

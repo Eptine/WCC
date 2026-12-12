@@ -12,11 +12,13 @@ public sealed class WccUnitTypeAuthoredCopySource
     internal WccUnitTypeAuthoredCopySource(string id, string name, WmlStaticSource source,
         WccEntityId entityId, WccSourceFileId fileId, WccPackageRevisionId revisionId,
         WccPackageId packageId, string rootPath, int start, int length, string fingerprint,
-        string textDomain, bool isCore)
+        string textDomain, bool isCore, bool libraryImport = false, string? selectedBlock = null,
+        bool externalLibraryImport = false, bool looseFile = false)
     {
         Id = id; Name = name; Source = source; EntityId = entityId; SourceFileId = fileId;
         RevisionId = revisionId; PackageId = packageId; RootPath = rootPath; StartOffset = start;
         Length = length; ContentFingerprint = fingerprint; TextDomain = textDomain; IsCore = isCore;
+        LibraryImport = libraryImport; SelectedBlock = selectedBlock; IsExternalLibraryImport = externalLibraryImport; IsLooseFile = looseFile;
     }
     public string Id { get; }
     public string Name { get; }
@@ -31,7 +33,24 @@ public sealed class WccUnitTypeAuthoredCopySource
     public string ContentFingerprint { get; }
     public string TextDomain { get; }
     public bool IsCore { get; }
+    public bool IsExternalLibraryImport { get; }
+    public bool IsLooseFile { get; }
     public string RawText => Source.Text.Substring(StartOffset, Length);
+    internal bool LibraryImport { get; }
+    private string? SelectedBlock { get; }
+    internal string CopyBlock => SelectedBlock ?? RawText;
+
+    public WccUnitTypeAuthoredCopySource SelectLibraryBranches(IReadOnlyDictionary<string, bool> choices)
+    {
+        if (!LibraryImport) throw new InvalidOperationException("Select conditions in the Library copy wizard.");
+        var source = UnitConditionalSource.Parse(RawText);
+        if (source.Problem is not null) throw new InvalidOperationException(source.Problem);
+        var projected = source.ProjectForCopy(choices);
+        var (id, name) = WccUnitTypeAuthoredCopyPlanner.Identity(projected);
+        if (id != Id) throw new InvalidOperationException("The selected conditions change the unit ID.");
+        return new(id, name, Source, EntityId, SourceFileId, RevisionId, PackageId, RootPath, StartOffset,
+            Length, ContentFingerprint, TextDomain, IsCore, true, projected, IsExternalLibraryImport, IsLooseFile);
+    }
     public bool AuthorizesPersistence => false;
 }
 
@@ -40,14 +59,55 @@ public static class WccUnitTypeAuthoredCopyPlanner
 {
     private const string LibraryTextDomain = "wesnoth-wcc-library";
 
+    public static IReadOnlyList<WccUnitTypeAuthoredCopySource> CaptureLooseFile(string path)
+    {
+        var file = new FileInfo(Path.GetFullPath(path));
+        if (!file.Exists || !file.Extension.Equals(".cfg", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("Choose an existing Wesnoth CFG file.");
+        var source = new WmlStaticSource(file.FullName, File.ReadAllText(file.FullName));
+        var root = file.DirectoryName!;
+        if (!WccTextDiskRevisionCapture.Capture(root, file.FullName, source.Text).IsCaptured)
+            throw new InvalidOperationException("The selected unit file changed while opening it.");
+        var package = WccPackageId.New(); var revision = WccPackageRevisionId.New(); var fileId = WccSourceFileId.New();
+        var units = new List<WccUnitTypeAuthoredCopySource>();
+        foreach (var block in WmlBlockScanner.FindTopLevelBlockSpans(source.Text).Where(block => block.TagName == "unit_type"))
+        {
+            if (!WmlSingleBlockValidator.Validate(block.RawText, "unit_type").IsValid) continue;
+            string id;
+            try { id = LiteralIdentity(block.RawText, "id"); } catch (ArgumentException) { continue; }
+            string name;
+            try { name = LiteralIdentity(block.RawText, "name"); }
+            catch (ArgumentException) when (UnitConditionalSource.Parse(block.RawText).Symbols.Count != 0) { name = id; }
+            catch (ArgumentException) { continue; }
+            var domain = LooseDomain(source, block.StartIndex);
+            if (domain is null || WccCampaignCreationTokenPolicy.ValidateTextDomain(domain) is not null) continue;
+            units.Add(new(id, name, source, WccEntityId.New(), fileId, revision, package, root,
+                block.StartIndex, block.EndIndexExclusive - block.StartIndex, WccContentHash.ComputeText(block.RawText),
+                domain, false, libraryImport: true, looseFile: true));
+        }
+        if (units.Count == 0) throw new ArgumentException("This CFG has no self-contained literal unit type to copy. Check the unit ID, name and text domain.");
+        return units;
+    }
+
+    private static string? LooseDomain(WmlStaticSource source, int start) =>
+        WmlTextDomainCapture.BeforeOffset(source.Text, start) ??
+        (source.Text.AsSpan(0, start).Contains("#textdomain", StringComparison.Ordinal) ? null : LibraryTextDomain);
+
+    public static void ValidateLibrarySourceEvidence(WccLibrarySnapshot snapshot, WccUnitTypeAuthoredCopySource source)
+    {
+        if (!source.IsLooseFile) { ValidateSourceEvidence(snapshot, source); return; }
+        ValidateReceipt(source);
+        if (VerifySourceFreshness(source) is { } problem) throw new InvalidOperationException(problem);
+    }
+
     public static WccUnitTypeAuthoredCopySource CaptureSource(WccLibrarySnapshot snapshot,
-        WccPackageRevisionId sourceRevisionId, WccEntityId entityId, WmlStaticSource capturedSource)
+        WccPackageRevisionId sourceRevisionId, WccEntityId entityId, WmlStaticSource capturedSource, bool libraryImport = false)
     {
         ArgumentNullException.ThrowIfNull(snapshot); ArgumentNullException.ThrowIfNull(capturedSource);
         if (!snapshot.EntitiesById.TryGetValue(entityId, out var entity) || entity.EntityType != WccEntityTypes.UnitType
             || entity.ParentEntityId is not null || !snapshot.SourceFilesById.TryGetValue(entity.SourceFileId, out var file)
             || file.PackageRevisionId != sourceRevisionId || !snapshot.RevisionsById.TryGetValue(sourceRevisionId, out var revision)
-            || !snapshot.PackagesById.TryGetValue(revision.PackageId, out var package) || !AllowedPackage(package)
+            || !snapshot.PackagesById.TryGetValue(revision.PackageId, out var package) || !AllowedPackage(package, libraryImport)
             || !capturedSource.IsAuthored || string.IsNullOrWhiteSpace(file.StoragePath)
             || !SamePath(file.StoragePath, capturedSource.Path) || file.ContentHash != capturedSource.ContentHash
             || entity.SourceSpan?.StartOffset is not int start || entity.SourceSpan.EndOffsetExclusive is not int end
@@ -59,7 +119,15 @@ public static class WccUnitTypeAuthoredCopyPlanner
             || string.IsNullOrWhiteSpace(entity.ContentFingerprint)
             || entity.ContentFingerprint != WccContentHash.ComputeText(blocks[0].RawText))
             throw new ArgumentException("The selected unit's exact authored span or fingerprint changed.", nameof(entityId));
-        var (id, name) = Identity(blocks[0].RawText);
+        var id = LiteralIdentity(blocks[0].RawText, "id");
+        string name;
+        try { name = LiteralIdentity(blocks[0].RawText, "name"); }
+        catch (ArgumentException) when (libraryImport && UnitConditionalSource.Parse(blocks[0].RawText).Symbols.Count != 0)
+        {
+            // The chosen branch may own the name. The indexed label identifies
+            // the source until the wizard validates that concrete branch.
+            name = WmlDisplayStringNormalizer.Normalize(entity.DisplayName) ?? id;
+        }
         // The loss-preserving importer retains a quoted ID's authored spelling
         // in ExportSymbol. Compare literal identity without changing its index or
         // accepting two differently spelled declarations of the same runtime ID.
@@ -75,7 +143,8 @@ public static class WccUnitTypeAuthoredCopyPlanner
         var root = Path.GetFullPath(package.SourceLocation!);
         if (!Inside(root, capturedSource.Path)) throw new ArgumentException("The selected source is outside its indexed package root.", nameof(entityId));
         return new(id, name, capturedSource, entityId, file.Id, sourceRevisionId, revision.PackageId, root,
-            start, end - start, entity.ContentFingerprint, domain, IsCorePackage(package));
+            start, end - start, entity.ContentFingerprint, domain, IsCorePackage(package), libraryImport,
+            externalLibraryImport: libraryImport && !IsCorePackage(package) && package.StorageMode == WccPackageStorageMode.ExternalReadOnly);
     }
 
     /// <summary>Accepts manifest-only frozen snapshots; indexed block proof remains in the immutable receipt.</summary>
@@ -86,7 +155,7 @@ public static class WccUnitTypeAuthoredCopyPlanner
             || file.PackageRevisionId != source.RevisionId || file.ContentHash != source.Source.ContentHash
             || string.IsNullOrWhiteSpace(file.StoragePath) || !SamePath(file.StoragePath, source.Source.Path)
             || !snapshot.RevisionsById.TryGetValue(source.RevisionId, out var revision) || revision.PackageId != source.PackageId
-            || !snapshot.PackagesById.TryGetValue(source.PackageId, out var package) || !AllowedPackage(package)
+            || !snapshot.PackagesById.TryGetValue(source.PackageId, out var package) || !AllowedPackage(package, source.LibraryImport)
             || string.IsNullOrWhiteSpace(package.SourceLocation) || !SamePath(package.SourceLocation, source.RootPath)
             || IsCorePackage(package) != source.IsCore)
             throw new InvalidOperationException("The captured copy source no longer matches its pinned package and file manifest. Reopen the wizard.");
@@ -104,7 +173,7 @@ public static class WccUnitTypeAuthoredCopyPlanner
         => AppendProvenance(source, RenderOriginalContent(source));
 
     internal static string RenderOriginalContent(WccUnitTypeAuthoredCopySource source)
-    { ArgumentNullException.ThrowIfNull(source); ValidateReceipt(source); return Header(source) + source.RawText; }
+    { ArgumentNullException.ThrowIfNull(source); ValidateReceipt(source); return Header(source) + source.CopyBlock; }
 
     public static string RenderCopy(WccUnitTypeAuthoredCopySource source, string newId, string newName)
         => RenderCopyCore(source, newId, newName, null);
@@ -132,8 +201,8 @@ public static class WccUnitTypeAuthoredCopyPlanner
         if (WccCampaignCreationTokenPolicy.ValidateAddonId(newId) is not null || string.IsNullOrWhiteSpace(newName)
             || newName.Length > 4096 || WccCreationSourceWriter.ValidateText(newName) is not null)
             throw new ArgumentException("Use a portable new unit ID and a nonempty literal name.");
-        var editable = WmlEditableBlockParser.Parse(new WmlBlock("unit_type", source.RawText), UnitTypeSchema.KnownKeys);
-        if (editable.ToRawText() != source.RawText) throw new InvalidOperationException("This block cannot be detached without changing its authored formatting.");
+        var editable = WmlEditableBlockParser.Parse(new WmlBlock("unit_type", source.CopyBlock), UnitTypeSchema.KnownKeys);
+        if (editable.ToRawText() != source.CopyBlock) throw new InvalidOperationException("This block cannot be detached without changing its authored formatting.");
         if (newId != source.Id) editable.SetKnownValue("id", newId);
         if (newName != source.Name) editable.SetKnownValue("name", WccCreationSourceWriter.EncodeText(newName, translated: true));
         var raw = editable.ToRawText();
@@ -144,10 +213,11 @@ public static class WccUnitTypeAuthoredCopyPlanner
         raw = MapLibraryTextDomains(raw, destinationTextDomain);
         if (newName != source.Name)
         {
-            var originalName = WmlEditableBlockParser.Parse(new WmlBlock("unit_type", source.RawText), UnitTypeSchema.KnownKeys).Known["name"];
-            var originalLines = WmlAuthoredStructureScanner.Scan(source.RawText).Lines;
-            var originalDomain = WmlTextDomainCapture.BeforeOffset(source.Source.Text,
-                source.StartOffset + originalLines[originalName.LineIndex].StartOffset);
+            var originalName = WmlEditableBlockParser.Parse(new WmlBlock("unit_type", source.CopyBlock), UnitTypeSchema.KnownKeys).Known["name"];
+            var originalLines = WmlAuthoredStructureScanner.Scan(source.CopyBlock).Lines;
+            var header = Header(source);
+            var originalDomain = WmlTextDomainCapture.BeforeOffset(header + source.CopyBlock,
+                header.Length + originalLines[originalName.LineIndex].StartOffset);
             if (originalDomain is null || WccCampaignCreationTokenPolicy.ValidateTextDomain(originalDomain) is not null)
                 throw new ArgumentException("The original name's translation domain cannot be proved; its replacement cannot safely restore the borrowed strings.");
             var restoreDomain = MapLibraryTextDomain(originalDomain, destinationTextDomain);
@@ -191,7 +261,7 @@ public static class WccUnitTypeAuthoredCopyPlanner
         }
         if (source.TextDomain == LibraryTextDomain)
             return WmlTextDomainCapture.BeforeOffset(candidate.Text, block.StartIndex);
-        var original = TextDomainDirectives(source.RawText);
+        var original = TextDomainDirectives(source.CopyBlock);
         var copied = TextDomainDirectives(block.RawText);
         if (original.Count != copied.Count) return null;
         for (var index = 0; index < original.Count; index++)
@@ -235,8 +305,9 @@ public static class WccUnitTypeAuthoredCopyPlanner
         return "#textdomain " + source.TextDomain + newline;
     }
 
-    internal static IReadOnlyList<string> Provenance(WccUnitTypeAuthoredCopySource source) =>
-    [
+    internal static IReadOnlyList<string> Provenance(WccUnitTypeAuthoredCopySource source) => source.IsLooseFile
+    ? ["# WCC source file: " + WccCopiedContentProvenance.SafeComment(Path.GetFileName(source.Source.Path)),
+        "# WCC source block SHA256: " + source.ContentFingerprint] : [
         "# WCC authored copy: package=" + source.PackageId + "; revision=" + source.RevisionId + "; entity=" + source.EntityId,
         "# WCC unit source: " + WccCopiedContentProvenance.SafeComment(Path.GetRelativePath(source.RootPath, source.Source.Path).Replace('\\', '/')),
         "# WCC source block SHA256: " + source.ContentFingerprint
@@ -250,29 +321,30 @@ public static class WccUnitTypeAuthoredCopyPlanner
             || source.StartOffset > source.Source.Text.Length - source.Length
             || WccContentHash.ComputeText(source.RawText) != source.ContentFingerprint
             || !WmlSingleBlockValidator.Validate(source.RawText, "unit_type").IsValid
-            || WmlTextDomainCapture.BeforeOffset(source.Source.Text, source.StartOffset) != source.TextDomain
-            || Identity(source.RawText) != (source.Id, source.Name))
+            || (source.IsLooseFile ? LooseDomain(source.Source, source.StartOffset) : WmlTextDomainCapture.BeforeOffset(source.Source.Text, source.StartOffset)) != source.TextDomain
+            || LiteralIdentity(source.RawText, "id") != source.Id ||
+            (!source.LibraryImport || source.CopyBlock != source.RawText) && Identity(source.CopyBlock) != (source.Id, source.Name))
             throw new InvalidOperationException("The captured authored copy receipt is invalid.");
     }
-    private static (string Id, string Name) Identity(string raw)
+    internal static (string Id, string Name) Identity(string raw) => (LiteralIdentity(raw, "id"), LiteralIdentity(raw, "name"));
+    private static string LiteralIdentity(string raw, string key)
     {
         var block = WmlEditableBlockParser.Parse(new WmlBlock("unit_type", raw), UnitTypeSchema.KnownKeys);
-        string Literal(string key, bool translated)
-        {
-            var field = WmlFieldSafetyAnalyzer.AnalyzeLiteralTopLevelField(block, key);
-            var text = field.PlainValue?.Trim();
-            if (field.Kind != WmlFieldSafetyKind.PlainEditable || string.IsNullOrEmpty(text))
-                throw new ArgumentException("The authored unit needs one unconditional literal root " + key + ".");
-            if (translated && text.StartsWith('_')) text = text[1..].TrimStart();
-            if (!WmlResourceValueTextDecoder.TryDecode(text, out var value, out _) || string.IsNullOrWhiteSpace(value)
-                || !translated && !WmlUnitReferenceProjection.IsStaticName(value))
-                throw new ArgumentException("The authored unit root " + key + " is not a supported literal.");
-            return translated ? WccScenarioFieldValueCodec.DecodeLiteral(field.PlainValue) : value;
-        }
-        return (Literal("id", false), Literal("name", true));
+        var translated = key == "name";
+        var field = WmlFieldSafetyAnalyzer.AnalyzeLiteralTopLevelField(block, key);
+        var text = field.PlainValue?.Trim();
+        if (field.Kind != WmlFieldSafetyKind.PlainEditable || string.IsNullOrEmpty(text))
+            throw new ArgumentException("The authored unit needs one unconditional literal root " + key + ".");
+        if (translated && text.StartsWith('_')) text = text[1..].TrimStart();
+        if (!WmlResourceValueTextDecoder.TryDecode(text, out var value, out _) || string.IsNullOrWhiteSpace(value)
+            || !translated && !WmlUnitReferenceProjection.IsStaticName(value))
+            throw new ArgumentException("The authored unit root " + key + " is not a supported literal.");
+        return translated ? WccScenarioFieldValueCodec.DecodeLiteral(field.PlainValue) : value;
     }
-    private static bool AllowedPackage(WccPackageRecord package) => package.IsAvailable && !string.IsNullOrWhiteSpace(package.SourceLocation)
+    private static bool AllowedPackage(WccPackageRecord package, bool libraryImport) => package.IsAvailable && !string.IsNullOrWhiteSpace(package.SourceLocation)
         && (IsCorePackage(package) && package.StorageMode == WccPackageStorageMode.ExternalReadOnly
+            || libraryImport && package.StorageMode == WccPackageStorageMode.ExternalReadOnly
+                && (package.SourceKind == WccPackageSourceKinds.WesnothMainline || package.SourceKind == WccPackageSourceKinds.WesnothAddon)
             || package.SourceKind == WccPackageSourceKinds.WccManagedLibrary && package.StorageMode == WccPackageStorageMode.ManagedSnapshot);
     private static bool IsCorePackage(WccPackageRecord package) => package.ParentPackageId is null
         && (package.SourceKind == WccPackageSourceKinds.WesnothCore

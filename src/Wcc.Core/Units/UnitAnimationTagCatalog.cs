@@ -24,6 +24,8 @@ public static class UnitAnimationTagCatalog
         "draw_weapon_anim",
         "sheath_weapon_anim",
         "leading_anim",
+        "resistance_anim",
+        "teaching_anim",
         "recruit_anim",
         "recruiting_anim"
     };

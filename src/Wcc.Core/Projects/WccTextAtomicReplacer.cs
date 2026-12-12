@@ -389,7 +389,10 @@ public sealed partial class WccTextAtomicReplacer
         return bytes;
     }
 
-    private static void WriteExclusive(string path, ReadOnlySpan<byte> bytes, out WccWindowsFileIdentity? identity)
+    private static void WriteExclusive(string path, byte[] bytes, out WccWindowsFileIdentity? identity) =>
+        WriteExclusive(path, stream => stream.Write(bytes), out identity);
+
+    private static void WriteExclusive(string path, Action<Stream> write, out WccWindowsFileIdentity? identity)
     {
         identity = null;
         using var stream = new FileStream(
@@ -402,7 +405,7 @@ public sealed partial class WccTextAtomicReplacer
         // Capture ownership before the write so even a partial write cannot cause
         // cleanup to delete a different file later occupying this pathname.
         identity = WccTextDiskRevisionCapture.ReadHandleIdentityForVerification(stream.SafeFileHandle);
-        stream.Write(bytes);
+        write(stream);
         stream.Flush(flushToDisk: true);
     }
 
@@ -414,26 +417,14 @@ public sealed partial class WccTextAtomicReplacer
         if ((before.FileAttributes & (FileAttributeDirectory | FileAttributeDevice | FileAttributeReparsePoint)) != 0)
             throw new IOException("A replacement artifact is not a regular non-reparse file.");
         var length = ((ulong)before.FileSizeHigh << 32) | before.FileSizeLow;
-        if (length > (ulong)Array.MaxLength)
-            throw new IOException("A replacement artifact is too large to verify.");
-        var bytes = new byte[(int)length];
-        var offset = 0;
-        while (offset < bytes.Length)
-        {
-            var read = RandomAccess.Read(handle, bytes.AsSpan(offset), offset);
-            if (read == 0)
-                throw new IOException("A replacement artifact changed while reading.");
-            offset += read;
-        }
-        Span<byte> probe = stackalloc byte[1];
-        if (RandomAccess.Read(handle, probe, bytes.LongLength) != 0
-            || !GetFileInformationByHandleWindows(handle, out var after))
+        var hash = WccTextDiskRevisionCapture.HashFileContents(handle, checked((long)length));
+        if (!GetFileInformationByHandleWindows(handle, out var after))
             throw new IOException("A replacement artifact changed while being verified.");
         var afterIdentity = WccTextDiskRevisionCapture.ReadHandleIdentityForVerification(handle);
         if (beforeIdentity != afterIdentity || !SameMetadata(before, after))
             throw new IOException("A replacement artifact changed while being verified.");
         return new RawFileSnapshot(
-            bytes,
+            (long)length, hash,
             afterIdentity,
             after.NumberOfLinks);
     }
@@ -469,9 +460,9 @@ public sealed partial class WccTextAtomicReplacer
                 return error is 2 or 3 ? null : new Win32Exception(error).Message;
             }
             var snapshot = CaptureRawFile(handle);
-            if (snapshot.Identity != identity || snapshot.Bytes.LongLength != length
+            if (snapshot.Identity != identity || snapshot.Length != length
                 || snapshot.NumberOfLinks != linkCount
-                || !string.Equals(HashBytes(snapshot.Bytes), rawHash, StringComparison.Ordinal))
+                || !string.Equals(snapshot.Hash, rawHash, StringComparison.Ordinal))
                 return "The temporary file no longer matches its captured identity and bytes.";
 
             var disposition = new FileDispositionInformation { DeleteFile = 1 };
@@ -541,7 +532,7 @@ public sealed partial class WccTextAtomicReplacer
         new(status, sourcePath, ErrorMessage: message);
 
     private sealed record RawFileSnapshot(
-        byte[] Bytes,
+        long Length, string Hash,
         WccWindowsFileIdentity Identity,
         uint NumberOfLinks);
 

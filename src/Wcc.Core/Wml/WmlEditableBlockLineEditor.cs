@@ -15,6 +15,8 @@ public static class WmlEditableBlockLineEditor
         if (block is null) throw new ArgumentNullException(nameof(block));
         if (start < 0 || endExclusive < start || endExclusive > block.Lines.Count)
             throw new ArgumentOutOfRangeException(nameof(start));
+        if (start == endExclusive && start == block.ClosingTagLineIndex && replacement.Count > 0)
+            block.GetClosingLineInsertionIndex();
 
         int removedCount = endExclusive - start;
         int insertedCount = replacement.Count;

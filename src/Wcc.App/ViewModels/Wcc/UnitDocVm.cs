@@ -7,7 +7,7 @@ public sealed class UnitDocVm
 {
     public UnitDocVm(UnitTypeDocument doc) => Document = doc;
 
-    public UnitTypeDocument Document { get; }
+    public UnitTypeDocument Document { get; internal set; }
 
     public string DisplayName
         => WccWmlPlainTextCodec.TryReadLiteral(Document.Unit.Id, out var id, out var translated) && !translated

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using Wcc.Core.Instrumentation;
 using Wcc.Core.Library;
 using Wcc.Core.Scenarios;
 using Wcc.Core.Wml;
@@ -263,6 +264,7 @@ public partial class ScenarioWindowViewModel
         _hasStaticScalarProjection = false;
         _staticScenarioOwner = null;
         _staticScenarioTopologyProjection = null;
+        _loadedScalarCapture = null;
         // These derived capabilities own the same projection and must retire with it.
         _initialUnitSnapshotCache = null;
         _leaderAdditionCapability = null;
@@ -279,12 +281,18 @@ public partial class ScenarioWindowViewModel
 
     private void RaiseInitialScalarFieldsChangedCore()
     {
-        RaiseWccSideTopologyCapabilitiesChanged();
-        RaiseWccStoryCapabilitiesChanged();
+        using (WccResolverPerformance.Measure("scenario.fields.scalar", "capabilities"))
+        {
+            RaiseWccSideTopologyCapabilitiesChanged();
+            RaiseWccStoryCapabilitiesChanged();
+        }
         RefreshWccInitialUnitRows();
-        RefreshWccInitialLeaders();
+        using (WccResolverPerformance.Measure("scenario.fields.scalar", "leaders"))
+            RefreshWccInitialLeaders();
         RefreshWccInitialFieldEditorsNow();
-        RefreshInitialSideNumbers();
+        using (WccResolverPerformance.Measure("scenario.fields.scalar", "side numbers"))
+            RefreshInitialSideNumbers();
+        using var notifications = WccResolverPerformance.Measure("scenario.fields.scalar", "property notifications");
         foreach (var property in new[]
         {
             nameof(ScenarioTurnsDisplay), nameof(SideGoldDisplay), nameof(SideIncomeDisplay),

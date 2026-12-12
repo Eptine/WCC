@@ -7,10 +7,11 @@ public static partial class WccScenarioUnitInstancePlanner
 {
     // A saved catalog row alone is not an instance binding. The existing captured
     // evaluation must select that exact definition at this exact local invocation.
-    private static bool TryCapturePresetUnit(WmlStaticSourceRange unit, WmlStaticScalarOwner? owner,
+    internal static bool TryCapturePresetUnit(WmlStaticSourceRange unit, WmlStaticScalarOwner? owner,
         WmlCampaignEvaluationPlan? plan, WmlStaticScalarProjection? projection,
         IReadOnlyList<WccCampaignLocalPresetEntry> presets, out WccUnitInstanceLiteral? literal,
-        out IReadOnlyDictionary<string, string> values, out WccCampaignLocalPresetEntry? selected)
+        out IReadOnlyDictionary<string, string> values, out WccCampaignLocalPresetEntry? selected,
+        WccScenarioFieldSourceChange.PresetBinding? mapped = null)
     {
         literal = null; values = new ReadOnlyDictionary<string, string>(new Dictionary<string, string>()); selected = null;
         if (owner is null || owner.IsAmended || owner.HasUnresolvedContributions || projection?.SourceEvaluation is not { IsComplete: true } evaluation ||
@@ -29,7 +30,7 @@ public static partial class WccScenarioUnitInstancePlanner
         var invocation = new WmlStaticSourceRange(unit.Source, unit.StartOffset + token.StartOffset, token.Length);
         var calls = evaluation.Invocations.Where(call => call.Name == preset.Name && call.InvocationOrigins.Count == 1 &&
             SamePresetRange(call.InvocationOrigins[0], invocation)).ToArray();
-        if (calls.Length != 1 || calls[0].Outcome != WmlStaticInvocationOutcome.Expanded || !PresetDefinitionMatches(preset, calls[0].Definition)) return false;
+        if (calls.Length != 1 || calls[0].Outcome != WmlStaticInvocationOutcome.Expanded || !Matches(calls[0].Definition)) return false;
         var mask = unit.Text.ToCharArray();
         for (var index = token.StartOffset; index < token.StartOffset + token.Length; index++)
             if (mask[index] is not ('\r' or '\n')) mask[index] = ' ';
@@ -47,18 +48,21 @@ public static partial class WccScenarioUnitInstancePlanner
             if (template.Values.ContainsKey(pair.Key) && !FromPreset(field.Contributions[contributionIndex++])) return false;
             if (literal.Fields.ContainsKey(pair.Key) && !Local(field.Contributions[contributionIndex])) return false;
         }
+        literal = literal with { PresetInvocation = token };
         selected = preset;
         return true;
 
+        bool Matches(WmlStaticSourceRange? actual) => mapped is null ? PresetDefinitionMatches(preset, actual)
+            : actual is not null && SamePresetRange(mapped.Definition, actual);
         bool FromPreset(WmlStaticScalarContribution contribution) =>
-            contribution.AssignmentOrigin is { } assignment && Within(assignment, preset.BodyRange) &&
+            contribution.AssignmentOrigin is { } assignment && Within(assignment, mapped?.Body ?? preset.BodyRange) &&
             contribution.AssignmentOrigins.Count == 1 && contribution.CompositeAssignmentKeys.Count == 0 &&
-            contribution.ValueMappingIsExact && contribution.ValueOrigins.Count == 1 && Within(contribution.ValueOrigins[0], preset.BodyRange) &&
+            contribution.ValueMappingIsExact && contribution.ValueOrigins.Count == 1 && Within(contribution.ValueOrigins[0], mapped?.Body ?? preset.BodyRange) &&
             PresetFrames(contribution.ExpansionStack);
         bool PresetFrames(IReadOnlyList<WmlStaticExpansionFrame> frames)
         {
             var local = frames.Where(frame => frame.InvocationOrigins.Any(origin => Within(origin, unit))).ToArray();
-            return local.Length == 1 && local[0].MacroName == preset.Name && PresetDefinitionMatches(preset, local[0].Definition) &&
+            return local.Length == 1 && local[0].MacroName == preset.Name && Matches(local[0].Definition) &&
                 local[0].RequiredParameters is { Count: 0 } && local[0].OptionalParameters is { Count: 0 } &&
                 local[0].InvocationOrigins.Count == 1 && SamePresetRange(local[0].InvocationOrigins[0], invocation);
         }

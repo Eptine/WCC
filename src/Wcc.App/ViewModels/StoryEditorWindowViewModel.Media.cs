@@ -123,11 +123,14 @@ public sealed partial class StoryEditorWindowViewModel
                 var relative = Path.GetRelativePath(root!, path).Replace('\\', '/');
                 if (relative == ".." || relative.StartsWith("../", StringComparison.Ordinal) || Path.IsPathRooted(relative)) continue;
                 var reference = logicalReference ?? relative;
-                var resolved = WccAssetPathResolver.ResolveReference(Session.SourcePath, WccSourceOrigin.ImportedExternal,
-                    new WccAssetReference { Kind = kind, OwnerBlockKind = "story_part", SourceFieldKey = key,
-                        LookupPath = reference, RawValue = reference }, Session.SourceInstallPath).ResolvedAbsolutePath;
-                if (resolved is null || !string.Equals(Path.GetFullPath(resolved), path,
-                    OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                var matches = kind == WccAssetReferenceKind.Image
+                    ? ImageReferenceMatchesTargetContexts(target, reference, path)
+                    : WccAssetPathResolver.ResolveReference(Session.SourcePath, WccSourceOrigin.ImportedExternal,
+                        new WccAssetReference { Kind = kind, OwnerBlockKind = "story_part", SourceFieldKey = key,
+                            LookupPath = reference, RawValue = reference }, Session.SourceInstallPath).ResolvedAbsolutePath is { } resolved &&
+                        string.Equals(Path.GetFullPath(resolved), path,
+                            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+                if (!matches)
                     throw new InvalidOperationException("This media name resolves to a different resource in the campaign. Choose a distinct resource or upload an external copy.");
                 if (assignReference is not null) assignReference(reference);
                 else target.Field.Text = "\"" + reference.Replace("\"", "\"\"") + "\"";
@@ -137,5 +140,21 @@ public sealed partial class StoryEditorWindowViewModel
         var upload = CaptureUpload(new(target.Part.LogicalId, target.Child?.LogicalId, key, target.Scope, audioEntryId), path, sourceRevision);
         AddUpload(upload, target.Field, path, assignReference);
         Status = "Media staged. Apply, then save the scenario to copy it into the campaign.";
+    }
+
+    private bool ImageReferenceMatchesTargetContexts(MediaTarget target, string reference, string path)
+    {
+        var contexts = Session.Snapshot.Contexts.Where(context => (target.Scope is null || context.Define == target.Scope) &&
+            target.Part.AvailableDefines.Contains(context.Define) &&
+            (target.Child is null || target.Child.AvailableDefines.Contains(context.Define))).ToArray();
+        if (contexts.Length == 0) return false;
+        foreach (var context in contexts)
+        {
+            var resources = CapturePreviewImageResources(context.Define);
+            if (!resources.IsCurrent || resources.Resolve(reference).ResolvedAbsolutePath is not { } resolved ||
+                !resources.IsCurrent || !string.Equals(Path.GetFullPath(resolved), path,
+                    OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)) return false;
+        }
+        return true;
     }
 }

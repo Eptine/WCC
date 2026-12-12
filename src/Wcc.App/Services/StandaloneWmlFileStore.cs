@@ -26,6 +26,7 @@ public sealed record StandaloneWmlFileSnapshot(string Path, string Text,
 /// </summary>
 public class StandaloneWmlFileStore
 {
+    internal Func<string, bool>? IsOpenCampaignPath { get; set; }
     public static string NormalizePath(string path)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
@@ -98,6 +99,9 @@ public class StandaloneWmlFileStore
                 File.SetUnixFileMode(temporaryPath, mode);
             // Same-folder rename replaces a complete staged file. This is a
             // portable single-file save, not the guarded WorkingCopy writer.
+            cancellationToken.ThrowIfCancellationRequested();
+            if (IsOpenCampaignPath?.Invoke(destinationPath) == true)
+                throw new InvalidOperationException("This source belongs to the open campaign. Use its project editor to save the change.");
             File.Move(temporaryPath, destinationPath, overwrite: true);
             ownsTemporaryPath = false;
         }

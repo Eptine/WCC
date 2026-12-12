@@ -5,6 +5,7 @@ using System.Linq;
 using System.Globalization;
 using System.Threading.Tasks;
 using Wcc.App.ViewModels.Wcc;
+using Wcc.Core.Instrumentation;
 using Wcc.Core.Scenarios;
 using Wcc.Core.Wml;
 
@@ -73,6 +74,7 @@ public partial class ScenarioWindowViewModel
 
     private void RefreshWccInitialFieldEditorsCore()
     {
+        using var publication = WccResolverPerformance.Measure("scenario.fields.editors");
         OnPropertyChanged(nameof(HasWccScenarioFieldEditorsStatus));
         OnPropertyChanged(nameof(WccScenarioFieldEditorsStatus));
         OnPropertyChanged(nameof(HasWccInitialFieldEditorsStatus));
@@ -87,25 +89,27 @@ public partial class ScenarioWindowViewModel
             leader?.IsLegacyInline == true
                 ? ScenarioInitialFieldCatalog.LegacyInlineFields
                 : ScenarioInitialFieldCatalog.LeaderFields);
-        if (scenarioChanged)
+        if (scenarioChanged && GroupWccFieldRows(WccScenarioFieldEditors, WccScenarioFieldGroups) is { } scenarioGroups)
         {
-            WccScenarioFieldGroups = GroupWccFieldRows(WccScenarioFieldEditors);
+            WccScenarioFieldGroups = scenarioGroups;
             OnPropertyChanged(nameof(WccScenarioFieldGroups));
         }
 
-        if (sideChanged)
+        if (sideChanged && GroupWccFieldRows(WccSideFieldEditors, WccSideFieldGroups) is { } sideGroups)
         {
-            WccSideFieldGroups = GroupWccFieldRows(WccSideFieldEditors);
+            WccSideFieldGroups = sideGroups;
             OnPropertyChanged(nameof(WccSideFieldGroups));
         }
 
-        if (leaderChanged)
+        if (leaderChanged && GroupWccFieldRows(WccLeaderFieldEditors, WccLeaderFieldGroups) is { } leaderGroups)
         {
-            WccLeaderFieldGroups = GroupWccFieldRows(WccLeaderFieldEditors);
+            WccLeaderFieldGroups = leaderGroups;
             OnPropertyChanged(nameof(WccLeaderFieldGroups));
         }
-        RefreshWccFieldPresentation();
-        RefreshWccFieldImagePreviews();
+        using (WccResolverPerformance.Measure("scenario.fields.editors", "presentation"))
+            RefreshWccFieldPresentation(rowsAlreadyRefreshed: true);
+        using (WccResolverPerformance.Measure("scenario.fields.editors", "image previews"))
+            RefreshWccFieldImagePreviews();
     }
 
     private void RefreshWccInlineDraftFieldEditorsNow(IReadOnlyList<WccScenarioFieldRoute> routes)
@@ -156,26 +160,36 @@ public partial class ScenarioWindowViewModel
     private bool RefreshWccFieldRows(ObservableCollection<WccInitialFieldEditorVm> rows,
         WmlStaticScalarOwner? owner, IReadOnlyList<ScenarioInitialFieldDefinition> definitions)
     {
+        using var publication = WccResolverPerformance.Measure("scenario.fields.rows",
+            ReferenceEquals(rows, WccScenarioFieldEditors) ? "scenario" : ReferenceEquals(rows, WccSideFieldEditors) ? "side" : "leader");
         var changed = owner is null
             ? rows.Count != 0
             : rows.Count != definitions.Count ||
               rows.Any(row => !ReferenceEquals(row.Owner, owner));
         if (changed)
         {
+            using var replacement = WccResolverPerformance.Measure("scenario.fields.rows", "replace models");
             rows.Clear();
             if (owner is not null)
                 foreach (var definition in definitions)
                     rows.Add(new(this, owner, definition));
         }
 
-        foreach (var row in rows) row.Refresh();
+        WccResolverPerformance.Count("scenario.fields.rows-refreshed", rows.Count, changed ? "replaced" : "retained");
+        using (WccResolverPerformance.Measure("scenario.fields.rows", "refresh models"))
+            foreach (var row in rows) row.Refresh();
         return changed;
     }
 
-    private IReadOnlyList<WccInitialFieldEditorGroup> GroupWccFieldRows(
-        IEnumerable<WccInitialFieldEditorVm> rows) =>
-        rows.GroupBy(row => row.Definition.Group).OrderBy(group => group.Key == "Economy" ? 0 : 1)
+    private IReadOnlyList<WccInitialFieldEditorGroup>? GroupWccFieldRows(
+        IEnumerable<WccInitialFieldEditorVm> rows, IReadOnlyList<WccInitialFieldEditorGroup> current)
+    {
+        // SetFields has already published the new owner rows into the existing
+        // groups. Only a changed group list needs new outer item containers.
+        var groups = rows.GroupBy(row => row.Definition.Group).OrderBy(group => group.Key == "Economy" ? 0 : 1)
             .Select(group => GetWccFieldPresentationGroup(group.Key, group.ToArray())).ToArray();
+        return current.SequenceEqual(groups) ? null : groups;
+    }
 
     internal bool SetWccInitialFieldValue(WmlStaticScalarOwner owner, string key, string? value,
         WccScenarioFieldValueInputKind inputKind)

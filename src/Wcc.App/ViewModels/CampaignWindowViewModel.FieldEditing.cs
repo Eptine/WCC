@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -14,6 +15,11 @@ using Wcc.Core.Wml;
 
 namespace Wcc.App.ViewModels;
 
+internal sealed class CampaignEntryCatalogChangedEventArgs(WccCampaignPreparedGameplay? gameplay) : EventArgs
+{
+    internal WccCampaignPreparedGameplay? PreparedGameplay { get; set; } = gameplay;
+}
+
 public sealed record CampaignFieldSourceLocation(string SourcePath, string SourceText,
     int SelectionStart, int SelectionLength, string Description);
 
@@ -26,8 +32,9 @@ public sealed record CampaignFieldGroupVm(string Label, IReadOnlyList<WccCampaig
 public partial class CampaignWindowViewModel
 {
     private readonly object _campaignFieldGate = new();
-    private readonly WccScenarioFieldEditSession _campaignFieldSession = new();
-    internal IReadOnlyList<WccSourceSaveDiagnostics> LastCampaignBatchSaveDiagnostics => _campaignFieldSession.LastBatchSaveDiagnostics;
+    private readonly WccProjectSourceEditCoordinator _campaignSaveCoordinator = new(collectDiagnostics: true);
+    internal Func<Func<bool>, CancellationToken, Task<WccScenarioFieldBatchEditResult>>? HostedCampaignFieldSaveAsync { get; set; }
+    private Func<bool>? _canJoinDirectCampaignFieldSave;
     private readonly ObservableCollection<WccCampaignFieldEditorVm> _campaignFields = new();
     private readonly ObservableCollection<WccScenarioInlineDraft> _campaignDrafts = new();
     private readonly Dictionary<(WmlStaticScalarOwner Owner, string Key), WccScenarioFieldRoute> _campaignRoutes = new();
@@ -43,10 +50,15 @@ public partial class CampaignWindowViewModel
     private string? _contextCheckProblem;
     private WccCampaignStructureInventoryProjection? _campaignStructureInventory;
     private string? _campaignStructureInventoryAuthoringKey;
+    private bool _campaignStructureVisible = true;
+    private DeferredStructureInventory? _deferredStructureInventory;
+    private Task _deferredStructureTask = Task.CompletedTask;
+    internal WccOperationElapsedReport? LastCampaignTabPreparation { get; private set; }
     internal WccCampaignStructureInventoryProjection? CampaignStructureInventory => _campaignStructureInventory;
     // The collected writer freezes the complete shared plan, including provenance.
-    // Ordinary single-entry editors keep that same host plan after menu confirmation.
-    private WmlCampaignEvaluationPlan? EffectiveCampaignPlan => RequiresSelectedCampaignAdapter
+    // Managed navigation binds the Scenario editor to the selected entry plan as well.
+    private WmlCampaignEvaluationPlan? EffectiveCampaignPlan => RequiresSelectedCampaignAdapter ||
+        _selectedCampaignEntry is not null && ReferenceEquals(_managedChapterScenarioEntry, _selectedCampaignEntry)
         ? _selectedCampaignEntry?.Plan ?? _campaignProjection?.EffectivePlan ?? _campaignFieldConfiguration?.Plan
         : _campaignProjection?.EffectivePlan ?? _campaignFieldConfiguration?.Plan ?? _selectedCampaignEntry?.Plan;
     private WmlStaticScalarOwner? _campaignMenuOwner;
@@ -68,7 +80,22 @@ public partial class CampaignWindowViewModel
     public event EventHandler? CampaignFieldDraftsChanged;
     public event EventHandler? CampaignFieldsSaved;
     internal event EventHandler? CampaignFieldProjectionPublished;
-    public Func<Task>? CampaignFieldLibraryRefreshAsync { get; set; }
+    // Optional host timing only; scopes capture the active Save at their start.
+    internal Func<Func<string, IDisposable?>?>? CaptureSavePreparationMeasurements { get; set; }
+    private Func<Task>? _campaignFieldLibraryRefresh;
+    public Func<Task>? CampaignFieldLibraryRefreshAsync
+    {
+        get => _campaignFieldLibraryRefresh;
+        set
+        {
+            _campaignFieldLibraryRefresh = value;
+            CommittedCampaignFieldLibraryRefreshAsync = null;
+        }
+    }
+    public Func<WccCommittedSourceChangeSet, Task>? CommittedCampaignFieldLibraryRefreshAsync { get; set; }
+    internal Task RefreshCampaignLibraryAfterCommitAsync(WccCommittedSourceChangeSet? changes) =>
+        changes is not null && CommittedCampaignFieldLibraryRefreshAsync is { } committed
+            ? committed(changes) : CampaignFieldLibraryRefreshAsync?.Invoke() ?? Task.CompletedTask;
     public Func<Action, bool>? BeforeCampaignSourceNavigation { get; set; }
     public ReadOnlyObservableCollection<WccCampaignFieldEditorVm> CampaignFields => _campaignFieldView ??= new(_campaignFields);
     // UI bindings retain their live observable view. Host readers instead take
@@ -99,7 +126,8 @@ public partial class CampaignWindowViewModel
     private bool _campaignUiLoading;
     private long _campaignUiLoadingGeneration;
     public bool IsCampaignUiLoading => _campaignUiLoading;
-    public string? CampaignUiLoadingStatus => IsCampaignUiLoading ? "Reading campaign menu fields…" : null;
+    public string? CampaignUiLoadingStatus => !IsCampaignUiLoading ? null :
+        _deferredStructureInventory is not null ? "Reading campaign structure…" : "Reading campaign menu fields…";
     private void SetCampaignUiLoading(bool loading)
     {
         _campaignUiLoading = loading;
@@ -120,7 +148,7 @@ public partial class CampaignWindowViewModel
     public bool CanDiscardCampaignFieldDrafts => HasCampaignSourceDrafts && !IsCampaignFieldSaveBusy;
     public bool HasCampaignSourceChanges => _campaignHasRawSourceChanges;
     public string CampaignFieldGuidance => GetCampaignDraftBindingProblem() ?? _campaignFieldStatus ??
-        "Edit values directly. Save checks the collected changes in the campaign menu and every declared play context.";
+        "Edit values directly. Save writes the pending campaign changes together.";
     public string CampaignFieldDraftSummary => (_campaignDrafts.Count + CampaignStructurePendingChanges.Count + CampaignCreditsPendingChanges.Count + CampaignPresetPendingChanges.Count + CampaignScenarioCreationPendingChanges.Count + CampaignUnitTypeCreationPendingChanges.Count + CampaignPackagePendingChanges.Count) + " pending campaign source changes.";
     public string? CampaignFieldReviewSummary => _campaignReviewSummary;
     public bool HasCampaignFieldReview => !string.IsNullOrWhiteSpace(_campaignReviewSummary);
@@ -153,7 +181,11 @@ public partial class CampaignWindowViewModel
     public Task WaitForCampaignFieldProjectionAsync(CancellationToken cancellationToken = default)
     {
         lock (_campaignFieldGate)
-            return (_campaignProjectionDeferralCompletion?.Task ?? _campaignProjectionTask).WaitAsync(cancellationToken);
+        {
+            var projection = _campaignProjectionDeferralCompletion?.Task ?? _campaignProjectionTask;
+            return (_deferredStructureTask.IsCompleted ? projection :
+                Task.WhenAll(projection, _deferredStructureTask)).WaitAsync(cancellationToken);
+        }
     }
     public async Task WaitForCampaignFieldSaveAsync(CancellationToken cancellationToken = default)
     {
@@ -164,6 +196,9 @@ public partial class CampaignWindowViewModel
     {
         CollectedSaveAuthorityChanging?.Invoke();
         _campaignFieldGeneration++;
+        _deferredStructureInventory = null;
+        _deferredStructureTask = Task.CompletedTask;
+        LastCampaignTabPreparation = null;
         _contextCheckProjection = null;
         _contextCheckOwner = null;
         _contextCheckPlan = null;
@@ -171,7 +206,7 @@ public partial class CampaignWindowViewModel
         _campaignProjectionCancellation?.Cancel();
         _campaignProjectionCancellation?.Dispose();
         _campaignProjectionCancellation = null;
-        _campaignFieldSession.Invalidate();
+        _campaignSaveCoordinator.InvalidateSession();
         SetCampaignUiLoading(false);
     }
 
@@ -179,10 +214,11 @@ public partial class CampaignWindowViewModel
     {
         lock (_campaignFieldGate)
         {
+            _campaignModelFields = null;
             RetireCampaignProjectionDeferrals();
             _campaignLoadRequestVersion++;
             RevokeCampaignFieldAuthority();
-            _campaignHasRawSourceChanges = false;
+            _campaignHasRawSourceChanges = HasAppliedCampaignRawEdit;
             _campaignProjection = null;
             _campaignProjectionBinding = null;
             if (_campaignSaveTask is { IsCompleted: true }) _campaignSaveTask = null;
@@ -244,10 +280,17 @@ public partial class CampaignWindowViewModel
         CampaignFieldConfiguration configuration, WccLibrarySnapshot snapshot, WccPackageRevisionId root,
         WccCampaignAuthoringMetadata? authoring, string authoringKey, long generation, CancellationToken cancellationToken)
     {
+        var measurePhase = CaptureCampaignPreparationMeasurements(generation);
+        var loaded = ReferenceEquals(project, _campaignProjectionBinding?.Project)
+            ? LoadedCampaignSourceCapture : null;
+        var (displayPublication, deferHiddenStructure) = CaptureCommittedGameplayPublication(project, snapshot, generation);
+        using var preparationMeasurement = measurePhase?.Invoke("Prepare campaign menu and authoring catalogs");
         // Register the task before any cached capture or publication callback can rebind this host.
-        await Task.Yield();
+        using (measurePhase?.Invoke("Wait for campaign preparation continuation"))
+            await Task.Yield();
         var catalogChanged = false;
         var projectionPublished = false;
+        WccCampaignPreparedGameplay? preparedGameplay = null;
         try
         {
             var catalog = ReusableCampaignEntryCatalog(configuration, source);
@@ -256,14 +299,18 @@ public partial class CampaignWindowViewModel
                 var canOverlay = snapshot.RevisionsById.TryGetValue(root, out var revision) &&
                                  snapshot.PackagesById.TryGetValue(revision.PackageId, out var package) &&
                                  package.StorageMode == WccPackageStorageMode.WorkingCopy;
-                var freshCapture = await WccStaticSourceCapture.CaptureAsync(snapshot, root, source.Path,
-                    canOverlay ? [source] : null, cancellationToken, configuration.AddonsRoot);
+                WccStaticSourceCaptureResult freshCapture;
+                using (WccStaticSourceCapture.UseOpenPackageDependencies(canOverlay ? loaded : null))
+                    freshCapture = await MeasureCampaignPreparationAsync(measurePhase, "Capture campaign sources", () =>
+                        WccStaticSourceCapture.CaptureAsync(snapshot, root, source.Path,
+                            canOverlay ? [source] : null, cancellationToken, configuration.AddonsRoot));
                 // External inspection reads its exact indexed disk source. It must not
                 // replace a stale opened main with newly indexed text behind the UI.
                 if (!canOverlay && freshCapture.EntrySource is { } captured &&
                     (!SamePresentationSource(captured, source) || captured.Text != source.Text))
                     throw new InvalidOperationException("The campaign source changed. Reopen its main file before reading its menu and scenarios.");
-                catalog = await Task.Run(() => WccCampaignEntryCatalog.Project(freshCapture, configuration.Plan, cancellationToken), cancellationToken);
+                catalog = await MeasureCampaignPreparationAsync(measurePhase, "Read campaign menu", () =>
+                    Task.Run(() => WccCampaignEntryCatalog.Project(freshCapture, configuration.Plan, cancellationToken), cancellationToken));
             }
             var capture = catalog.Capture;
             var projection = catalog.Menu;
@@ -277,9 +324,29 @@ public partial class CampaignWindowViewModel
             var needsSelectedDisplay = selectedEntry is not null && (catalog.Entries.Count > 1 ||
                 selectedEntry.OwnerSource is not { } ownerSource || !SamePresentationSource(ownerSource, source) ||
                 selectedEntry.AuthoredCampaignSpan is null);
-            var inventory = await Task.Run(() => needsSelectedDisplay
-                ? WccCampaignStructureInventory.ProjectSelectedEntry(catalog, selectedEntry!, authoring, cancellationToken)
-                : WccCampaignStructureInventory.Project(capture, projection, selectedPlan, authoring, cancellationToken), cancellationToken);
+            // An ordinary literal menu retains its own inventory/plan. Only a
+            // uniquely selected entry can supply a checked gameplay request.
+            var displayEntry = needsSelectedDisplay ? committedEntry : catalog.Entries.Count == 1 ? selectedEntry : null;
+            var deferInventory = deferHiddenStructure && !_campaignStructureVisible &&
+                !needsSelectedDisplay && catalog.Entries.Count == 1 && !RequiresManagedChapterScenarioNavigation;
+            var inventory = deferInventory ? null : await MeasureCampaignPreparationAsync(measurePhase, "Read campaign structure inventory", () => Task.Run(() =>
+            {
+                WccCommittedGameplayBaselines? checkedGameplay = null;
+                if (displayPublication is not null && displayEntry is not null && configuration.ProjectIdentity is { } projectId &&
+                    configuration.Session.RootPath is { } projectRoot)
+                {
+                    using var bindingMeasurement = measurePhase?.Invoke("Verify committed gameplay inputs");
+                    checkedGameplay = displayPublication.Coordinator.GetCommittedGameplayBaselines(displayPublication.Changes,
+                        projectId, projectRoot, configuration.RuntimeIdentity, configuration.AddonsRoot,
+                        snapshot, root, displayEntry, cancellationToken);
+                    displayPublication.Measurements?.ObserveCampaignDisplayBinding(checkedGameplay);
+                }
+                return needsSelectedDisplay
+                    ? WccCampaignStructureInventory.ProjectSelectedEntry(catalog, selectedEntry!, authoring,
+                        cancellationToken, checkedGameplay, out preparedGameplay)
+                    : WccCampaignStructureInventory.Project(capture, projection, selectedPlan, authoring,
+                        cancellationToken, displayEntry, checkedGameplay);
+            }, cancellationToken));
             WccSelectedCampaignEntryAdapter? selectedAdapter = null;
             if (needsSelectedDisplay && selectedEntry is not null)
             {
@@ -287,8 +354,9 @@ public partial class CampaignWindowViewModel
                 catch (InvalidOperationException) { /* Display stays available; ordinary capability checks explain unsupported provenance. */ }
                 if (selectedAdapter is not null) projection = selectedAdapter.Menu;
             }
-            var presets = await Task.Run(() => WccCampaignLocalPresetCatalog.Build(capture,
-                selectedPlan, catalog.Entries.Select(entry => entry.Plan).OfType<WmlCampaignEvaluationPlan>().ToArray()), cancellationToken);
+            var presets = await MeasureCampaignPreparationAsync(measurePhase, "Read campaign local presets", () => Task.Run(() => WccCampaignLocalPresetCatalog.Build(capture,
+                selectedPlan, catalog.Entries.Select(entry => entry.Plan).OfType<WmlCampaignEvaluationPlan>().ToArray()), cancellationToken));
+            using var publicationMeasurement = measurePhase?.Invoke("Publish campaign menu and authoring catalogs");
             lock (_campaignFieldGate)
             {
                 if (cancellationToken.IsCancellationRequested || generation != _campaignFieldGeneration ||
@@ -319,6 +387,7 @@ public partial class CampaignWindowViewModel
                 _campaignPresetCaptureComplete = capture.IsCaptureComplete;
                 _campaignStructureInventory = inventory;
                 _campaignStructureInventoryAuthoringKey = AuthoringKey(_campaignAuthoring);
+                _deferredStructureInventory = deferInventory ? new(binding, catalog, selectedPlan, _campaignAuthoring, cancellationToken) : null;
                 _campaignProjectionDocument = document;
                 _campaignMenuOwner = _selectedCampaignEntry?.Owner ?? (document is null ? null : CampaignInitialFieldProjector.BindAuthoredCampaign(projection, document));
                 _campaignRoutes.Clear();
@@ -360,11 +429,107 @@ public partial class CampaignWindowViewModel
             lock (_campaignFieldGate)
                 if (generation == _campaignFieldGeneration && generation == _campaignUiLoadingGeneration)
                 {
-                    SetCampaignUiLoading(false);
-                    if (catalogChanged) CampaignEntryCatalogChanged?.Invoke(this, EventArgs.Empty);
-                    if (projectionPublished) CampaignFieldProjectionPublished?.Invoke(this, EventArgs.Empty);
+                    using (measurePhase?.Invoke("Publish campaign readiness"))
+                        SetCampaignUiLoading(false);
+                    if (catalogChanged)
+                        using (measurePhase?.Invoke("Notify campaign catalog change"))
+                        {
+                            var args = new CampaignEntryCatalogChangedEventArgs(preparedGameplay);
+                            try { CampaignEntryCatalogChanged?.Invoke(this, args); }
+                            finally { args.PreparedGameplay = null; }
+                        }
+                    if (projectionPublished)
+                        using (measurePhase?.Invoke("Notify campaign projection"))
+                            CampaignFieldProjectionPublished?.Invoke(this, EventArgs.Empty);
                 }
         }
+        // Campaign can become visible while this capture is preparing its other
+        // catalogs. Complete the same generation before reporting it ready.
+        Task structure;
+        lock (_campaignFieldGate)
+            structure = _campaignStructureVisible && generation == _campaignFieldGeneration
+                ? StartDeferredStructureInventory() : Task.CompletedTask;
+        await structure;
+    }
+
+    private sealed record DeferredStructureInventory(CampaignDraftBinding Binding, WccCampaignEntryCatalogProjection Catalog,
+        WmlCampaignEvaluationPlan? Plan, WccCampaignAuthoringMetadata? Authoring, CancellationToken Cancellation);
+
+    internal void SetCampaignStructureVisible(bool visible)
+    {
+        lock (_campaignFieldGate)
+        {
+            _campaignStructureVisible = visible;
+            if (visible) StartDeferredStructureInventory();
+        }
+    }
+
+    private Task StartDeferredStructureInventory()
+    {
+        if (_deferredStructureInventory is { } request && _deferredStructureTask.IsCompleted)
+            _deferredStructureTask = ReadDeferredStructureInventoryAsync(request);
+        return _deferredStructureTask;
+    }
+
+    private async Task ReadDeferredStructureInventoryAsync(DeferredStructureInventory request)
+    {
+        var started = Stopwatch.GetTimestamp();
+        var outcome = "incomplete";
+        var retryOnOpen = false;
+        await Task.Yield();
+        bool Current() => ReferenceEquals(request, _deferredStructureInventory) &&
+            IsCurrentCampaignBinding(request.Binding) && ReferenceEquals(request.Catalog, _campaignEntryCatalog) &&
+            AuthoringKey(request.Authoring) == AuthoringKey(_campaignAuthoring) && !request.Cancellation.IsCancellationRequested;
+        try
+        {
+            lock (_campaignFieldGate)
+            {
+                if (!Current()) return;
+                SetCampaignUiLoading(true);
+            }
+            var inventory = await Task.Run(() => WccCampaignStructureInventory.Project(request.Catalog.Capture,
+                request.Catalog.Menu, request.Plan, request.Authoring, request.Cancellation), request.Cancellation);
+            lock (_campaignFieldGate)
+            {
+                if (!Current()) return;
+                _campaignStructureInventory = inventory;
+                _dependencyPresentationBinding = null;
+                RefreshCampaignStructure();
+                RaiseCampaignStructureChanged();
+                RaiseCampaignPresentationChanged();
+                OnPropertyChanged(nameof(CampaignDifficulties));
+                outcome = "completed";
+            }
+        }
+        catch (OperationCanceledException) when (request.Cancellation.IsCancellationRequested) { }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
+        {
+            lock (_campaignFieldGate)
+                if (Current())
+                {
+                    _campaignStructureValidation = "Campaign structure could not be read: " + error.Message;
+                    retryOnOpen = true;
+                    RaiseCampaignStructureChanged();
+                }
+        }
+        finally
+        {
+            lock (_campaignFieldGate)
+                if (ReferenceEquals(request, _deferredStructureInventory))
+                {
+                    if (Current()) LastCampaignTabPreparation = new("Campaign tab preparation (structure inventory)",
+                        Stopwatch.GetElapsedTime(started), outcome);
+                    if (!retryOnOpen) _deferredStructureInventory = null;
+                    SetCampaignUiLoading(false);
+                }
+        }
+    }
+
+    private static async Task<T> MeasureCampaignPreparationAsync<T>(Func<string, IDisposable?>? measurePhase,
+        string name, Func<Task<T>> prepare)
+    {
+        using var measurement = measurePhase?.Invoke(name);
+        return await prepare();
     }
 
     internal WccScenarioFieldRoute? GetCampaignFieldRoute(WmlStaticScalarOwner owner, string key)
@@ -394,8 +559,8 @@ public partial class CampaignWindowViewModel
         if (_changingCampaignPresets) return "Finish the current preset draft update before editing.";
         if ((_changingCampaignScenarioCreation || _changingCampaignUnitTypeCreation)) return "Finish the current new scenario draft update before editing.";
         if (IsReadOnly || _campaignFieldConfiguration?.Session.CanWrite != true) return "This campaign is open read-only; source remains available for inspection.";
-        if (IsCampaignFieldSaveBusy || _campaignFieldSession.IsBusy) return "Finish the current campaign save before editing.";
-        if (_campaignFieldSession.Recovery is not null) return "A previous save requires source recovery before editing.";
+        if (IsCampaignFieldSaveBusy) return "Finish the current campaign save before editing.";
+        if (_collectedSaveRecoveryPending) return "A previous save requires source recovery before editing.";
         if (_campaignHasRawSourceChanges) return "Save source changes before editing resolved campaign fields.";
         if (_publishingCampaignProjection || _campaignProjectionBinding is not { } projectionBinding ||
             !IsCurrentCampaignBinding(projectionBinding)) return "Resolving the current campaign source and context…";
@@ -546,18 +711,30 @@ public partial class CampaignWindowViewModel
         if (owner.ResolveField(definition.Key).State != WmlStaticScalarResolutionState.ProvenAbsent) return null;
         if (definition.Default.Value is { } value) return value;
         if (definition.Key is not ("start_year" or "end_year")) return null;
-        string? Dependency(string key)
+        if (definition.Key == "start_year") return CampaignDateDependency(owner, "year", out _);
+        var start = CampaignDateDependency(owner, "start_year", out var startAbsent);
+        return startAbsent ? CampaignDateDependency(owner, "year", out _) : start;
+    }
+
+    private string? CampaignDateDependency(WmlStaticScalarOwner owner, string key, out bool absent)
+    {
+        absent = false;
+        var row = _campaignFields.FirstOrDefault(field => ReferenceEquals(field.Owner, owner) && field.Key == key);
+        if (row is not null && TryGetCampaignTextInput(row, false, out var typed))
+            return WccScenarioFieldValueCodec.ValidateInput(row.Definition, typed) is null ? typed : null;
+        var draft = FindCampaignFieldDraft(GetCampaignFieldRoute(owner, key));
+        if (draft is { Operation: WmlFieldOperation.Remove })
         {
-            var draft = FindCampaignFieldDraft(GetCampaignFieldRoute(owner, key));
-            if (draft is not null) return draft.Operation != WmlFieldOperation.Remove && draft.ValidationError is null &&
-                draft.ValueInputKind == WccScenarioFieldValueInputKind.Literal ? draft.Text : null;
-            var resolution = owner.ResolveField(key);
-            return resolution.State == WmlStaticScalarResolutionState.Known ? WccScenarioFieldValueCodec.DecodeLiteral(resolution.ValueText) : null;
+            if (!CampaignInitialFieldCatalog.TryGet(key, out var dependency) ||
+                !WccCampaignFieldEditorVm.TryReadValueAfterRemoval(draft.Route, dependency, out var predecessor)) return null;
+            absent = predecessor is null;
+            return absent ? null : WccScenarioFieldValueCodec.DecodeLiteral(predecessor);
         }
-        if (definition.Key == "start_year") return Dependency("year");
-        var startDraft = FindCampaignFieldDraft(GetCampaignFieldRoute(owner, "start_year"));
-        if (startDraft is not null) return Dependency("start_year");
-        return owner.ResolveField("start_year").State == WmlStaticScalarResolutionState.ProvenAbsent ? Dependency("year") : Dependency("start_year");
+        if (draft is not null) return draft.ValidationError is null &&
+            draft.ValueInputKind == WccScenarioFieldValueInputKind.Literal ? draft.Text : null;
+        var resolution = owner.ResolveField(key);
+        absent = resolution.State == WmlStaticScalarResolutionState.ProvenAbsent;
+        return resolution.State == WmlStaticScalarResolutionState.Known ? WccScenarioFieldValueCodec.DecodeLiteral(resolution.ValueText) : null;
     }
 
     internal CampaignFieldSourceLocation? GetCampaignFieldSourceLocation(WmlStaticScalarOwner owner, string key)
@@ -577,8 +754,11 @@ public partial class CampaignWindowViewModel
     {
         lock (_campaignFieldGate)
         {
-            if (_campaignSaveTask is { IsCompleted: false } running) return running;
+            if (_campaignSaveTask is { IsCompleted: false } running)
+                return _canJoinDirectCampaignFieldSave?.Invoke() == false
+                    ? Task.FromResult(ChangedCampaignFieldSave()) : running.WaitAsync(cancellationToken);
             var completion = new TaskCompletionSource<WccScenarioFieldBatchEditResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _canJoinDirectCampaignFieldSave = null;
             _campaignSaveTask = completion.Task;
             _ = CompleteCampaignFieldSaveAsync(completion, cancellationToken);
             return _campaignSaveTask;
@@ -589,106 +769,123 @@ public partial class CampaignWindowViewModel
     {
         try { completion.TrySetResult(await SaveCampaignFieldDraftsCoreAsync(cancellationToken)); }
         catch (Exception exception) { completion.TrySetException(exception); }
+        finally
+        {
+            lock (_campaignFieldGate)
+                if (ReferenceEquals(_campaignSaveTask, completion.Task)) _canJoinDirectCampaignFieldSave = null;
+        }
     }
     private async Task<WccScenarioFieldBatchEditResult> SaveCampaignFieldDraftsCoreAsync(CancellationToken cancellationToken)
     {
-        if (!CommitCampaignTextInputs(out var inputProblem)) return RefuseCampaignSave(inputProblem!);
-        if (HasSelectedCampaignEntryDrafts) return RefuseCampaignSave("Use the global Save to check the selected campaign's source changes together.");
-        if (HasCampaignStructureDrafts || HasCampaignCreditsDrafts || HasCampaignPresetDrafts || HasCampaignScenarioCreationDraft || HasCampaignUnitTypeCreationDraft) return RefuseCampaignSave("Use the global Save button to check campaign presentation, credits, presets, new scenarios, unit types and field changes together.");
-        if (!HasCampaignFieldDrafts) return new(WccScenarioFieldEditStatus.InvalidRequest, "There are no campaign field drafts to save.");
-        if (GetCampaignDraftBindingProblem() is { } stale) return RefuseCampaignSave(stale);
-        if (_campaignDrafts.FirstOrDefault(draft => draft.ValidationError is not null)?.ValidationError is { } validation)
-            return RefuseCampaignSave(validation);
-        if (GetCampaignFieldBlockReason(_campaignDrafts[0].Route) is { } problem) return RefuseCampaignSave(problem);
-        var binding = _campaignDraftBinding!;
-        var configuration = binding.Configuration;
-        var owner = _campaignMenuOwner!;
-        var state = new WccScenarioFieldEditSessionState(configuration.ProjectIdentity!, configuration.Session.RootPath!,
-            configuration.RootRevision!.Value.Value.ToString(), true, configuration.Snapshot!, configuration.RootRevision.Value,
-            _campaignProjection!.Source!, EffectiveCampaignPlan, _campaignProjection.Context, owner,
-            configuration.AddonsRoot, configuration.RuntimeIdentity) { ReviewScope = WccScenarioFieldReviewScope.CampaignMenu, EntryReview = CurrentCampaignEntryReview };
-        var proposals = _campaignDrafts.Select(BuildCampaignFieldProposal).ToArray();
-        _campaignSaveBusy = true;
-        _campaignFieldStatus = Status = "Checking and saving campaign fields…";
-        RaiseCampaignFieldsChanged();
-        WccScenarioFieldBatchEditResult? savedResult = null;
+        var hosted = HostedCampaignFieldSaveAsync;
+        if (!IsCampaignFieldSaveBusy || hosted is null)
+        {
+            if (!CommitCampaignTextInputs(out var inputProblem)) return RefuseCampaignSave(inputProblem!);
+            if (HasSelectedCampaignEntryDrafts) return RefuseCampaignSave("Use the global Save to check the selected campaign's source changes together.");
+            if (HasCampaignStructureDrafts || HasCampaignCreditsDrafts || HasCampaignPresetDrafts || HasCampaignScenarioCreationDraft || HasCampaignUnitTypeCreationDraft) return RefuseCampaignSave("Use the global Save button to check campaign presentation, credits, presets, new scenarios, unit types and field changes together.");
+            if (!HasCampaignFieldDrafts) return new(WccScenarioFieldEditStatus.InvalidRequest, "There are no campaign field drafts to save.");
+        }
+        _canJoinDirectCampaignFieldSave = CaptureCampaignFieldSaveBinding();
+        if (hosted is not null) return await hosted(_canJoinDirectCampaignFieldSave, cancellationToken);
+        var editor = CaptureCollectedCampaignSave(out var problem);
+        if (editor is null) return RefuseCampaignSave(problem ?? "The campaign changes could not be collected.");
+        WccScenarioFieldBatchEditResult? committed = null;
         try
         {
-            Task<WccScenarioFieldBatchEditResult> operation;
-            lock (_campaignFieldGate)
-            {
-                if (!IsCurrentCampaignBinding(binding) || IsReadOnly || _campaignFieldConfiguration?.Session.CanWrite != true)
-                    return RefuseCampaignSave("The campaign source or access changed before checking. Drafts are retained.");
-                // Register authority while holding the host gate. Any later host
-                // revocation reaches this registered session before persistence.
-                operation = _campaignFieldSession.SaveBatchAsync(state, proposals, cancellationToken);
-            }
-            var result = await operation;
-            if (!result.IsSuccess)
-            { _campaignFieldStatus = Status = result.Diagnostic; return result; }
-            savedResult = result;
-            if (result.Candidate is not { } candidate) return RefuseCampaignSave("The saved campaign candidate is unavailable.");
-            var text = candidate.CandidateSource.Text;
+            editor.Begin("Checking and saving campaign fields…");
+            if (!editor.IsCurrent() ||
+                !await _campaignSaveCoordinator.SetSessionAsync([editor.State], cancellationToken) || !editor.IsCurrent())
+                return RefuseCampaignSave("The campaign source or access changed before checking. Drafts are retained.");
 
-            lock (_campaignFieldGate)
+            var prepared = await Task.Run(async () => await _campaignSaveCoordinator.PrepareAsync([editor.Request], cancellationToken),
+                cancellationToken);
+            if (!prepared.IsPrepared || prepared.Ticket is null)
             {
-                if (!ReferenceEquals(binding.Project, _project) || !ReferenceEquals(binding.Document, _project?.Campaign)) return result;
-                SourceChanging?.Invoke();
-                if (!ReferenceEquals(binding.Project, _project) || !ReferenceEquals(binding.Document, _project?.Campaign)) return result;
-                PublishSavedCampaignMenuSource(text, state.Source.Path);
-                _campaignHasRawSourceChanges = false;
-                _campaignDrafts.Clear();
-                _campaignDraftBinding = null;
-                _campaignProjection = null;
-                _campaignStructureInventory = null;
-                _campaignMenuOwner = null;
-                _campaignRoutes.Clear();
-                _campaignReviewSummary = BuildCampaignReviewSummary(result.Review);
-                if (_project?.Campaign is not null) RunUiSync(RefreshLegacyCampaignFields);
-                _campaignFieldStatus = Status = "Refreshing campaign preview…";
-                RaiseCampaignFieldsChanged();
-                CampaignFieldsSaved?.Invoke(this, EventArgs.Empty);
+                if (prepared.Status == WccProjectSourceEditStatus.RecoveryRequired) BlockCollectedSaveForRecovery();
+                _campaignFieldStatus = Status = prepared.Diagnostic;
+                return prepared.AsCampaignFieldBatchResult(editor.State.Source);
             }
-            if (CampaignFieldLibraryRefreshAsync is { } refresh) await refresh();
+            if (!editor.IsCurrent())
+                return RefuseCampaignSave("The campaign source or access changed while checking. Drafts are retained.");
+
+            var saved = await Task.Run(async () => await _campaignSaveCoordinator.CommitAsync(prepared.Ticket, cancellationToken),
+                cancellationToken);
+            var result = saved.AsCampaignFieldBatchResult(editor.State.Source);
+            if (!result.IsSuccess)
+            {
+                if (saved.Status == WccProjectSourceEditStatus.RecoveryRequired) BlockCollectedSaveForRecovery();
+                _campaignFieldStatus = Status = result.Diagnostic;
+                return result;
+            }
+            committed = result;
+            // Once committed, cancellation cannot skip readback and publication.
+            var text = await File.ReadAllTextAsync(editor.State.Source.Path);
+            if (result.Candidate?.CandidateSource.Text != text || !editor.CanPublish() || !editor.Publish(text))
+            {
+                _campaignFieldStatus = Status = "Campaign changes were saved, but the source or editing context changed before publication. Reload the campaign.";
+                return result;
+            }
+            RememberCampaignFieldSaveReview(result.Review);
+            await RefreshCampaignLibraryAfterCommitAsync(result.CommittedChanges);
             _campaignFieldStatus = Status = "Campaign changes saved.";
             return result;
         }
         catch (OperationCanceledException)
         {
-            if (savedResult is not null)
-            { _campaignFieldStatus = Status = "Campaign changes were saved; the preview refresh was cancelled."; return savedResult; }
+            if (committed is not null)
+            { _campaignFieldStatus = Status = "Campaign changes were saved; the preview refresh was cancelled."; return committed; }
             return RefuseCampaignSave("The campaign check was cancelled. Drafts are retained.");
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
         {
-            if (savedResult is not null)
-            { _campaignFieldStatus = Status = "Campaign changes were saved; the preview could not refresh: " + exception.Message; return savedResult; }
+            if (committed is not null)
+            { _campaignFieldStatus = Status = "Campaign changes were saved; the preview could not refresh: " + exception.Message; return committed; }
             return RefuseCampaignSave("Could not finish the campaign save: " + exception.Message);
         }
         finally
         {
-            lock (_campaignFieldGate)
-            {
-                _campaignSaveBusy = false;
-                if (!HasCampaignSourceDrafts) { RevokeCampaignFieldAuthority(); StartCampaignFieldProjection(); }
-                RaiseCampaignFieldsChanged();
-            }
+            _campaignSaveCoordinator.InvalidateSession();
+            editor.End();
         }
     }
+    internal static WccScenarioFieldBatchEditResult ChangedCampaignFieldSave() => new(WccScenarioFieldEditStatus.StaleSession,
+        "The current campaign or drafts differ from the Save already in progress. Your pending changes remain open.");
+
+    internal Func<bool> CaptureCampaignFieldSaveBinding()
+    {
+        lock (_campaignFieldGate)
+        {
+            var generation = _campaignLoadRequestVersion;
+            var binding = _campaignDraftBinding;
+            var drafts = _campaignDrafts.ToArray();
+            // Publication clears the submitted drafts. Any subsequent draft belongs
+            // to a different operation, even when it repeats the same field and value.
+            return () =>
+            {
+                lock (_campaignFieldGate)
+                    return generation == _campaignLoadRequestVersion && (!HasCampaignSourceDrafts ||
+                        !HasCampaignBufferedText && ReferenceEquals(binding, _campaignDraftBinding) &&
+                        drafts.SequenceEqual(_campaignDrafts, ReferenceEqualityComparer.Instance));
+            };
+        }
+    }
+
     private WccScenarioFieldBatchEditResult RefuseCampaignSave(string diagnostic)
     {
         _campaignFieldStatus = Status = diagnostic;
         RaiseCampaignFieldsChanged();
         return new(WccScenarioFieldEditStatus.InvalidRequest, diagnostic);
     }
-    private static string? BuildCampaignReviewSummary(WccScenarioFieldBatchReviewResult? review)
+    internal void RememberCampaignFieldSaveReview(WccScenarioFieldBatchReviewResult? review)
     {
-        if (review is null) return null;
+        if (review is null) return;
         var lines = review.Fields.SelectMany(field => field.Contexts.Select(context => field.Route.Key + " (" +
             context.DisplayName + "): " + (context.OldValue ?? "absent") + " → " + (context.NewValue ?? "absent"))).ToList();
         if (review.CoupledEffectCount > 0) lines.Add(review.CoupledEffectCount + " additional resolved values changed through the same source.");
         lines.AddRange(review.Contexts.SelectMany(context => context.CoupledEffects.Select(effect => context.DisplayName + ": " + effect)));
-        return string.Join(Environment.NewLine, lines);
+        _campaignReviewSummary = string.Join(Environment.NewLine, lines);
+        OnPropertyChanged(nameof(CampaignFieldReviewSummary));
+        OnPropertyChanged(nameof(HasCampaignFieldReview));
     }
 
     private bool IsPathInsideCampaignRoot(string path)

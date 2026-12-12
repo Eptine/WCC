@@ -1,6 +1,7 @@
 using System;
 using System.Threading;
 using System.Threading.Tasks;
+using Wcc.App.ViewModels.Wcc;
 using Wcc.Core.Wml;
 
 namespace Wcc.App.ViewModels;
@@ -33,7 +34,7 @@ public partial class AppShellViewModel
             CampaignEditor.HasCampaignSourceDrafts || CampaignEditor.IsCampaignFieldSaveBusy ||
             CampaignEditor.HasCampaignSourceChanges || ScenarioEditor.HasWccInlineDrafts ||
             ScenarioEditor.IsWccInlineSaveBusy || ScenarioEditor.HasWccMusicScheduleDrafts || ScenarioEditor.HasWccSourceRecipeDrafts ||
-            _campaignEditorDirty || _scenarioEditorDirty || _unitEditorDirty || _libraryUnitEditorDirty)
+            _campaignEditorDirty || HasScenarioWorkingCopyChanges || _unitEditorDirty || _libraryUnitEditorDirty)
         {
             Status = "The project or editing context changed. Reopen project export.";
             return false;
@@ -43,6 +44,7 @@ public partial class AppShellViewModel
 
     private void ConfigureCampaignFieldHost()
     {
+        UnitEditor.ConfigureUnitConditionPlan(UnitSession.Scope == WccEditorSessionScope.Project ? _campaignFieldEvaluationPlan : null);
         using var projectionBatch = CampaignEditor.DeferCampaignFieldProjection();
         CampaignEditor.CampaignPresetSharedRawCapability = CanEditSavedCampaignPresetRaw;
         CampaignEditor.CampaignPresetSharedRawFactory = CreateSavedCampaignPresetRawDocument;
@@ -65,8 +67,8 @@ public partial class AppShellViewModel
         ScenarioEditor.ConfigureWccDifficultyFields(_scenarioDifficultyCampaignMain, selectedAuthoring);
         CampaignEditor.ConfigureCampaignFieldEditing(
             ProjectSession,
-            LibrarySnapshot,
-            LibrarySnapshot is { } snapshot ? FindCurrentProjectRevisionId(snapshot) : null,
+            ProjectSourceSnapshot,
+            ProjectSourceSnapshot is { } snapshot ? FindCurrentProjectRevisionId(snapshot) : null,
             _campaignFieldEvaluationPlan,
             _currentProjectMetadata?.ProjectId.Value.ToString() ?? ProjectSession.RootPath,
             profile?.AddonsPath,

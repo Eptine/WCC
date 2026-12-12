@@ -8,7 +8,12 @@ namespace Wcc.Core.Wml.Checking;
 public sealed class WmlReferenceCheckModule : IWmlCheckEvidenceModule
 {
     private readonly WmlCheckReferenceContext? _context;
+    private readonly WmlCampaignCheckCache.Run? _cache;
+    private readonly Func<WmlStaticEvaluationResult, CancellationToken, WmlStaticScalarProjection>? _projection;
     public WmlReferenceCheckModule(WmlCheckReferenceContext? context = null) => _context = context;
+    internal WmlReferenceCheckModule(WmlCheckReferenceContext? context, WmlCampaignCheckCache.Run? cache,
+        Func<WmlStaticEvaluationResult, CancellationToken, WmlStaticScalarProjection> projection)
+    { _context = context; _cache = cache; _projection = projection; }
     public WmlCheckModuleId Id => WmlCheckModuleId.References;
 
     public void Check(IReadOnlyList<WmlCheckDocument> documents,
@@ -30,7 +35,7 @@ public sealed class WmlReferenceCheckModule : IWmlCheckEvidenceModule
         var supportDocuments = (_context?.Sources ?? [])
             .Where(source => !authoredPaths.Contains(source.Path))
             .GroupBy(source => source.Path, OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
-            .Select(group => new WmlCheckDocument(group.First(), cancellationToken));
+            .Select(group => _cache?.Document(group.First(), cancellationToken) ?? new WmlCheckDocument(group.First(), cancellationToken));
         foreach (var document in documents.Concat(supportDocuments))
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -97,7 +102,7 @@ public sealed class WmlReferenceCheckModule : IWmlCheckEvidenceModule
                     if (suppressed) continue;
                     diagnostics.Add(Diagnostic("refs.macro.not-found", WmlCheckSeverity.Warning, location,
                         $"No declaration for '{reference.Name}' was found in the captured sources.",
-                        "Core, dependency or included sources outside this capture may provide this macro. Missing from this selection does not prove it is undefined in the campaign." + ContextDetails()));
+                        "Core, dependency or included sources outside this capture may provide this macro. Missing from this selection does not prove it is undefined in the campaign. Check the spelling, include order and active conditions before adding a definition." + ContextDetails()));
                     continue;
                 }
                 if (candidates.Count == 1)
@@ -124,6 +129,7 @@ public sealed class WmlReferenceCheckModule : IWmlCheckEvidenceModule
             WmlStaticScalarProjection Project(WmlStaticEvaluationResult evaluation, CancellationToken token)
             {
                 token.ThrowIfCancellationRequested();
+                if (_projection is not null) return _projection(evaluation, token);
                 if (!projections.TryGetValue(evaluation, out var projection))
                     projections.Add(evaluation, projection = WmlStaticScalarProjection.Create(evaluation, token));
                 return projection;
@@ -154,7 +160,8 @@ public sealed class WmlReferenceCheckModule : IWmlCheckEvidenceModule
             if (token.Kind != WmlEditorTokenKind.Directive) continue;
             // Only actual directive tokens reach this parser. Quoted text, Lua, comments,
             // invocation arguments and #define-like prefix words cannot create declarations.
-            var words = ReadDirectiveWords(document.Source.Text.AsSpan(token.StartOffset, token.Length));
+            var words = token.CanonicalDirectiveName is { } canonical
+                ? new[] { canonical } : ReadDirectiveWords(document.Source.Text.AsSpan(token.StartOffset, token.Length));
             if (words.Count == 0) continue;
             if (words[0] == "define")
             {

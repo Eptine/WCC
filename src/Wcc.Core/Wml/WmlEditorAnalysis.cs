@@ -20,7 +20,12 @@ public enum WmlEditorReferenceKind
 }
 
 /// <summary>UTF-16 offsets into the exact supplied document, including its original line endings.</summary>
-public sealed record WmlEditorToken(WmlEditorTokenKind Kind, int StartOffset, int Length);
+public sealed record WmlEditorToken(WmlEditorTokenKind Kind, int StartOffset, int Length)
+{
+    /// <summary>Run-local canonical control for an engine-recognized terminator
+    /// inside an open definition. Raw token text and offsets remain unchanged.</summary>
+    public string? CanonicalDirectiveName { get; init; }
+}
 
 /// <summary>A balanced multiline presentation region, from its opening token through its closing token.</summary>
 public sealed record WmlEditorFold(int StartOffset, int EndOffsetExclusive, string Label);
@@ -110,7 +115,22 @@ public sealed record WmlEditorAnalysis(
         end = ReadBraceEnd(text, start, cancellationToken, out isComplete);
         return true;
     }
+    private enum AnalysisKind { Presentation, ResourceStructure, AddonReferences }
+
     public static WmlEditorAnalysis Build(string text, CancellationToken cancellationToken = default)
+        => Build(text, AnalysisKind.Presentation, cancellationToken);
+
+    // Resource inventory uses the same lexical scopes, pairing and malformed-token
+    // handling as the editor, but needs only tags, directives and invocation regions.
+    internal static WmlEditorAnalysis ReadResourceStructure(string text, CancellationToken cancellationToken)
+        => Build(text, AnalysisKind.ResourceStructure, cancellationToken);
+
+    // Literal add-on references use unquoted invocation bounds, field names, comments
+    // and tag ancestry. Quoted paths are read at their owning assignment.
+    internal static WmlEditorAnalysis ReadAddonReferenceTokens(string text, CancellationToken cancellationToken)
+        => Build(text, AnalysisKind.AddonReferences, cancellationToken);
+
+    private static WmlEditorAnalysis Build(string text, AnalysisKind kind, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(text);
         cancellationToken.ThrowIfCancellationRequested();
@@ -119,18 +139,18 @@ public sealed record WmlEditorAnalysis(
 
         // The shared invocation scanner intentionally finds quoted WML substitutions. Raw code is
         // opaque to this editor: Lua table literals must not become apparent WML macro references.
-        var referenceText = MaskRawContent(text, cancellationToken);
-        cancellationToken.ThrowIfCancellationRequested();
-        var references = WmlMacroInvocationSyntaxScanner.Scan(referenceText)
+        var includePresentation = kind == AnalysisKind.Presentation;
+        var includeSourceTokens = kind != AnalysisKind.ResourceStructure;
+        var references = includePresentation ? WmlMacroInvocationSyntaxScanner.Scan(MaskRawContent(text, cancellationToken))
             .Select(invocation => new WmlEditorReference(
                 ClassifyReference(invocation.Name), invocation.Name,
                 text[invocation.Span.StartOffset..invocation.Span.EndOffsetExclusive],
                 invocation.Span.StartOffset, invocation.Span.Length))
-            .ToArray();
+            .ToArray() : [];
         cancellationToken.ThrowIfCancellationRequested();
 
         var tokens = new List<WmlEditorToken>();
-        var folds = new List<WmlEditorFold>();
+        var folds = includePresentation ? new List<WmlEditorFold>() : null;
         var tagOccurrences = new List<WmlEditorTagOccurrence>();
         var quotedRegions = new List<WmlEditorQuotedRegion>();
         var invocationRegions = new List<WmlEditorInvocationRegion>();
@@ -140,6 +160,7 @@ public sealed record WmlEditorAnalysis(
         var nextScope = 0;
         var lineStart = 0;
         var previousTagEnd = -1;
+        var definitionDefaults = 0;
 
         for (var offset = 0; offset < text.Length;)
         {
@@ -157,8 +178,11 @@ public sealed record WmlEditorAnalysis(
             if (current == '"')
             {
                 var end = ReadQuotedEnd(text, offset, cancellationToken);
-                quotedRegions.Add(new(offset, end));
-                AddQuotedTokens(tokens, references, offset, end);
+                if (includePresentation)
+                {
+                    quotedRegions.Add(new(offset, end));
+                    AddQuotedTokens(tokens, references, offset, end);
+                }
                 UpdateLineStart(text, offset, end, ref lineStart);
                 offset = end;
                 continue;
@@ -166,7 +190,7 @@ public sealed record WmlEditorAnalysis(
             if (StartsRaw(text, offset))
             {
                 var end = ReadRawEnd(text, offset, cancellationToken);
-                tokens.Add(new(WmlEditorTokenKind.RawCode, offset, end - offset));
+                if (includePresentation) tokens.Add(new(WmlEditorTokenKind.RawCode, offset, end - offset));
                 UpdateLineStart(text, offset, end, ref lineStart);
                 offset = end;
                 continue;
@@ -176,8 +200,8 @@ public sealed record WmlEditorAnalysis(
                 // An argument may contain arbitrary WML. Even an incomplete/invalid invocation
                 // remains opaque for folds instead of borrowing its tags for an outer owner.
                 var end = ReadBraceEnd(text, offset, cancellationToken, out var hasClosingBrace);
-                invocationRegions.Add(new(offset, end, hasClosingBrace));
-                tokens.Add(new(WmlEditorTokenKind.MacroInvocation, offset, end - offset));
+                if (kind != AnalysisKind.AddonReferences) invocationRegions.Add(new(offset, end, hasClosingBrace));
+                if (includeSourceTokens) tokens.Add(new(WmlEditorTokenKind.MacroInvocation, offset, end - offset));
                 UpdateLineStart(text, offset, end, ref lineStart);
                 offset = end;
                 continue;
@@ -185,12 +209,27 @@ public sealed record WmlEditorAnalysis(
             if (current == '#')
             {
                 var end = ReadLineEnd(text, offset);
+                var inDefinition = regions.Any(region => region.Kind == "define");
+                if (inDefinition && definitionDefaults == 0 &&
+                    WmlMacroDefinitionTerminator.TryFindAfterCommentPrefix(text.AsSpan(offset, end - offset), out var markerOffset))
+                {
+                    if (includeSourceTokens) tokens.Add(new(WmlEditorTokenKind.Comment, offset, markerOffset));
+                    offset += markerOffset;
+                }
                 var name = ReadDirectiveName(text, offset, end);
                 var atLineStart = IsWhitespace(text, lineStart, offset);
-                var inlineEnd = name == "enddef" && regions.Any(region => region.Kind == "define");
+                var prefixEnd = inDefinition && definitionDefaults == 0 &&
+                    WmlMacroDefinitionTerminator.TryRead(text.AsSpan(offset, end - offset), out _, out _);
+                var canonicalName = prefixEnd && name != "enddef" ? "enddef" : null;
+                if (prefixEnd) name = "enddef";
+                var inlineEnd = name == "enddef" && inDefinition;
                 var isDirective = name is not null && (atLineStart || inlineEnd);
-                tokens.Add(new(isDirective ? WmlEditorTokenKind.Directive : WmlEditorTokenKind.Comment,
-                    offset, end - offset));
+                if (isDirective || includeSourceTokens)
+                    tokens.Add(new(isDirective ? WmlEditorTokenKind.Directive : WmlEditorTokenKind.Comment,
+                        offset, end - offset) { CanonicalDirectiveName = canonicalName });
+                if (inDefinition && name == "arg" && atLineStart) definitionDefaults++;
+                else if (name == "endarg" && definitionDefaults > 0) definitionDefaults--;
+                else if (isDirective && name == "enddef") definitionDefaults = 0;
                 if (isDirective)
                     ProcessDirective(text, offset, end, name!, regions, tags, folds, ref scope, ref nextScope);
                 offset = end;
@@ -202,7 +241,7 @@ public sealed record WmlEditorAnalysis(
                 TryReadTag(text, offset, cancellationToken, out var tagName, out var closing, out var tagEnd,
                     out var computedName, out var tagInvocations))
             {
-                tokens.Add(new(WmlEditorTokenKind.Tag, offset, tagEnd - offset));
+                if (includeSourceTokens) tokens.Add(new(WmlEditorTokenKind.Tag, offset, tagEnd - offset));
                 var occurrenceIndex = tagOccurrences.Count;
                 tagOccurrences.Add(new(tagName, closing, offset, tagEnd - offset)
                     { IsComputedName = computedName });
@@ -212,7 +251,7 @@ public sealed record WmlEditorAnalysis(
                     // exact physical header and references without inventing a partner,
                     // or pairing an older literal owner through this uncertain boundary.
                     foreach (var opening in tags) opening.PairValid = false;
-                    invocationRegions.AddRange(tagInvocations!);
+                    if (kind != AnalysisKind.AddonReferences) invocationRegions.AddRange(tagInvocations!);
                     UpdateLineStart(text, offset, tagEnd, ref lineStart);
                 }
                 else if (!closing)
@@ -230,7 +269,7 @@ public sealed record WmlEditorAnalysis(
                             tagOccurrences[occurrenceIndex] = tagOccurrences[occurrenceIndex]
                                 with { MatchingTagIndex = opening.OccurrenceIndex };
                         }
-                        AddFold(text, folds, opening.StartOffset, tagEnd, "[" + opening.Name + "]");
+                        if (folds is not null) AddFold(text, folds, opening.StartOffset, tagEnd, "[" + opening.Name + "]");
                     }
                 }
                 else
@@ -271,7 +310,7 @@ public sealed record WmlEditorAnalysis(
                 }
                 if (equals < text.Length && text[equals] == '=')
                 {
-                    tokens.Add(new(WmlEditorTokenKind.AttributeName, offset, namesEnd - offset));
+                    if (includeSourceTokens) tokens.Add(new(WmlEditorTokenKind.AttributeName, offset, namesEnd - offset));
                     offset = namesEnd;
                 }
                 else
@@ -280,7 +319,7 @@ public sealed record WmlEditorAnalysis(
             }
             if (TryReadNumber(text, offset, out var numberEnd))
             {
-                tokens.Add(new(WmlEditorTokenKind.Number, offset, numberEnd - offset));
+                if (includePresentation) tokens.Add(new(WmlEditorTokenKind.Number, offset, numberEnd - offset));
                 offset = numberEnd;
                 continue;
             }
@@ -288,8 +327,8 @@ public sealed record WmlEditorAnalysis(
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        return new(tokens.ToArray(), folds.OrderBy(fold => fold.StartOffset)
-            .ThenByDescending(fold => fold.EndOffsetExclusive).ToArray(), references)
+        return new(tokens.ToArray(), folds?.OrderBy(fold => fold.StartOffset)
+            .ThenByDescending(fold => fold.EndOffsetExclusive).ToArray() ?? [], references)
             {
                 TagOccurrences = Array.AsReadOnly(tagOccurrences.ToArray()),
                 QuotedRegions = Array.AsReadOnly(quotedRegions.ToArray()),
@@ -389,7 +428,7 @@ public sealed record WmlEditorAnalysis(
         return masked is null ? text : new string(masked);
     }
 
-    private static WmlEditorReferenceKind ClassifyReference(string name)
+    internal static WmlEditorReferenceKind ClassifyReference(string name)
     {
         if (name.Contains('{') || name.Contains('$')) return WmlEditorReferenceKind.Computed;
         return name.StartsWith('~') || name.StartsWith('.') || name.Contains('/') || name.Contains('\\') ||
@@ -424,7 +463,7 @@ public sealed record WmlEditorAnalysis(
     }
 
     private static void ProcessDirective(string text, int start, int end, string name,
-        List<DirectiveOpening> regions, List<TagOpening> tags, List<WmlEditorFold> folds,
+        List<DirectiveOpening> regions, List<TagOpening> tags, List<WmlEditorFold>? folds,
         ref int scope, ref int nextScope)
     {
         if (name == "define" || WmlAuthoredStructureScanner.IsConditionalStart(name))
@@ -473,7 +512,7 @@ public sealed record WmlEditorAnalysis(
         DiscardScopedTags(tags, opening.TagBaseCount);
         regions.RemoveRange(match, regions.Count - match);
         scope = opening.ParentScope;
-        if (opening.Valid)
+        if (opening.Valid && folds is not null)
             AddFold(text, folds, opening.StartOffset, end, text[opening.StartOffset..ReadLineEnd(text, opening.StartOffset)].Trim());
     }
 

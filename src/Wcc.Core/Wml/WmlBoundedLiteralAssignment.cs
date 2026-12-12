@@ -22,7 +22,8 @@ internal sealed record WmlBoundedLiteralAssignment(string Value, string InlineCo
         var state = WmlFieldSafetyAnalyzer.AnalyzeTopLevelField(block, key);
         if (state.Kind != WmlFieldSafetyKind.PlainEditable) return state;
         var bounded = TryReadValue(block, key, out var assignment);
-        var literal = bounded && WccWmlPlainTextCodec.TryReadLiteral(assignment!.Value, out var text, out var translated)
+        var literal = bounded && WccWmlPlainTextCodec.TryReadAuthoringLiteral(assignment!.Value, out var text, out var translated,
+                allowQuotedAdjacency: translatedText)
             && (translatedText || !translated && text.IndexOfAny(['\r', '\n']) < 0);
         return new WmlFieldSafetyState
         {

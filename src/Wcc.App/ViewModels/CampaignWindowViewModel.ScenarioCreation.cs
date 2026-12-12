@@ -128,7 +128,7 @@ public partial class CampaignWindowViewModel
             _changingCampaignScenarioCreation = true;
             try
             {
-                _campaignFieldSession.Invalidate(); CollectedSaveAuthorityChanging?.Invoke();
+                _campaignSaveCoordinator.InvalidateSession(); CollectedSaveAuthorityChanging?.Invoke();
                 if (!Current()) { Status = "The editing context changed. Current drafts remain; reopen the scenario wizard."; return false; }
                 _campaignDraftBinding ??= binding;
                 _campaignScenarioCreationDraft = capturedSpec;

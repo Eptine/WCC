@@ -36,12 +36,14 @@ public partial class RawCodeEditorWindow : Window
         string? descriptionText = null,
         int? initialSelectionStart = null,
         int initialSelectionLength = 0,
-        Func<string, Task>? onSaveAsync = null)
+        Func<string, Task>? onSaveAsync = null,
+        string asyncApplyLabel = "Apply")
     {
         InitializeComponent();
         _initialSelectionStart = initialSelectionStart;
         _initialSelectionLength = Math.Max(0, initialSelectionLength);
         _onSaveAsync = onSaveAsync;
+        AsyncApplyButton.Content = asyncApplyLabel;
         AsyncApplyButton.IsVisible = !isReadOnly && onSaveAsync is not null;
         Title = isReadOnly ? title + " — Read mode" : title;
         _document = new WmlEditorDocumentViewModel(title, initialText, onSave, isReadOnly,

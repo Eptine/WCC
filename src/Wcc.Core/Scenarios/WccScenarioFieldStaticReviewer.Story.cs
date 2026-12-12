@@ -97,6 +97,14 @@ internal static partial class WccScenarioFieldStaticReviewer
         if (oldExpected is not null) ValidateStoryTravelNodes(oldExpected, oldStories[0], actualCapture);
         if (newExpected is not null) ValidateStoryTravelNodes(newExpected, newStories[0], actualCapture);
         ValidateRetainedStoryMacroOutput(edit, newExpected, baseline, proposed, change);
+        ValidateRetainedStoryLayout(edit, candidate, oldExpected, newExpected, define);
+        ValidateStoryResources(file, newExpected, newStories.FirstOrDefault(), proposed, actualCapture, define);
+        ValidateStoryOutsideDomains(file, baseline, proposed, change);
+    }
+
+    private static void ValidateRetainedStoryLayout(WccScenarioStoryEdit edit, WccScenarioStorySnapshot candidate,
+        WccStoryLiteralNode? oldExpected, WccStoryLiteralNode? newExpected, string define)
+    {
         foreach (var part in edit.Parts.Where(part => part.OriginalPartId is not null))
         {
             var oldPart = edit.Snapshot.Parts.Single(item => item.Id == part.OriginalPartId);
@@ -108,8 +116,6 @@ internal static partial class WccScenarioFieldStaticReviewer
         }
         if (oldExpected is not null && newExpected is not null)
             ValidateRetainedStoryNode(oldExpected, newExpected, new Dictionary<string, WccScenarioStoryFieldSpec>(), null, compareKnownChildren: false);
-        ValidateStoryResources(edit, newExpected, newStories.FirstOrDefault(), proposed, actualCapture, define);
-        ValidateStoryOutsideDomains(file, baseline, proposed, change);
     }
 
     private static void ValidateStoryNode(WccStoryLiteralNode expected, WmlStaticScalarOwner actual, PairedEvaluation evaluated)
@@ -127,7 +133,7 @@ internal static partial class WccScenarioFieldStaticReviewer
                 || contribution.ValueOrigins.Count != 1 || !SameStoryRange(contribution.ValueOrigins[0], field.Value))
                 throw new InvalidOperationException("Story field '" + key + "' is not its exact authored literal value and contribution.");
             if (StoryTranslated(field.Value.Text) && field.Domain is not null
-                && WmlTextDomainCapture.BeforeOffset(evaluated.Evaluation.Text, contribution.AssignmentOutputOffset) != field.Domain)
+                && evaluated.Evaluation.GetTextDomainBeforeOffset(contribution.AssignmentOutputOffset, evaluated.CancellationToken) != field.Domain)
                 throw new InvalidOperationException("A story field's effective translated string domain differs from its retained or locally authored scope.");
         }
         var literalChildren = actual.DirectChildren.Where(child => child.OpeningExpansionStack.Count == 0).ToArray();
@@ -166,72 +172,75 @@ internal static partial class WccScenarioFieldStaticReviewer
                 ValidateRetainedStoryNode(child, newChild, spec.Fields, null);
     }
 
-    private static void ValidateStoryResources(WccScenarioStoryEdit edit, WccStoryLiteralNode? expected, WmlStaticScalarOwner? actual,
+    private static void ValidateStoryResources(WccProjectComposedFile file, WccStoryLiteralNode? expected,
+        WmlStaticScalarOwner? actual,
         PairedEvaluation proposed, WccStaticSourceCaptureResult capture, string define)
     {
-        if (expected is null || actual is null) return;
-        if (capture.IncludeResolver is not IWmlStaticResourceResolver resolver)
-            throw new InvalidOperationException("Story resources need the actual captured project and Core resolver.");
-        var projection = WmlCheckResourceProjection.Create(proposed.Evaluation, proposed.Projection, _ => true, proposed.CancellationToken);
-        if (projection.HasUncertainBinaryPathInventory) throw new InvalidOperationException("The campaign's initial resource mounts are unresolved.");
-        var mounts = new List<string> { "core" };
-        foreach (var owner in proposed.Projection.Owners.Where(owner => owner.TagName == "binary_path" && owner.Parent is null))
+        if (expected is null || actual is null || file.Request.StoryEdit is not { } edit) return;
+        var token = proposed.CancellationToken;
+        foreach (var (node, partId, field, value) in StoryResourcesForReview(edit, expected, define))
         {
-            if (!WmlResourceValueTextDecoder.TryDecode(owner.GetKnownValue("path"), out var path, out _) || !WmlResourceLookupPaths.TryMapDataPath(path, out var mount))
-                throw new InvalidOperationException("Story resources need exact captured binary_path mounts.");
-            mounts.Add(mount);
+            var key = field.Key;
+            foreach (var filename in ParseStoryMediaReference(key, value, token))
+            {
+                var uploaded = edit.Uploads.Where(upload => upload.Slot.PartId == partId && upload.RelativeReference == filename && upload.Slot.FieldKey == key
+                    && (upload.Slot.DifficultyDefine is null || upload.Slot.DifficultyDefine == define)
+                    && (upload.Slot.ChildId is null ? node.TagName == "part" && node.Id == upload.Slot.PartId : node.Id == upload.Slot.ChildId)).ToArray();
+                foreach (var upload in uploaded)
+                {
+                    // A receipt promises specific bytes at this reference. Ordinary
+                    // WML values can be saved independently of the files used to preview them.
+                    ReviewBinaryDestinations(file, proposed, capture, field.Value.Source, upload.ProjectRootPath,
+                        [upload.RelativePath], requireActive: true);
+                }
+            }
         }
+    }
+
+    private static IReadOnlyList<string> ParseStoryMediaReference(
+        string key, string value, CancellationToken token)
+    {
+        var folder = key == "music" ? "music" : key is "sound" or "voice" ? "sounds" : "images";
+        var syntax = folder == "images" ? WmlResourceReferenceSyntax.ParseImage(value, false, cancellationToken: token)
+            : folder == "sounds" ? WmlResourceReferenceSyntax.ParseSound(value, cancellationToken: token)
+            : WmlResourceReferenceSyntax.ParseBinaryFilename(value, token);
+        if (!syntax.IsComplete) throw new InvalidOperationException("Story resource syntax is not supported: " + value);
+        return syntax.Filenames;
+    }
+
+    private static IEnumerable<(WccStoryLiteralNode Node, string PartId, WccStoryLiteralField Field, string Value)>
+        StoryResourcesForReview(WccScenarioStoryEdit edit, WccStoryLiteralNode expected, string define)
+    {
         foreach (var part in edit.Parts)
         {
-            var partNode = expected.Children.SingleOrDefault(node => node.TagName == "part" && node.Id == WccScenarioStoryPlanner.PartId(part));
+            var partId = WccScenarioStoryPlanner.PartId(part);
+            var partNode = expected.Children.SingleOrDefault(node => node.TagName == "part" && node.Id == partId);
             if (partNode is null) continue;
             var originalPart = edit.Snapshot.Parts.SingleOrDefault(item => item.Id == part.OriginalPartId);
             var newlyActive = originalPart is null || !originalPart.AvailableDefines.Contains(define, StringComparer.Ordinal);
-            CheckFields(partNode, part.Fields, newlyActive, WccScenarioStoryPlanner.PartId(part));
+            foreach (var resource in Fields(partNode, part.Fields, newlyActive))
+                yield return (partNode, partId, resource.Field, resource.Value);
             foreach (var child in part.Images.Concat(part.BackgroundLayers))
-                if (partNode.Children.SingleOrDefault(node => node.Id == WccScenarioStoryPlanner.ChildId(child)) is { } childNode)
-                {
-                    var originalChild = originalPart?.Images.Concat(originalPart.BackgroundLayers).SingleOrDefault(item => item.Id == child.OriginalChildId);
-                    CheckFields(childNode, child.Fields, newlyActive || originalChild is null || !originalChild.AvailableDefines.Contains(define, StringComparer.Ordinal), WccScenarioStoryPlanner.PartId(part));
-                }
-        }
-        void CheckFields(WccStoryLiteralNode node, IReadOnlyDictionary<string, WccScenarioStoryFieldSpec> fields, bool all, string partId)
-        {
-            var resourceKeys = node.TagName switch { "part" => new[] { "background", "music", "sound", "voice" }, "image" => new[] { "file" }, "background_layer" => new[] { "image" }, _ => [] };
-            foreach (var key in (all ? node.Fields.Keys : fields.Where(pair => pair.Value.IsTouched).Select(pair => pair.Key)).Where(key => resourceKeys.Contains(key, StringComparer.Ordinal)))
             {
-                if (!node.Fields.TryGetValue(key, out var field)) continue;
+                var childNode = partNode.Children.SingleOrDefault(node => node.Id == WccScenarioStoryPlanner.ChildId(child));
+                if (childNode is null) continue;
+                var originalChild = originalPart?.Images.Concat(originalPart.BackgroundLayers).SingleOrDefault(item => item.Id == child.OriginalChildId);
+                var includeAll = newlyActive || originalChild is null || !originalChild.AvailableDefines.Contains(define, StringComparer.Ordinal);
+                foreach (var resource in Fields(childNode, child.Fields, includeAll))
+                    yield return (childNode, partId, resource.Field, resource.Value);
+            }
+        }
+
+        static IEnumerable<(WccStoryLiteralField Field, string Value)> Fields(WccStoryLiteralNode node,
+            IReadOnlyDictionary<string, WccScenarioStoryFieldSpec> fields, bool all)
+        {
+            string[] keys = node.TagName switch { "part" => ["background", "music", "sound", "voice"], "image" => ["file"], "background_layer" => ["image"], _ => [] };
+            foreach (var key in keys)
+            {
+                if (!all && fields.GetValueOrDefault(key)?.IsTouched != true || !node.Fields.TryGetValue(key, out var field)) continue;
                 if (!WmlResourceValueTextDecoder.TryDecode(field.Value.Text, out var value, out _) || !WccScenarioFieldValueCodec.IsSupportedLiteralWml(field.Value.Text))
                     throw new InvalidOperationException("Story resource '" + key + "' needs one exact literal filename.");
-                if (value.Length == 0) continue;
-                var folder = key == "music" ? "music" : key is "sound" or "voice" ? "sounds" : "images";
-                var syntax = folder == "images" ? WmlResourceReferenceSyntax.ParseImage(value, false, cancellationToken: proposed.CancellationToken)
-                    : folder == "sounds" ? WmlResourceReferenceSyntax.ParseSound(value, cancellationToken: proposed.CancellationToken)
-                    : WmlResourceReferenceSyntax.ParseBinaryFilename(value, proposed.CancellationToken);
-                if (!syntax.IsComplete) throw new InvalidOperationException("Story resource syntax is not supported: " + value);
-                foreach (var filename in syntax.Filenames)
-                {
-                    var lookups = WmlResourceLookupPaths.Create(filename, folder, mounts, folder == "images", proposed.CancellationToken, resolver.InstallationResourceFolders).Candidates
-                        .Select(path => resolver.ResolveResource(path, field.Value.Source)).ToArray();
-                    if (!lookups.Any(binding => binding is { Exists: WmlStaticTruth.True, MembershipIdentity.Length: > 0 }))
-                        throw new InvalidOperationException("Story resource '" + filename + "' is not available in the actual project or Core; private Library assets need an upload receipt.");
-                    var uploaded = edit.Uploads.Where(upload => upload.Slot.PartId == partId && upload.RelativeReference == filename && upload.Slot.FieldKey == key
-                        && (upload.Slot.DifficultyDefine is null || upload.Slot.DifficultyDefine == define)
-                        && (upload.Slot.ChildId is null ? node.TagName == "part" && node.Id == upload.Slot.PartId : node.Id == upload.Slot.ChildId)).ToArray();
-                    foreach (var upload in uploaded)
-                    {
-                        var projectRoots = WccStaticSourceCapture.GetCapturedHelperSourceRoots(capture).Where(root => !root.IsCore
-                            && PathComparer.Equals(root.RootPath, upload.ProjectRootPath)).ToArray();
-                        var member = projectRoots.Length == 1 ? WccStaticSourceCapture.FindCapturedResourceMember(capture, projectRoots[0].RevisionId, upload.RelativePath) : null;
-                        if (member is null || member.IsCore || member.PhysicalPath != upload.DestinationPath
-                            || !lookups.Any(binding => binding.Exists == WmlStaticTruth.True && binding.MembershipIdentity == member.MembershipIdentity))
-                            throw new InvalidOperationException("The story upload is not its exact active campaign binary member: " + upload.RelativePath);
-                        var originals = WmlResourceLookupPaths.Create(filename, folder, mounts, folder == "images", proposed.CancellationToken, resolver.InstallationResourceFolders).Candidates
-                            .Select(path => resolver.ResolveResource(path, field.Value.Source));
-                        if (originals.Any(binding => binding.Exists == WmlStaticTruth.True && binding.MembershipIdentity != member.MembershipIdentity))
-                            throw new InvalidOperationException("A story upload's logical filename also resolves to another captured source; choose a distinct image filename.");
-                    }
-                }
+                if (value.Length != 0) yield return (field, value);
             }
         }
     }
@@ -239,23 +248,55 @@ internal static partial class WccScenarioFieldStaticReviewer
     private static void ValidateStoryOutsideDomains(WccProjectComposedFile file, PairedEvaluation baseline, PairedEvaluation proposed,
         WccScenarioFieldSourceChange change)
     {
-        var newFields = proposed.Projection.Owners.SelectMany(owner => owner.Fields.Values)
-            .SelectMany(field => field.Contributions.Where(contribution => contribution.AssignmentOrigin is not null).Select(contribution => (Field: field, Contribution: contribution)))
-            .GroupBy(item => (item.Contribution.AssignmentOrigin!.Source.Path, item.Contribution.AssignmentOrigin.StartOffset, item.Contribution.AssignmentOrigin.Length))
-            .ToDictionary(group => group.Key, group => group.ToArray());
-        foreach (var field in baseline.Projection.Owners.SelectMany(owner => owner.Fields.Values).Where(field => field.IsKnown && field.ValueText is { } value && StoryTranslated(value)))
-            foreach (var contribution in field.Contributions)
+        var original = new List<(StoryAssignmentRange Range, string Value, int Offset)>();
+        var candidates = new Dictionary<StoryAssignmentRange, (int Count, string? Value, int Offset)>();
+        foreach (var owner in baseline.Projection.Owners)
+        {
+            baseline.CancellationToken.ThrowIfCancellationRequested();
+            foreach (var field in owner.Fields.Values)
             {
-                if (contribution.AssignmentOrigin is not { } origin || file.Regions.Any(region => InsideProposedScalar(origin, region.Before))
-                    || file.Request.StoryEdit is { DefinitionCandidate: not null, Snapshot.DefinitionBinding.LiteralStory.StoryRange: { } approvedBody }
-                        && InsideProposedScalar(origin, approvedBody)) continue;
-                var mapped = change.MapRange(origin);
-                if (mapped is null || !newFields.TryGetValue((mapped.Source.Path, mapped.StartOffset, mapped.Length), out var current) || current.Length != 1) continue;
-                if (current[0].Field.ValueText is not { } newValue || !StoryTranslated(newValue) || StoryTranslationKey(field.ValueText!) != StoryTranslationKey(newValue)) continue;
-                if (WmlTextDomainCapture.BeforeOffset(baseline.Evaluation.Text, contribution.AssignmentOutputOffset)
-                    != WmlTextDomainCapture.BeforeOffset(proposed.Evaluation.Text, current[0].Contribution.AssignmentOutputOffset))
-                    throw new InvalidOperationException("The story changes an unchanged translated string's domain outside its approved source footprint.");
+                if (!field.IsKnown || field.ValueText is not { } value || !StoryTranslated(value)) continue;
+                foreach (var contribution in field.Contributions)
+                {
+                    if (contribution.AssignmentOrigin is not { } origin || file.Regions.Any(region => InsideProposedScalar(origin, region.Before))
+                        || file.Request.StoryEdit is { DefinitionCandidate: not null, Snapshot.DefinitionBinding.LiteralStory.StoryRange: { } approvedBody }
+                            && InsideProposedScalar(origin, approvedBody)) continue;
+                    if (change.MapRange(origin) is not { } mapped) continue;
+                    var range = new StoryAssignmentRange(mapped);
+                    original.Add((range, value, contribution.AssignmentOutputOffset));
+                    candidates.TryAdd(range, default);
+                }
             }
+        }
+        if (original.Count == 0) return;
+
+        // A macro body can provide the same physical assignment more than once, in different domains.
+        // Count every contribution at the requested ranges, including candidates with changed values.
+        foreach (var owner in proposed.Projection.Owners)
+        {
+            proposed.CancellationToken.ThrowIfCancellationRequested();
+            foreach (var field in owner.Fields.Values)
+                foreach (var contribution in field.Contributions)
+                    if (contribution.AssignmentOrigin is { } origin)
+                    {
+                        var range = new StoryAssignmentRange(origin);
+                        if (candidates.TryGetValue(range, out var previous))
+                            candidates[range] = (previous.Count + 1, field.ValueText, contribution.AssignmentOutputOffset);
+                    }
+        }
+        foreach (var (range, value, offset) in original)
+        {
+            var current = candidates[range];
+            if (current.Count != 1 || current.Value is not { } newValue || !StoryTranslated(newValue) || StoryTranslationKey(value) != StoryTranslationKey(newValue)) continue;
+            if (baseline.Evaluation.GetTextDomainBeforeOffset(offset, baseline.CancellationToken)
+                != proposed.Evaluation.GetTextDomainBeforeOffset(current.Offset, proposed.CancellationToken))
+                throw new InvalidOperationException("The story changes an unchanged translated string's domain outside its approved source footprint.");
+        }
+    }
+
+    private readonly record struct StoryAssignmentRange(string Path, int Start, int Length)
+    {
+        public StoryAssignmentRange(WmlStaticSourceRange range) : this(range.Source.Path, range.StartOffset, range.Length) { }
     }
 
     private static bool SameStoryRangeSource(WmlStaticSourceRange range, WmlStaticSource source) => WccScenarioFieldRouteAnalyzer.SameSource(range.Source, source);

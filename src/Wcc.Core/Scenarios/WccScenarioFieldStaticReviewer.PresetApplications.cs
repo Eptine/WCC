@@ -16,12 +16,13 @@ internal static partial class WccScenarioFieldStaticReviewer
                 .Concat(edit.Preset?.Payload?.EventUnitPresets ?? [])));
 
     private static void ValidatePresetApplicationBindings(WccProjectSourceEditRequest request,
-        WccScenarioFieldEditSessionState state, WmlCampaignEvaluationPlan? plan, WccStaticSourceCaptureResult capture)
+        WccScenarioFieldEditSessionState state, WmlCampaignEvaluationPlan? plan, WccStaticSourceCaptureResult capture,
+        WccCampaignLocalPresetCatalogSnapshot? currentCatalog = null)
     {
         var selected = AppliedPresets(request).ToArray(); if (selected.Length == 0) return;
         if (state.ReviewScope != WccScenarioFieldReviewScope.Scenario || plan is null)
             throw new InvalidOperationException("Preset instances require the current scenario and all fixed campaign contexts.");
-        var catalog = WccCampaignLocalPresetCatalog.Build(capture, plan);
+        var catalog = currentCatalog ?? WccCampaignLocalPresetCatalog.Build(capture, plan);
         foreach (var entry in selected)
         {
             var matches = catalog.Entries.Where(current => current.Id == entry.Id && current.Name == entry.Name && current.Scope == entry.Scope).ToArray();
@@ -236,36 +237,47 @@ internal static partial class WccScenarioFieldStaticReviewer
         var regions = file.Regions.Where(region => region.Kind == "SideTopology" && region.Before.Length == 0 || region.Kind == "LeaderAddition").ToArray();
         bool New(WmlStaticScalarOwner owner) => regions.Any(region => owner.OpeningOrigin is { } opening && InsideProposedScalar(opening, region.After)
             || owner.OpeningExpansionStack.Any(frame => frame.InvocationOrigins.Any(origin => InsideProposedScalar(origin, region.After))));
-        var units = new List<(WmlStaticScalarOwner Owner, string Id)>(); var saves = new List<(WmlStaticScalarOwner Owner, string Id, bool IsNew)>();
-        foreach (var side in scenario.DirectChildren.Where(child => child.TagName == "side"))
+        ValidatePresetIdentities(scenario.DirectChildren.Where(child => child.TagName == "side"),
+            scenario.DirectChildren.Where(child => child.TagName == "unit"), side => side.DirectChildren,
+            New, side => PresetIdentityLiteral(side, "no_leader"));
+    }
+
+    private static void ValidatePresetIdentities(IEnumerable<WmlStaticScalarOwner> sides, IEnumerable<WmlStaticScalarOwner> scenarioUnits,
+        Func<WmlStaticScalarOwner, IEnumerable<WmlStaticScalarOwner>> childrenOf, Func<WmlStaticScalarOwner, bool> isNew,
+        Func<WmlStaticScalarOwner, string?> noLeader)
+    {
+        var units = new List<(WmlStaticScalarOwner Owner, string Id)>();
+        var saves = new List<(string Id, bool IsNew)>();
+        foreach (var side in sides)
         {
-            var leaders = side.DirectChildren.Where(child => child.TagName == "leader").ToArray();
-            var legacy = Literal(side, "no_leader") is not ("yes" or "true") && Literal(side, "type") is { Length: > 0 } type && type != "null";
-            if (legacy && Literal(side, "id") is { Length: > 0 } legacyId) units.Add((side, legacyId));
-            foreach (var child in side.DirectChildren.Where(child => child.TagName is "leader" or "unit"))
-                if (Literal(child, "id") is { Length: > 0 } id) units.Add((child, id));
+            var children = childrenOf(side).ToArray();
+            var firstLeader = children.FirstOrDefault(child => child.TagName == "leader");
+            var legacy = noLeader(side) is not ("yes" or "true") && PresetIdentityLiteral(side, "type") is { Length: > 0 } type && type != "null";
+            if (legacy && PresetIdentityLiteral(side, "id") is { Length: > 0 } legacyId) units.Add((side, legacyId));
+            foreach (var child in children.Where(child => child.TagName is "leader" or "unit"))
+                if (PresetIdentityLiteral(child, "id") is { Length: > 0 } id) units.Add((child, id));
             // saved_game::set_defaults uses nonempty save_id, then the direct
             // side id, then the first nested leader id before legacy conversion.
-            var explicitSave = Literal(side, "save_id"); var sideId = Literal(side, "id");
+            var explicitSave = PresetIdentityLiteral(side, "save_id"); var sideId = PresetIdentityLiteral(side, "id");
             var save = !string.IsNullOrEmpty(explicitSave) ? explicitSave : !string.IsNullOrEmpty(sideId) ? sideId
-                : leaders.FirstOrDefault() is { } first ? Literal(first, "id") : null;
-            if (!string.IsNullOrEmpty(save)) saves.Add((side, save, New(side) || string.IsNullOrEmpty(explicitSave) && string.IsNullOrEmpty(sideId)
-                && leaders.FirstOrDefault() is { } firstLeader && New(firstLeader)));
+                : firstLeader is null ? null : PresetIdentityLiteral(firstLeader, "id");
+            if (!string.IsNullOrEmpty(save)) saves.Add((save, isNew(side) || string.IsNullOrEmpty(explicitSave) && string.IsNullOrEmpty(sideId)
+                && firstLeader is not null && isNew(firstLeader)));
         }
-        foreach (var unit in scenario.DirectChildren.Where(child => child.TagName == "unit"))
-            if (Literal(unit, "id") is { Length: > 0 } id) units.Add((unit, id));
-        if (units.GroupBy(row => row.Id, StringComparer.Ordinal).Any(group => group.Count() > 1 && group.Any(row => New(row.Owner))))
+        foreach (var unit in scenarioUnits)
+            if (PresetIdentityLiteral(unit, "id") is { Length: > 0 } id) units.Add((unit, id));
+        if (units.GroupBy(row => row.Id, StringComparer.Ordinal).Any(group => group.Count() > 1 && group.Any(row => isNew(row.Owner))))
             throw new InvalidOperationException("A new preset leader duplicates an initial unit id in this scenario. Use a deliberate distinct local id override or another preset.");
         if (saves.GroupBy(row => row.Id, StringComparer.Ordinal).Any(group => group.Count() > 1 && group.Any(row => row.IsNew)))
             throw new InvalidOperationException("A new preset side duplicates an effective carryover save_id in this scenario. Use a distinct local save_id override.");
+    }
 
-        static string? Literal(WmlStaticScalarOwner owner, string key)
-        {
-            var field = owner.ResolveField(key);
-            if (field.State == WmlStaticScalarResolutionState.ProvenAbsent) return null;
-            if (field.State != WmlStaticScalarResolutionState.Known || field.ValueText is null || !WccScenarioFieldValueCodec.IsSupportedLiteralWml(field.ValueText))
-                throw new InvalidOperationException("Initial unit/carryover identity needs runtime context; preset application cannot prove that its ids remain distinct.");
-            return WccScenarioFieldValueCodec.DecodeLiteral(field.ValueText);
-        }
+    private static string? PresetIdentityLiteral(WmlStaticScalarOwner owner, string key)
+    {
+        var field = owner.ResolveField(key);
+        if (field.State == WmlStaticScalarResolutionState.ProvenAbsent) return null;
+        if (field.State != WmlStaticScalarResolutionState.Known || field.ValueText is null || !WccScenarioFieldValueCodec.IsSupportedLiteralWml(field.ValueText))
+            throw new InvalidOperationException("Initial unit/carryover identity needs runtime context; preset application cannot prove that its ids remain distinct.");
+        return WccScenarioFieldValueCodec.DecodeLiteral(field.ValueText);
     }
 }

@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using Wcc.App.ViewModels.Wcc;
+using Wcc.Core.Instrumentation;
 using Wcc.Core.Library;
 using Wcc.Core.References;
 using Wcc.Core.Projects;
@@ -14,15 +15,20 @@ namespace Wcc.App.ViewModels;
 
 public partial class ScenarioWindowViewModel
 {
+    internal Func<string, Task<string?>>? CheckPackageBeforeMusicImportAsync { get; set; }
+    internal Func<string, Task<IDisposable?>>? EnterPackageMusicTransferAsync { get; set; }
+    internal Action<string, string>? PackageMusicWritten { get; set; }
+    internal Func<string, ProjectMediaTransfer?>? ProjectMusicTransfer { get; set; }
     private readonly HashSet<string> _importedScenarioMusic = new(StringComparer.Ordinal);
     private string? _importedScenarioMusicRoot;
     private sealed record MusicScheduleDefinitionsDisplayKey(WccLibrarySnapshot? Snapshot,
         IReadOnlySet<WccPackageRevisionId>? VisibleRevisions, StaticRootRevisionSelection? Root,
         WmlCampaignEvaluationPlan? Plan, WccEditorSessionContext Host, ScenarioDocument? Document,
         string? SourcePath, string? FullSource, string? OriginalSource, string Raw, string Context,
-        string? InstallPath, string? AddonsPath, string Profile, string AdditionalNames);
+        string? InstallPath, string? AddonsPath, string Profile, string AdditionalNames, bool IncludeInitialSettingsNames);
     private sealed record MusicScheduleDefinitionsDisplayCache(MusicScheduleDefinitionsDisplayKey Key,
-        IReadOnlyList<WmlMacroDefinition> LocalDefinitions, IReadOnlyList<WmlMacroExpansionDefinition> Definitions)
+        IReadOnlyList<WmlMacroDefinition> LocalDefinitions, IReadOnlyList<WmlMacroExpansionDefinition> Definitions,
+        IReadOnlyDictionary<string, string?> ProviderFileHashes)
     {
         public RawEditorReferenceSnapshot? CapturedReferences { get; init; }
         public WmlStaticScalarProjection? CapturedProjection { get; init; }
@@ -42,8 +48,9 @@ public partial class ScenarioWindowViewModel
     }
 
     private IReadOnlyList<WmlMacroExpansionDefinition> GetWccMusicScheduleDefinitionsCore(
-        IEnumerable<string>? additionalMacroNames, bool fresh)
+        IEnumerable<string>? additionalMacroNames, bool fresh, bool includeInitialSettingsNames = true)
     {
+        using var measurement = WccResolverPerformance.Measure("scenario.music-schedule.definitions");
         var raw = GetWccScenarioSourceRawWml() ?? "";
         var capturedProjection = CurrentMusicScheduleAuthoringProjection;
         var capturedReferences = capturedProjection is not null && _rawEditorReferenceSnapshot is { } references &&
@@ -76,26 +83,36 @@ public partial class ScenarioWindowViewModel
             }
         }
         var additional = (additionalMacroNames ?? []).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
-        // This cache holds display definitions, never a checked source binding.
-        // Selection/hydration generations are not definition inputs. Fresh
-        // picker, draft and Save checks still reread and verify indexed bytes.
+        // The snapshot fixes the candidate declarations. A fresh check also reads
+        // every file considered by that lookup, including previously rejected providers.
         var key = new MusicScheduleDefinitionsDisplayKey(_macroLibrarySnapshot, _macroVisibleRevisionIds,
             _staticRootRevisionSelection, _sourceEvaluationPlan, _sourceHostSession, SelectedScenario?.Document,
             _currentSourcePath ?? LoadedPath, _pristineLoadedSourceText, SelectedScenario?.Document.OriginalText,
             raw, _evaluationContext.SemanticKey, _wesnothSourceInstallPath, _wesnothSourceAddonsPath,
-            _wesnothSourceProfileIdentity, string.Join("\n", additional));
-        if (!fresh && _musicScheduleDefinitionsCache is { } cached && cached.Key == key &&
+            _wesnothSourceProfileIdentity, string.Join("\n", additional), includeInitialSettingsNames);
+        if (_musicScheduleDefinitionsCache is { } cached && cached.Key == key &&
             ReferenceEquals(cached.CapturedReferences, capturedReferences) &&
             ReferenceEquals(cached.CapturedProjection, capturedProjection) &&
-            cached.LocalDefinitions.SequenceEqual(_currentSourceMacroDefinitions))
+            cached.LocalDefinitions.SequenceEqual(_currentSourceMacroDefinitions) &&
+            (!fresh || ProviderFilesMatch(cached.ProviderFileHashes)))
             return cached.Definitions;
-        var names = ScenarioContentSourceInventory.Build(raw)
+        using var rebuild = WccResolverPerformance.Measure("scenario.music-schedule.definition-rebuild",
+            fresh ? "fresh" : "display");
+        var names = includeInitialSettingsNames ? ScenarioContentSourceInventory.Build(raw)
             .Where(entry => entry.Kind == ScenarioContentSourceKind.MacroInvocation).Select(entry => entry.Name)
             .Concat(new[] { "SCENARIO_MUSIC", "INTRO_AND_SCENARIO_MUSIC", "EXTRA_SCENARIO_MUSIC", "LET_INTRO_MUSIC_FINISH" })
-            .Concat(additional).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+            .Concat(additional).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray() : additional;
         var localDefinitions = BuildCurrentSourceMacroExpansionDefinitions();
+        var checkedFiles = new Dictionary<string, (string? Hash, string? Text)>(OperatingSystem.IsWindows()
+            ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        string? ReadLookupFile(string path)
+        {
+            if (!checkedFiles.TryGetValue(path, out var value))
+                checkedFiles[path] = value = ReadProviderFile(path);
+            return value.Text;
+        }
         var resolver = _macroLibrarySnapshot is null ? null : new WccLibraryMacroExpansionDefinitionResolver(
-            _macroLibrarySnapshot, ScenarioContentVisibleRevisions, _currentSourcePath ?? LoadedPath);
+            _macroLibrarySnapshot, ScenarioContentVisibleRevisions, _currentSourcePath ?? LoadedPath) { ReadStorageText = ReadLookupFile };
         var result = new List<WmlMacroExpansionDefinition>();
         var observedDefinitions = capturedReferences?.Evidence.Macros.GroupBy(use => use.Name, StringComparer.Ordinal)
             .ToDictionary(group => group.Key, group => group.Select(use => use.Definition)
@@ -104,8 +121,7 @@ public partial class ScenarioWindowViewModel
             ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         var queue = new Queue<string>(names);
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        var checkedFiles = new Dictionary<string, (bool Matches, string? Text)>(OperatingSystem.IsWindows()
-            ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        using var resolution = WccResolverPerformance.Measure("scenario.music-schedule.definition-resolution");
         while (queue.TryDequeue(out var name) && seen.Count < 2048)
         {
             if (!seen.Add(name)) continue;
@@ -121,7 +137,7 @@ public partial class ScenarioWindowViewModel
                 var active = observed[0];
                 if (!observedResolvers.TryGetValue(active.Source.Path, out var observedResolver))
                     observedResolvers[active.Source.Path] = observedResolver = new(observedSnapshot,
-                        ScenarioContentVisibleRevisions, active.Source.Path);
+                        ScenarioContentVisibleRevisions, active.Source.Path) { ReadStorageText = ReadLookupFile };
                 matches = observedResolver.FindDefinitions(name)
                     .Where(definition => MatchesObservedScheduleDefinition(definition, active)).ToArray();
                 if (matches.Count != 1) matches = [];
@@ -142,7 +158,7 @@ public partial class ScenarioWindowViewModel
             }
         }
         _musicScheduleDefinitionsCache = new(key, _currentSourceMacroDefinitions.ToArray(),
-            Array.AsReadOnly(result.ToArray()))
+            Array.AsReadOnly(result.ToArray()), checkedFiles.ToDictionary(file => file.Key, file => file.Value.Hash, checkedFiles.Comparer))
         { CapturedReferences = capturedReferences, CapturedProjection = capturedProjection,
             SourceDefinitions = sourceDefinitions };
         return _musicScheduleDefinitionsCache.Definitions;
@@ -160,31 +176,49 @@ public partial class ScenarioWindowViewModel
     }
 
     private bool DefinitionFileMatchesIndex(WmlMacroExpansionDefinition definition,
-        Dictionary<string, (bool Matches, string? Text)> checkedFiles, out string? capturedText)
+        Dictionary<string, (string? Hash, string? Text)> checkedFiles, out string? capturedText)
     {
         capturedText = null;
         if (_macroLibrarySnapshot is not { } snapshot || string.IsNullOrWhiteSpace(definition.SourcePath)) return false;
-        if (checkedFiles.TryGetValue(definition.SourcePath, out var known))
-        { capturedText = known.Text; return known.Matches; }
-        var indexed = snapshot.SourceFilesById.Values.Where(file =>
+        if (!checkedFiles.TryGetValue(definition.SourcePath, out var known))
+            checkedFiles[definition.SourcePath] = known = ReadProviderFile(definition.SourcePath);
+        capturedText = known.Text;
+        if (known.Hash is null) return false;
+        var indexed = snapshot.GetStoragePathCandidates(definition.SourcePath).Where(file =>
             PathsEqual(file.StoragePath, definition.SourcePath) &&
             (definition.PackageRevisionId is null || file.PackageRevisionId.ToString() == definition.PackageRevisionId)).ToArray();
-        var matches = false;
+        return indexed.Length == 1 && string.Equals(indexed[0].ContentHash, known.Hash, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static (string? Hash, string? Text) ReadProviderFile(string path)
+    {
         try
         {
-            capturedText = File.ReadAllText(definition.SourcePath);
-            var hash = WccContentHash.ComputeText(capturedText);
-            matches = indexed.Length == 1 && string.Equals(indexed[0].ContentHash, hash, StringComparison.OrdinalIgnoreCase);
+            var text = File.ReadAllText(path);
+            return (WccContentHash.ComputeText(text), text);
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
-        checkedFiles[definition.SourcePath] = (matches, capturedText);
-        return matches;
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        { return (null, null); }
     }
+
+    private static bool ProviderFilesMatch(IReadOnlyDictionary<string, string?> hashes) =>
+        hashes.All(file => ReadProviderFile(file.Key).Hash == file.Value);
+
+    private sealed record ScenarioTextDomain(WeakReference<string> Source, int Offset, string? Value);
+    private ScenarioTextDomain? _scenarioTextDomain;
 
     public string? GetWccScenarioTextDomain()
     {
         if (SelectedScenario?.Document is not { } document) return null;
-        return WmlTextDomainCapture.BeforeOffset(document.OriginalText, document.BlockSpan.StartIndex);
+        var source = document.OriginalText;
+        var offset = document.BlockSpan.StartIndex;
+        var cached = System.Threading.Volatile.Read(ref _scenarioTextDomain);
+        if (cached is not null && cached.Offset == offset && cached.Source.TryGetTarget(out var previous) &&
+            ReferenceEquals(previous, source))
+            return cached.Value;
+        var value = WmlTextDomainCapture.BeforeOffset(source, offset);
+        System.Threading.Volatile.Write(ref _scenarioTextDomain, new(new(source), offset, value));
+        return value;
     }
 
     private bool IsInitialMusicSchedulePickerRevision(WccPackageRevisionId revisionId)
@@ -224,6 +258,7 @@ public partial class ScenarioWindowViewModel
         if (_scheduleImagePreviewContext == context) return;
         _scheduleImagePreviewContext = context;
         if (DisplayedWccSchedule is not { } schedule) return;
+        using var measurement = WccResolverPerformance.Measure("scenario.music-schedule.image-rows");
         var images = CreateWccScheduleImagePreviews(_musicScheduleDefinitions);
         // A late Library/root publication changes image lookup inputs even when
         // the schedule text and definitions are identical. Rebind display objects
@@ -352,6 +387,13 @@ public partial class ScenarioWindowViewModel
             chosen.Add((option, file));
         }
         if (chosen.Count == 0) return IsCurrentWccMusicSchedulePickerSource(source);
+        var root = _sourceHostSession.RootPath;
+        var transfersFiles = chosen.Any(item => item.Option.ResourceSourceLabel is "Core Campaign" or "WCC");
+        var project = transfersFiles && root is not null ? ProjectMusicTransfer?.Invoke(root) : null;
+        using var transfer = transfersFiles && root is not null && EnterPackageMusicTransferAsync is { } enter ? await enter(root) : null;
+        if (root is not null && transfersFiles &&
+            CheckPackageBeforeMusicImportAsync is { } check && await check(root) is { } change)
+        { Status = change; return false; }
         var names = new List<string>();
         foreach (var (option, file) in chosen)
         {
@@ -360,11 +402,12 @@ public partial class ScenarioWindowViewModel
             {
                 if (!CanImportWccScenarioMusic() || file?.StoragePath is not { } path)
                 { Status = "Open a writable campaign before copying selected music into it."; return false; }
-                var imported = WccPackageMusicImporter.Import(_sourceHostSession.RootPath!, path);
+                var imported = await ImportProjectMusicFileAsync(root!, path, project, file.ContentHash);
                 if (!imported.IsSuccess) { Status = imported.Problem; return false; }
                 try
                 {
-                    if (!string.Equals(await WccContentHash.ComputeFileAsync(imported.DestinationPath!), file.ContentHash, StringComparison.OrdinalIgnoreCase))
+                    var contentHash = imported.ImportedSha256 ?? await WccContentHash.ComputeFileAsync(imported.DestinationPath!);
+                    if (!string.Equals(contentHash, file.ContentHash, StringComparison.OrdinalIgnoreCase))
                     { Status = "The copied music does not match its captured source. Refresh the Library."; return false; }
                 }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -407,23 +450,60 @@ public partial class ScenarioWindowViewModel
     }
 
     // File import is an explicit asset action. Source changes remain staged until Save.
-    public Task<IReadOnlyList<string>> ImportWccScenarioMusicFilesAsync(IEnumerable<string> sourcePaths)
+    private async Task<WccPackageMusicImportResult> ImportProjectMusicFileAsync(string root, string path,
+        ProjectMediaTransfer? transfer, string? expectedSourceHash = null)
+    {
+        if (transfer is null && ProjectMusicTransfer is not null)
+            return new(null, null, "The project or scenario changed. Reopen the music picker after Save finishes.");
+        var session = _sourceHostSession;
+        var asset = _currentScenarioAsset;
+        var selected = SelectedScenario;
+        var snapshot = _macroLibrarySnapshot;
+        var source = asset?.RawTextSnapshot;
+        var version = EditVersion;
+        var generation = _sourceHostGeneration;
+        bool Current() => (transfer?.IsCurrent() ?? true) && ReferenceEquals(session, _sourceHostSession) &&
+            session.CanWrite && !IsReadOnly && ReferenceEquals(asset, _currentScenarioAsset) &&
+            ReferenceEquals(selected, SelectedScenario) && version == EditVersion && source == asset?.RawTextSnapshot &&
+            ReferenceEquals(snapshot, _macroLibrarySnapshot) && generation == _sourceHostGeneration;
+        var result = await (transfer?.Writer ?? _scenarioSaveCoordinator).ImportProjectMusicAsync(root, path, Current, expectedSourceHash);
+        transfer?.Publish(result.CommittedChanges);
+        if (result.DestinationPath is { } destination && result.ImportedSha256 is { } hash)
+            PackageMusicWritten?.Invoke(destination, hash);
+        return result;
+    }
+
+    public async Task<IReadOnlyList<string>> ImportWccScenarioMusicFilesAsync(IEnumerable<string> sourcePaths)
     {
         var imported = new List<string>();
-        if (!CanImportWccScenarioMusic())
+        var session = _sourceHostSession;
+        var asset = _currentScenarioAsset;
+        var selected = SelectedScenario;
+        var generation = _sourceHostGeneration;
+        if (!CanImportWccScenarioMusic() || session.RootPath is not { } root)
         {
             Status = "Open a writable campaign and save other source changes before importing music.";
-            return Task.FromResult<IReadOnlyList<string>>(imported);
+            return imported;
         }
+        var paths = sourcePaths.ToArray();
+        if (paths.Length == 0) return imported;
+        var project = ProjectMusicTransfer?.Invoke(root);
+        using var transfer = EnterPackageMusicTransferAsync is { } enter ? await enter(root) : null;
+        if (CheckPackageBeforeMusicImportAsync is { } check && await check(root) is { } change)
+        { Status = change; return imported; }
+        bool Current() => ReferenceEquals(_sourceHostSession, session) && ReferenceEquals(asset, _currentScenarioAsset) &&
+            ReferenceEquals(selected, SelectedScenario) && generation == _sourceHostGeneration && CanImportWccScenarioMusic();
         RefreshImportedMusicRoot();
-        foreach (var source in sourcePaths)
+        foreach (var source in paths)
         {
-            var result = WccPackageMusicImporter.Import(_sourceHostSession.RootPath!, source);
+            if (!Current()) return [];
+            var result = await ImportProjectMusicFileAsync(root, source, project);
+            if (!Current()) return [];
             if (!result.IsSuccess) { Status = result.Problem; continue; }
             imported.Add(result.WmlPath!);
             _importedScenarioMusic.Add(result.WmlPath!);
         }
         if (imported.Count > 0) Status = $"Added {imported.Count} music file(s) to the campaign music folder.";
-        return Task.FromResult<IReadOnlyList<string>>(imported);
+        return imported;
     }
 }

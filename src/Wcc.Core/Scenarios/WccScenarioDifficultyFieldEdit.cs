@@ -43,6 +43,7 @@ public sealed class WccScenarioDifficultyFieldSnapshot
     public WccScenarioDifficultyValueMode Mode { get; }
     public IReadOnlyList<WccScenarioDifficultyFieldValue> Values { get; }
     public bool CanEdit { get; }
+    public bool UsesPairedDifficultyBranches => Layout?.Assignments.Any(slot => slot.PairedBranch) == true;
     public string Diagnostic { get; }
     public string FieldIdentity { get; }
     public bool AuthorizesPersistence => false;
@@ -78,6 +79,7 @@ internal sealed record WccScenarioDifficultyFieldAssignment(string? Define,
     WmlStaticSourceRange Assignment, WmlStaticSourceRange Value, WmlStaticSourceRange Region, string Literal)
 {
     internal WccScenarioCompositeAssignment? CompositeAssignment { get; init; }
+    internal bool PairedBranch { get; init; }
 }
 internal sealed record WccScenarioDifficultyFieldLayout(IReadOnlyList<WccScenarioDifficultyFieldAssignment> Assignments,
     int InsertionOffset, string Indent, string Newline,
@@ -104,7 +106,17 @@ internal sealed class WccScenarioDifficultyMacroContract
 
 internal sealed record WccScenarioDifficultyMacroSlot(string Define, string ContextSemanticKey,
     int ArgumentIndex, WmlStaticSourceRange Argument, string Literal,
-    IReadOnlyList<WmlStaticSourceRange> ActiveDefinitions);
+    IReadOnlyList<WmlStaticSourceRange> ActiveDefinitions)
+{
+    internal IReadOnlyList<WccScenarioDifficultyMacroCall> Calls { get; init; } = [];
+}
+
+internal sealed record WccScenarioDifficultyMacroCall(string Name, WmlStaticSourceRange? Definition)
+{
+    internal bool Matches(string name, WmlStaticSourceRange? definition) =>
+        Name == name && (Definition is null ? definition is null :
+            definition is not null && WccScenarioDifficultyFieldPlanner.SameRange(Definition, definition));
+}
 
 /// <summary>Exact direct sibling assignments inside one proved literal difficulty branch.</summary>
 internal sealed record WccScenarioDifficultyFieldGroupMember(string Key, WmlStaticSourceRange Assignment,

@@ -47,6 +47,7 @@ public static class WmlPreprocessorScanner
         int endExclusive = block.ClosingTagLineIndex;
 
         int tagDepth = 0;
+        var closingDepth = new WmlClosingLineDepth();
         int ppDepth = 0;
         int regionStart = -1;
 
@@ -83,15 +84,16 @@ public static class WmlPreprocessorScanner
                 continue;
             }
 
-            if (IsAnyOpeningTagLine(t))
+            var tagCode = t.StartsWith('[') ? WmlInlineCommentSplitter.Split(t).Value : t;
+            if (IsAnyOpeningTagLine(tagCode))
             {
                 tagDepth++;
                 continue;
             }
 
-            if (IsAnyClosingTagLine(t))
+            if (IsAnyClosingTagLine(tagCode))
             {
-                tagDepth = Math.Max(0, tagDepth - 1);
+                tagDepth = closingDepth.AfterClose(tagCode, block.Lines, i, tagDepth);
                 continue;
             }
         }
