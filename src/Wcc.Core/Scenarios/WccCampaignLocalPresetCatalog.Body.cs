@@ -8,15 +8,17 @@ public static partial class WccCampaignLocalPresetCatalog
 
     private static WccCampaignLocalPresetPayload ReadPayload(WmlStaticSourceRange body,
         WccCampaignLocalPresetRole role, WmlCampaignEvaluationPlan? plan,
-        IReadOnlyList<WccCampaignLocalPresetEntry>? unitPresets)
+        IReadOnlyList<WccCampaignLocalPresetEntry>? unitPresets, string headerSuffix)
     {
-        if (role == WccCampaignLocalPresetRole.Event)
+        if (role is WccCampaignLocalPresetRole.Event or WccCampaignLocalPresetRole.Item or WccCampaignLocalPresetRole.WML)
         {
             var eventText = body.Text;
             var first = WmlAuthoredStructureScanner.Scan(eventText).Lines.FirstOrDefault(line =>
                 !string.IsNullOrWhiteSpace(eventText[line.StartOffset..line.ContentEndOffset]));
             if (first.ContentEndOffset > first.StartOffset && TryMarker(eventText[first.StartOffset..first.ContentEndOffset].Trim(), out var markedRole, out _)
                 && markedRole == role) eventText = eventText.Remove(first.StartOffset, first.EndOffsetExclusive - first.StartOffset);
+            if (role == WccCampaignLocalPresetRole.WML) return WccCampaignLocalPresetPayload.FromWml(new(headerSuffix, eventText));
+            if (role == WccCampaignLocalPresetRole.Item) return WccCampaignLocalPresetPayload.FromItem(CampaignItemPresetContent.Parse(eventText));
             return WccCampaignLocalPresetPayload.FromEvent(eventText, plan?.Difficulties.Select(row => row.Define).ToArray() ?? [], unitPresets);
         }
         var scan = WmlAuthoredStructureScanner.Scan(body.Text);

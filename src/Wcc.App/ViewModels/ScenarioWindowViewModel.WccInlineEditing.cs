@@ -340,7 +340,7 @@ public partial class ScenarioWindowViewModel
                 return RefuseScenarioFieldSave("Use the shared Save to check these changes in the selected campaign's declared contexts.");
             if (WccInlineDrafts.Any(draft => draft.Difficulty is not null))
                 return RefuseScenarioFieldSave("Use the shared Save for pending difficulty conversions and field changes.");
-            if (HasWccSideFlagDrafts || HasWccEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft)
+            if (HasWccSideFlagDrafts || HasMapOrEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft)
                 return RefuseScenarioFieldSave("Use the shared Save for the pending flag preset, event and field changes.");
             if (!HasWccInlineDrafts || _wccInlineDraftState is null)
                 return RefuseScenarioFieldSave("There are no inline source changes to save.");

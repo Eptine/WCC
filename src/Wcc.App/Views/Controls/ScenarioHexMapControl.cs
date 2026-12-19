@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
@@ -8,10 +9,11 @@ using Avalonia.Media.Imaging;
 using Wcc.App.Preview;
 using Wcc.App.ViewModels.Wcc;
 using Wcc.Core.Maps;
+using Wcc.Core.Scenarios;
 
 namespace Wcc.App.Views.Controls;
 
-public sealed class ScenarioHexMapControl : Control
+public sealed partial class ScenarioHexMapControl : Control
 {
     public static readonly StyledProperty<ScenarioMapPreviewVm?> PreviewProperty =
         AvaloniaProperty.Register<ScenarioHexMapControl, ScenarioMapPreviewVm?>(nameof(Preview));
@@ -28,14 +30,14 @@ public sealed class ScenarioHexMapControl : Control
     private Point _pointerPressPosition;
     private Vector _pointerPressPan;
     private IPointer? _capturedPointer;
+    private bool _middlePress;
+    private Point? _hoverPosition;
     private bool _isDragging;
     private Rect _publishedVisibleRegion;
     private Size _publishedMapSize;
 
     public event EventHandler? ViewportChanged;
-    public event EventHandler? HoveredCellChanged;
     public event EventHandler<ScenarioMapCellContextEventArgs>? CellContextRequested;
-    public WesnothMapCell? HoveredCell { get; private set; }
     public Size MapPixelSize => Preview is { } preview
         ? ScenarioMapViewportGeometry.MapSize(preview.Map.Width, preview.Map.Height, SourceTileSize) : default;
     public Rect VisibleMapRegion => ScenarioMapViewportGeometry.VisibleRegion(MapPixelSize, Bounds.Size,
@@ -115,6 +117,7 @@ public sealed class ScenarioHexMapControl : Control
         var lastRow = Math.Min(map.Height - 1, (int)Math.Ceiling(viewport.Bottom / TileWidth) + 1);
         var firstColumn = Math.Max(0, (int)Math.Floor(viewport.X / ColumnStep) - 1);
         var lastColumn = Math.Min(map.Width - 1, (int)Math.Ceiling(viewport.Right / ColumnStep) + 1);
+        var visibleCells = new List<(WesnothMapCell Cell, Rect Bounds)>();
         for (var rowIndex = firstRow; rowIndex <= lastRow; rowIndex++)
         {
             var row = map.Rows[rowIndex];
@@ -127,27 +130,37 @@ public sealed class ScenarioHexMapControl : Control
                 if (!contentBounds.Intersects(viewport))
                     continue;
 
-                DrawCell(context, cell, Translate(contentBounds, origin));
+                var bounds = Translate(contentBounds, origin);
+                DrawTerrain(context, cell, bounds);
+                visibleCells.Add((cell, bounds));
             }
         }
+
+        DrawItemArtwork(context, Preview, origin);
+        foreach (var (cell, bounds) in visibleCells)
+            DrawMarkers(context, cell, bounds);
     }
 
     protected override void OnPointerPressed(PointerPressedEventArgs e)
     {
         base.OnPointerPressed(e);
-        if (Preview is { } preview && e.GetCurrentPoint(this).Properties.IsRightButtonPressed &&
-            _capturedPointer is null && HitTestCell(e.GetPosition(this)) is { } contextCell && CellContextRequested is not null)
+        if (Preview is not { } preview || _capturedPointer is not null) return;
+        var point = e.GetCurrentPoint(this);
+        _hoverPosition = point.Position;
+        UpdateHoveredCell();
+        if (point.Properties.IsRightButtonPressed && preview.HoveredCell is { } contextCell && CellContextRequested is not null)
         {
             Focus();
             CellContextRequested.Invoke(this, new(preview, contextCell, e.GetPosition(this)));
             e.Handled = true;
             return;
         }
-        if (Preview is null || !e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
+        if (!point.Properties.IsMiddleButtonPressed && !point.Properties.IsLeftButtonPressed)
             return;
 
         Focus();
         _capturedPointer = e.Pointer;
+        _middlePress = point.Properties.IsMiddleButtonPressed;
         _pointerPressPosition = e.GetPosition(this);
         _pointerPressPan = _panOffset;
         _isDragging = false;
@@ -158,50 +171,51 @@ public sealed class ScenarioHexMapControl : Control
     protected override void OnPointerMoved(PointerEventArgs e)
     {
         base.OnPointerMoved(e);
-        SetHoveredCell(Preview is null ? null : HitTestCell(e.GetPosition(this)));
-        if (_capturedPointer != e.Pointer ||
-            !e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
+        var point = e.GetCurrentPoint(this);
+        _hoverPosition = new Rect(Bounds.Size).Contains(point.Position) ? point.Position : null;
+        if (_capturedPointer != e.Pointer || !(_middlePress ? point.Properties.IsMiddleButtonPressed : point.Properties.IsLeftButtonPressed))
         {
+            UpdateHoveredCell();
             return;
         }
 
         var delta = e.GetPosition(this) - _pointerPressPosition;
-        if (!_isDragging && Math.Sqrt((delta.X * delta.X) + (delta.Y * delta.Y)) >= DragThreshold)
+        if (!_isDragging && ExceedsDragThreshold(delta))
             _isDragging = true;
 
-        if (_isDragging)
+        if (_isDragging && (_middlePress || e.Pointer.Type == PointerType.Touch))
         {
             _panOffset = _pointerPressPan + delta;
             ClampPan(Bounds.Size);
             PublishViewportChanged();
             InvalidateVisual();
         }
-
+        UpdateHoveredCell();
         e.Handled = true;
     }
 
     protected override void OnPointerExited(PointerEventArgs e)
     {
         base.OnPointerExited(e);
-        SetHoveredCell(null);
+        _hoverPosition = null;
+        Preview?.HoverCell(null);
     }
 
-    private void SetHoveredCell(WesnothMapCell? cell)
-    {
-        if (ReferenceEquals(HoveredCell, cell)) return;
-        HoveredCell = cell;
-        HoveredCellChanged?.Invoke(this, EventArgs.Empty);
-    }
+    private void UpdateHoveredCell() =>
+        Preview?.HoverCell(_hoverPosition is { } at && new Rect(Bounds.Size).Contains(at) ? HitTestCell(at) : null);
 
     protected override void OnPointerReleased(PointerReleasedEventArgs e)
     {
         base.OnPointerReleased(e);
-        if (_capturedPointer != e.Pointer)
+        var buttons = e.GetCurrentPoint(this).Properties;
+        if (_capturedPointer != e.Pointer || (_middlePress ? buttons.IsMiddleButtonPressed : buttons.IsLeftButtonPressed))
             return;
 
-        if (!_isDragging && Preview is not null)
+        var at = e.GetPosition(this);
+        if (!_middlePress && !_isDragging && Preview is not null && new Rect(Bounds.Size).Contains(at) &&
+            !ExceedsDragThreshold(at - _pointerPressPosition))
         {
-            var cell = HitTestCell(e.GetPosition(this));
+            var cell = HitTestCell(at);
             if (cell is not null)
                 Preview.SelectCell(cell);
         }
@@ -212,6 +226,8 @@ public sealed class ScenarioHexMapControl : Control
         InvalidateVisual();
         e.Handled = true;
     }
+
+    private static bool ExceedsDragThreshold(Point delta) => delta.X * delta.X + delta.Y * delta.Y >= DragThreshold * DragThreshold;
 
     protected override void OnPointerCaptureLost(PointerCaptureLostEventArgs e)
     {
@@ -273,18 +289,40 @@ public sealed class ScenarioHexMapControl : Control
 
     private void OnPreviewChanged()
     {
-        SetHoveredCell(null);
-        if (_subscribedPreview is not null)
-            _subscribedPreview.PropertyChanged -= PreviewOnPropertyChanged;
-
-        _subscribedPreview = Preview;
-        if (_subscribedPreview is not null)
-            _subscribedPreview.PropertyChanged += PreviewOnPropertyChanged;
-
-        _panOffset = default;
-        DisposeBitmaps();
+        _subscribedPreview?.HoverCell(null);
+        if (_capturedPointer is { } pointer) pointer.Capture(null);
+        if (Preview is null || !ReferenceEquals(_subscribedPreview?.Map, Preview.Map))
+            _panOffset = default;
+        if (Preview is null || !ReferenceEquals(_subscribedPreview?.TerrainCatalog, Preview.TerrainCatalog))
+            DisposeBitmaps();
+        if (VisualRoot is not null) ObservePreview(Preview);
         PublishViewportChanged(force: true);
         InvalidateVisual();
+    }
+
+    private void ObservePreview(ScenarioMapPreviewVm? preview)
+    {
+        if (_subscribedPreview is not null)
+            _subscribedPreview.PropertyChanged -= PreviewOnPropertyChanged;
+        _subscribedPreview = preview;
+        if (preview is not null)
+            preview.PropertyChanged += PreviewOnPropertyChanged;
+        UseItemArtwork(preview?.ItemArtwork);
+    }
+
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        ObservePreview(Preview);
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        _hoverPosition = null;
+        _subscribedPreview?.HoverCell(null);
+        ObservePreview(null);
+        DisposeBitmaps();
+        base.OnDetachedFromVisualTree(e);
     }
 
     private void OnZoomChanged()
@@ -296,7 +334,9 @@ public sealed class ScenarioHexMapControl : Control
 
     private void PreviewOnPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
-        if (e.PropertyName is nameof(ScenarioMapPreviewVm.SelectedCell) or
+        if (e.PropertyName == nameof(ScenarioMapPreviewVm.ItemArtwork))
+            UseItemArtwork(Preview?.ItemArtwork);
+        if (e.PropertyName is nameof(ScenarioMapPreviewVm.ItemArtwork) or nameof(ScenarioMapPreviewVm.SelectedCell) or nameof(ScenarioMapPreviewVm.HoveredCell) or
             nameof(ScenarioMapPreviewVm.OverlayRevision) or
             nameof(ScenarioMapPreviewVm.IsCoordinateSelectionActive) or
             nameof(ScenarioMapPreviewVm.CoordinateSelectionCandidateCell))
@@ -305,7 +345,7 @@ public sealed class ScenarioHexMapControl : Control
             CenterRequestedCell();
     }
 
-    private void DrawCell(DrawingContext context, WesnothMapCell cell, Rect bounds)
+    private void DrawTerrain(DrawingContext context, WesnothMapCell cell, Rect bounds)
     {
         var visual = Preview!.GetVisual(cell.TerrainCode);
         var drewImage = false;
@@ -340,8 +380,11 @@ public sealed class ScenarioHexMapControl : Control
         }
 
         context.DrawGeometry(null, new Pen(new SolidColorBrush(Color.FromArgb(90, 0, 0, 0)), 1), hex);
+    }
 
-        var overlays = Preview.GetOverlays(cell.X, cell.Y);
+    private void DrawMarkers(DrawingContext context, WesnothMapCell cell, Rect bounds)
+    {
+        var overlays = Preview!.GetOverlays(cell.X, cell.Y);
         var badgeIndex = 0;
         foreach (var overlay in overlays)
         {
@@ -375,16 +418,23 @@ public sealed class ScenarioHexMapControl : Control
                         namedRadius);
                     break;
 
+                case ScenarioMapOverlayKind.Item when HasItemArtwork(overlay):
+                    break;
                 default:
                     DrawSpatialBadge(context, overlay, bounds, badgeIndex++);
                     break;
             }
         }
 
-        if (ReferenceEquals(Preview.CoordinateSelectionCandidateCell, cell))
-            context.DrawGeometry(null, new Pen(Brushes.Cyan, Math.Max(3, Zoom * 5)), hex);
-        else if (ReferenceEquals(Preview.SelectedCell, cell))
-            context.DrawGeometry(null, new Pen(Brushes.Yellow, Math.Max(2, Zoom * 4)), hex);
+        var selected = ReferenceEquals(Preview.SelectedCell, cell) || Preview.IsItemInspectionActive &&
+            Preview.SelectedItem is { } item && Preview.SelectedCell is { } primary &&
+            item.Coordinates.Contains(new ScenarioMapCoordinate(primary.X, primary.Y)) &&
+            item.Coordinates.Contains(new ScenarioMapCoordinate(cell.X, cell.Y));
+        var outline = Math.Max(2, Zoom * 4);
+        if (selected) context.DrawGeometry(null, new Pen(Brushes.Yellow, outline), CreateHexGeometry(bounds));
+        if (ReferenceEquals(Preview.HoveredCell, cell))
+            context.DrawGeometry(null, new Pen(Brushes.LightBlue, Math.Max(2, Zoom * 3)),
+                CreateHexGeometry(selected ? bounds.Deflate(outline) : bounds));
     }
 
     private void DrawSpatialBadge(
@@ -505,6 +555,7 @@ public sealed class ScenarioHexMapControl : Control
             GetMapOrigin(size), Math.Clamp(Zoom, 0.25, 2));
         if (!force && _publishedVisibleRegion == region && _publishedMapSize == mapSize) return;
         _publishedVisibleRegion = region;
+        UpdateHoveredCell();
         _publishedMapSize = mapSize;
         ViewportChanged?.Invoke(this, EventArgs.Empty);
     }

@@ -9,7 +9,7 @@ namespace Wcc.Core.Scenarios;
 /// Bounded literal event classification and lossless in-memory rendering. Source authority,
 /// macro expansion and persistence remain with the existing checked event recipe workflow.
 /// </summary>
-public static class WccScenarioEventGraphEditor
+public static partial class WccScenarioEventGraphEditor
 {
     public const int MaximumEventCharacters = 256 * 1024;
     public const int MaximumMessages = 128;
@@ -22,12 +22,39 @@ public static class WccScenarioEventGraphEditor
 
     public static WccScenarioDialogueCaptureResult Capture(string eventWml,
         IReadOnlyList<string>? declaredDifficultyDefines = null,
-        IReadOnlyList<WccCampaignLocalPresetEntry>? unitPresets = null)
+        IReadOnlyList<WccCampaignLocalPresetEntry>? unitPresets = null,
+        IReadOnlyList<string>? coordinateParameters = null)
+    {
+        ArgumentNullException.ThrowIfNull(eventWml);
+        if (eventWml.Length <= MaximumEventCharacters && WccEventLocalExit.Readable(eventWml) is { } logical &&
+            logical != eventWml)
+        {
+            var captured = CaptureCore(logical, declaredDifficultyDefines, unitPresets, coordinateParameters);
+            try
+            {
+                if (captured.Seed is { } seed && WccEventLocalExit.Native(seed, recordOffsets: true) == eventWml)
+                {
+                    seed.LocalExitSource = eventWml;
+                    return captured;
+                }
+            }
+            catch (InvalidOperationException) { /* Custom source retains normal capture/RAW handling. */ }
+        }
+        return CaptureCore(eventWml, declaredDifficultyDefines, unitPresets, coordinateParameters);
+    }
+
+    private static WccScenarioDialogueCaptureResult CaptureCore(string eventWml,
+        IReadOnlyList<string>? declaredDifficultyDefines, IReadOnlyList<WccCampaignLocalPresetEntry>? unitPresets,
+        IReadOnlyList<string>? coordinateParameters)
     {
         ArgumentNullException.ThrowIfNull(eventWml);
         if (eventWml.Length > MaximumEventCharacters) return RefusedCapture("This event exceeds the bounded graph size; use RAW.");
         var analysis = WmlEditorAnalysis.Build(eventWml);
+        var structural = WccEventConditional.MaskActionBodies(eventWml, analysis);
+        if (!ReferenceEquals(structural, eventWml)) analysis = WmlEditorAnalysis.Build(structural);
         var macroCalls = analysis.Tokens.Where(token => token.Kind == WmlEditorTokenKind.MacroInvocation).ToArray();
+        var coordinateCalls = macroCalls.Where(call => IsCoordinateParameter(
+            eventWml.Substring(call.StartOffset, call.Length), coordinateParameters)).ToArray();
         if (analysis.TagOccurrences.Any(tag => !tag.IsComplete || tag.IsComputedName || tag.MatchingTagIndex is null || HasAmendmentPrefix(eventWml, tag)) ||
             analysis.Tokens.Any(token => token.Kind == WmlEditorTokenKind.RawCode) ||
             analysis.References.Count != macroCalls.Length || analysis.References.Any(reference =>
@@ -38,7 +65,7 @@ public static class WccScenarioEventGraphEditor
             return RefusedCapture(declarationProblem);
         string literalView;
         IReadOnlyList<WccDialogueDifficultySource> difficultySources;
-        try { (literalView, difficultySources) = ReadDifficultyControls(eventWml, analysis, declaredDifficultyDefines); }
+        try { (literalView, difficultySources) = ReadDifficultyControls(structural, analysis, declaredDifficultyDefines); }
         catch (InvalidOperationException exception) { return RefusedCapture(exception.Message); }
         // Mask only already-recognized literal difficulty directives, retaining
         // every UTF-16 offset. All action branches are parsed without evaluating
@@ -48,13 +75,13 @@ public static class WccScenarioEventGraphEditor
             var mask = literalView.ToCharArray();
             foreach (var call in macroCalls)
                 for (var index = call.StartOffset; index < call.StartOffset + call.Length; index++)
-                    if (mask[index] is not ('\r' or '\n')) mask[index] = ' ';
+                    if (mask[index] is not ('\r' or '\n')) mask[index] = coordinateCalls.Contains(call) ? '1' : ' ';
             literalView = new string(mask);
         }
         if (difficultySources.Count != 0 || macroCalls.Length != 0) analysis = WmlEditorAnalysis.Build(literalView);
         if (analysis.TagOccurrences.Count > 4 + MaximumMessages * 12 ||
             analysis.TagOccurrences.Any(tag => !tag.IsComplete || tag.IsComputedName || tag.MatchingTagIndex is null ||
-                HasAmendmentPrefix(eventWml, tag) || tag.Name is not ("event" or "message" or "filter" or "move_unit" or "endlevel" or "delay" or "scroll_to" or "gold" or "unit" or "modifications" or "trait" or "effect")))
+                HasAmendmentPrefix(eventWml, tag) || tag.Name is not ("random_placement" or "harm_unit" or "kill" or "remove_event" or "if" or "while" or "event" or "object" or "modify_unit" or "item" or "remove_item" or "message" or "filter" or "move_unit" or "endlevel" or "delay" or "scroll_to" or "gold" or "unit" or "modifications" or "trait" or "effect")))
             return RefusedCapture("Only supported literal actions and trigger filters can use the graph; additional WML retains RAW editing.");
         var validation = WmlSingleBlockValidator.Validate(literalView, "event");
         if (!validation.IsValid) return RefusedCapture(validation.Problem ?? "The event is not one complete literal block.");
@@ -62,7 +89,16 @@ public static class WccScenarioEventGraphEditor
         {
             // Reuse the scalar parser over an opaque literal view. This creates no authored
             // source authority, disk capture, include resolver or campaign evaluation.
-            var source = new WmlStaticSource("wcc-event-literal-preview", eventWml, isAuthored: false);
+            // These are formals from the enclosing item definition. The scalar projection
+            // must see the same literal at both ends of its temporary offset mapping.
+            var sourceText = eventWml;
+            if (coordinateCalls.Length != 0)
+            {
+                var masked = eventWml.ToCharArray();
+                foreach (var call in coordinateCalls) Array.Fill(masked, '1', call.StartOffset, call.Length);
+                sourceText = new string(masked);
+            }
+            var source = new WmlStaticSource("wcc-event-literal-preview", sourceText, isAuthored: false);
             var view = new WmlStaticEvaluationResult(literalView,
                 [new WmlStaticOutputSegment(0, literalView, new(source, 0, eventWml.Length), [])], [], [source], [], true);
             var projection = WmlStaticScalarProjection.Create(view);
@@ -84,19 +120,32 @@ public static class WccScenarioEventGraphEditor
             if (filters.Length > 1 || filters.Any(filter => filter.DirectChildren.Count != 0))
                 return RefusedCapture("Additional or nested trigger filters retain RAW editing.");
             WccDialogueLiteralNode? filterSource = filters.Length == 0 ? null : ReadNode(filters[0], eventWml, ["id", "x", "y"]);
+            if (coordinateCalls.Length != 0)
+            {
+                if (filterSource is null) return RefusedCapture("Coordinate parameters must belong to the movement filter.");
+                var fields = filterSource.Fields.ToDictionary();
+                foreach (var call in coordinateCalls)
+                {
+                    var key = fields.FirstOrDefault(pair => pair.Key is "x" or "y" &&
+                        pair.Value.ValueStart == call.StartOffset && pair.Value.ValueLength == call.Length).Key;
+                    if (key is null) return RefusedCapture("Only complete movement filter coordinates can use item preset parameters.");
+                    fields[key] = fields[key] with { RawValue = eventWml.Substring(call.StartOffset, call.Length) };
+                }
+                filterSource = filterSource with { Fields = fields };
+            }
             var children = owner.DirectChildren.Where(child => child.TagName != "filter").ToArray();
             if (children.Length > MaximumMessages) return RefusedCapture("This event has too many action nodes; use RAW.");
             var actions = new List<WccScenarioEventAction>();
             var sources = new Dictionary<Guid, WccDialogueLiteralNode>();
             foreach (var child in children)
             {
-                if (child.DirectChildren.Count != 0 && child.TagName != "unit") return RefusedCapture("Nested action children, choices and branches retain RAW editing.");
+                if (child.DirectChildren.Count != 0 && child.TagName != "unit") return RefusedCapture("This action contains additional nested WML. Open its RAW editor.");
                 var (action, node) = child.TagName == "unit" ? ReadUnitAction(child, eventWml, unitPresets) : ReadAction(child, eventWml);
                 if (ValidateAction(action) is { } problem) return RefusedCapture(problem + " Use RAW.");
                 actions.Add(action);
                 sources.Add(action.Key, node);
             }
-            if (macroCalls.Length != actions.Count(action => action.Kind == WccScenarioEventActionKind.SpawnUnit && action.Unit?.Preset is not null))
+            if (macroCalls.Length - coordinateCalls.Length != actions.Count(action => action.Kind == WccScenarioEventActionKind.SpawnUnit && action.Unit?.Preset is not null))
                 return RefusedCapture("A saved Unit preset call must belong to exactly one supported Spawn action; other helper uses retain RAW editing.");
             var regions = CaptureDifficultyMembership(difficultySources, actions, sources, root, filterSource);
             var graph = new WccScenarioEventGraph(trigger, actions, firstTimeOnly, regions)
@@ -106,7 +155,7 @@ public static class WccScenarioEventGraphEditor
                 FilterX = filterSource is null ? null : OptionalLiteral(filterSource, "x"),
                 FilterY = filterSource is null ? null : OptionalLiteral(filterSource, "y")
             };
-            if (ValidateTrigger(graph) is { } triggerProblem) return RefusedCapture(triggerProblem + " Use RAW.");
+            if (ValidateTrigger(graph, coordinateParameters) is { } triggerProblem) return RefusedCapture(triggerProblem + " Use RAW.");
             if ((trigger is WccScenarioEventTrigger.Die or WccScenarioEventTrigger.MoveTo) != (filterSource is not null))
                 return RefusedCapture("This trigger needs its supported literal filter and no additional filter; use RAW.");
             if (ValidateDifficultyRegions(graph, declaredDifficultyDefines) is { } regionProblem) return RefusedCapture(regionProblem + " Use RAW.");
@@ -139,7 +188,7 @@ public static class WccScenarioEventGraphEditor
                 segment.OutputOffset + segment.Text.Length > first))
             return RefusedCapture("An unresolved invocation belongs to this event.");
         var masks = new List<(int Start, int Length)>();
-        foreach (var unit in owner.DirectChildren.Where(child => child.TagName == "unit"))
+        foreach (var unit in WccEventLocalExit.ActionSlots(owner, evaluation.Text, first, end).Where(child => child.TagName == "unit"))
         {
             if (unit.IsAmended || unit.HasUnresolvedContributions || unit.Fields.Count > 129 ||
                 unit.OpeningOutputOffset is not { } unitStart || unit.ClosingOutputOffset is not { } unitClose ||
@@ -187,12 +236,20 @@ public static class WccScenarioEventGraphEditor
     public static WccScenarioDialogueRenderResult Render(WccScenarioEventGraph graph,
         WccScenarioEventGraphSeed? seed = null, string indent = "    ", string newline = "\n",
         IReadOnlyList<string>? declaredDifficultyDefines = null,
-        IReadOnlyList<WccCampaignLocalPresetEntry>? unitPresets = null)
+        IReadOnlyList<WccCampaignLocalPresetEntry>? unitPresets = null,
+        IReadOnlyList<string>? coordinateParameters = null, bool withinPath = false) =>
+        RenderWithSources(graph, null, seed, indent, newline, declaredDifficultyDefines, unitPresets, coordinateParameters, withinPath);
+
+    public static WccScenarioDialogueRenderResult RenderWithSources(WccScenarioEventGraph graph,
+        IReadOnlyDictionary<Guid, WccScenarioEventGraphSeed>? actionSources, WccScenarioEventGraphSeed? seed = null,
+        string indent = "    ", string newline = "\n", IReadOnlyList<string>? declaredDifficultyDefines = null,
+        IReadOnlyList<WccCampaignLocalPresetEntry>? unitPresets = null, IReadOnlyList<string>? coordinateParameters = null,
+        bool withinPath = false)
     {
         ArgumentNullException.ThrowIfNull(graph);
         ArgumentNullException.ThrowIfNull(indent);
         ArgumentNullException.ThrowIfNull(newline);
-        if (ValidateTrigger(graph) is { } triggerProblem) return new(null, triggerProblem);
+        if (ValidateTrigger(graph, coordinateParameters) is { } triggerProblem) return new(null, triggerProblem);
         if (graph.Actions.Count > MaximumMessages || graph.Actions.Any(action => action is null || action.Key == Guid.Empty) ||
             graph.Actions.Select(action => action.Key).Distinct().Count() != graph.Actions.Count)
             return new(null, "The event chain has too many actions or duplicate node identities.");
@@ -222,14 +279,21 @@ public static class WccScenarioEventGraphEditor
                 FilterX = graph.FilterX, FilterY = graph.FilterY
             };
         }
-        if (seed is not null && SameGraph(graph, seed.Graph)) return new(seed.OriginalText, null);
+        if (seed is not null && SameGraph(graph, seed.Graph) &&
+            (withinPath || seed.LocalExitSource is not null || !seed.EditableText.Contains(WccEventLocalExit.Marker, StringComparison.Ordinal)))
+            return new(withinPath ? seed.EditableText : seed.OriginalText, null);
         try
         {
-            var rendered = seed is null ? RenderNew(graph, indent, newline) : RenderCaptured(graph, seed);
+            var rendered = seed is null ? RenderNew(graph, indent, newline, actionSources) : RenderCaptured(graph, seed, actionSources);
             if (rendered.Length > MaximumEventCharacters) return new(null, "This graph exceeds the bounded event size.");
-            var captured = Capture(rendered, declaredDifficultyDefines, unitPresets);
+            var captured = Capture(rendered, declaredDifficultyDefines, unitPresets, coordinateParameters);
             if (!captured.CanEdit || !SameGraphValues(graph, captured.Seed!.Graph))
                 return new(null, captured.Diagnostic ?? "The rendered event did not preserve its requested trigger and action chain.");
+            if (!withinPath && rendered.Contains(WccEventLocalExit.Marker, StringComparison.Ordinal))
+            {
+                rendered = WccEventLocalExit.Native(captured.Seed);
+                if (rendered.Length > MaximumEventCharacters) return new(null, "This graph exceeds the bounded event size.");
+            }
             return new(rendered, null);
         }
         catch (ArgumentException exception) { return new(null, exception.Message); }
@@ -249,15 +313,48 @@ public static class WccScenarioEventGraphEditor
     }
     private static (WccScenarioEventAction Action, WccDialogueLiteralNode Node) ReadAction(WmlStaticScalarOwner owner, string raw)
     {
+        if (owner.TagName is "random_placement" or "kill" or "harm_unit")
+        {
+            var node = ReadNode(owner, raw, []);
+            var source = raw[owner.OpeningOrigin!.StartOffset..node.End];
+            var kind = owner.TagName switch { "kill" => WccScenarioEventActionKind.KillUnit, "harm_unit" => WccScenarioEventActionKind.HarmUnit, _ => WccScenarioEventActionKind.AttackUnit };
+            if (WccEventCombat.Read(source,kind) is { } combat) return (new(kind) { Combat = combat },node);
+            if (owner.TagName == "random_placement" && WccEventRandomSpeaker.TryUnwrap(source, out var type, out var body) &&
+                Capture("[event]\nname=start\n" + body + "\n[/event]").Seed?.Graph.Actions is [var dialogue] &&
+                dialogue.Kind is WccScenarioEventActionKind.Message or WccScenarioEventActionKind.DialogueChoice)
+                return (dialogue with { RandomSpeakerType = type }, node);
+            throw new InvalidOperationException("This action uses additional fields or a different WML layout. Open its RAW editor.");
+        }
+        if (owner.TagName == "remove_event")
+        {
+            var node = ReadNode(owner, raw, ["id"]);
+            return (new(WccScenarioEventActionKind.DisableEvent) { TargetEventId = OptionalLiteral(node, "id") }, node);
+        }
+        if (owner.TagName is "item" or "remove_item") return ReadItemAction(owner, raw);
+        if (owner.TagName == "while" || owner.TagName == "message" && owner.Fields.Count == 0)
+        {
+            var node = ReadNode(owner, raw, []);
+            var source = raw[owner.OpeningOrigin!.StartOffset..node.End];
+            return (new(WccScenarioEventActionKind.DialogueChoice) { ChoiceWml = source }, node);
+        }
+        if (owner.TagName is "if" or "object" or "modify_unit")
+        {
+            var node = ReadNode(owner, raw, []);
+            var source = raw[owner.OpeningOrigin!.StartOffset..node.End];
+            if (owner.TagName == "modify_unit") return (new(WccScenarioEventActionKind.ApplyEffects) { ModifyUnitWml = source }, node);
+            return owner.TagName == "object"
+                ? (new(WccScenarioEventActionKind.GiveObject) { ObjectWml = source }, node)
+                : (new(WccScenarioEventActionKind.Condition) { ConditionWml = source }, node);
+        }
         if (owner.TagName == "message")
         {
-            var node = ReadNode(owner, raw, ["speaker", "message", "caption"]);
-            if (!node.Fields.TryGetValue("speaker", out var speaker) || !node.Fields.TryGetValue("message", out var text))
-                throw new InvalidOperationException("Each message needs a literal speaker and text; other forms retain RAW editing.");
+            var node = ReadNode(owner, raw, ["speaker", "type", "message", "caption"]);
+            if (!node.Fields.TryGetValue("message", out var text))
+                throw new InvalidOperationException("Each message needs text; other forms retain RAW editing.");
             var caption = node.Fields.GetValueOrDefault("caption");
             return (new(WccScenarioEventActionKind.Message)
             {
-                Speaker = ReadLiteral(speaker), Text = DialogueText(text.RawValue),
+                Speaker = OptionalLiteral(node,"speaker"), SpeakerType = OptionalLiteral(node,"type"), Text = DialogueText(text.RawValue),
                 Caption = caption is null ? null : DialogueText(caption.RawValue),
                 TranslateText = Translated(text.RawValue), TranslateCaption = caption is null || Translated(caption.RawValue)
             }, node);
@@ -330,7 +427,8 @@ public static class WccScenarioEventGraphEditor
             LineStart(raw, closing.StartOffset), new ReadOnlyDictionary<string, WccDialogueLiteralField>(fields));
     }
 
-    private static string RenderCaptured(WccScenarioEventGraph graph, WccScenarioEventGraphSeed seed)
+    private static string RenderCaptured(WccScenarioEventGraph graph, WccScenarioEventGraphSeed seed,
+        IReadOnlyDictionary<Guid, WccScenarioEventGraphSeed>? actionSources)
     {
         var patches = new List<WccScenarioFieldSourcePatch>();
         if (graph.Trigger != seed.Graph.Trigger || graph.TurnNumber != seed.Graph.TurnNumber)
@@ -343,12 +441,12 @@ public static class WccScenarioEventGraphEditor
         if ((graph.DifficultyRegions.Count != 0 || seed.Graph.DifficultyRegions.Count != 0) &&
             (!SameRegions(graph, seed.Graph) || !graph.Actions.Select(action => action.Key).SequenceEqual(seed.Graph.Actions.Select(action => action.Key))))
         {
-            RenderCapturedRegionActions(graph, seed, patches);
-            return Patch(seed.OriginalText, patches);
+            RenderCapturedRegionActions(graph, seed, patches, actionSources);
+            return Patch(seed.EditableText, patches);
         }
         var sources = seed.Graph.Actions.Select(action => seed.MessageSources[action.Key]).ToArray();
         var rendered = graph.Actions.Select(action => seed.MessageSources.TryGetValue(action.Key, out var original)
-            ? RenderCapturedAction(action, original, seed) : RenderAction(action, seed.Indent + "    ", seed.Newline)).ToArray();
+            ? RenderCapturedAction(action, original, seed) : RenderMovedAction(action, seed.Indent + "    ", seed.Newline, actionSources)).ToArray();
         for (var index = 0; index < sources.Length; index++)
             patches.Add(new(sources[index].Start, sources[index].End - sources[index].Start, index < rendered.Length ? rendered[index] : ""));
         if (rendered.Length > sources.Length)
@@ -357,7 +455,7 @@ public static class WccScenarioEventGraphEditor
             patches.Add(sources.Length == 0 ? new(seed.Root.ClosingLineStart, 0, extras + seed.Newline)
                 : new(sources[^1].End, 0, seed.Newline + extras));
         }
-        return Patch(seed.OriginalText, patches);
+        return Patch(seed.EditableText, patches);
     }
 
     private static void RenderCapturedFilter(WccScenarioEventGraph graph, WccScenarioEventGraphSeed seed,
@@ -367,7 +465,7 @@ public static class WccScenarioEventGraphEditor
         if (seed.FilterSource is { } filter)
         {
             if (!needsFilter) { patches.Add(new(filter.Start, filter.End - filter.Start, "")); return; }
-            var indent = LeadingIndent(seed.OriginalText, filter.Start) + "    ";
+            var indent = LeadingIndent(seed.EditableText, filter.Start) + "    ";
             if (graph.FilterUnitId != seed.Graph.FilterUnitId) SetOptionalField(patches, filter, "id", graph.FilterUnitId, indent, seed.Newline);
             if (graph.FilterX != seed.Graph.FilterX) SetOptionalField(patches, filter, "x", graph.FilterX, indent, seed.Newline);
             if (graph.FilterY != seed.Graph.FilterY) SetOptionalField(patches, filter, "y", graph.FilterY, indent, seed.Newline);
@@ -383,16 +481,38 @@ public static class WccScenarioEventGraphEditor
     private static string RenderCapturedAction(WccScenarioEventAction action, WccDialogueLiteralNode node, WccScenarioEventGraphSeed seed)
     {
         var original = seed.Graph.Actions.Single(item => item.Key == action.Key);
-        var nodeIndent = LeadingIndent(seed.OriginalText, node.Start);
-        if (action.Kind != original.Kind) return RenderAction(action, nodeIndent, seed.Newline);
+        var nodeIndent = LeadingIndent(seed.EditableText, node.Start);
+        if (action.Combat is { } combat && action.Kind == original.Kind && original.Combat is { } oldCombat)
+            return combat.Patch(action.Kind,oldCombat,seed.EditableText[node.Start..node.End]);
+        if (original.RandomSpeakerType is not null || action.RandomSpeakerType is not null)
+            return action == original ? seed.EditableText[node.Start..node.End] : RenderAction(action,nodeIndent,seed.Newline);
+        if (action.Kind == WccScenarioEventActionKind.DialogueChoice && original.Kind == action.Kind)
+            return action.ChoiceWml == original.ChoiceWml ? seed.EditableText[node.Start..node.End] :
+                RenderAction(action, nodeIndent, seed.Newline);
+        if (action.Kind == WccScenarioEventActionKind.ApplyEffects && original.Kind == action.Kind)
+            return action.ModifyUnitWml == original.ModifyUnitWml ? seed.EditableText[node.Start..node.End] :
+                RenderAction(action, nodeIndent, seed.Newline);
+        if (action.Kind == WccScenarioEventActionKind.GiveObject && original.Kind == action.Kind)
+            return action.ObjectWml == original.ObjectWml ? seed.EditableText[node.Start..node.End] :
+                RenderAction(action, nodeIndent, seed.Newline);
+        if (action.Kind == original.Kind && action.Item is { } item && original.Item is { } previousItem)
+            return PatchItemAction(item, previousItem, node, seed, nodeIndent);
+        if (action.Kind == WccScenarioEventActionKind.Condition && original.Kind == action.Kind && action.ConditionWml == original.ConditionWml)
+            return seed.EditableText[node.Start..node.End];
+        if (action.Kind != original.Kind || action.Kind == WccScenarioEventActionKind.Condition) return RenderAction(action, nodeIndent, seed.Newline);
         if (action.Kind == WccScenarioEventActionKind.SpawnUnit)
             return WccScenarioUnitInstancePlanner.RenderEventUnit(action.Unit!, action.Side!.Value, nodeIndent,
-                seed.Newline, seed.OriginalText[node.Start..node.End], original.Unit);
+                seed.Newline, seed.EditableText[node.Start..node.End], original.Unit);
         var patches = new List<WccScenarioFieldSourcePatch>();
         var indent = nodeIndent + "    ";
-        if (action.Kind == WccScenarioEventActionKind.Message)
+        if (action.Kind == WccScenarioEventActionKind.DisableEvent)
         {
-            if (action.Speaker != original.Speaker) SetField(patches, node, "speaker", EncodeSpeaker(action.Speaker!), indent, seed.Newline);
+            if (action.TargetEventId != original.TargetEventId) SetField(patches, node, "id", EncodeSpeaker(action.TargetEventId!), indent, seed.Newline);
+        }
+        else if (action.Kind == WccScenarioEventActionKind.Message)
+        {
+            if (action.Speaker != original.Speaker) SetOptionalField(patches, node, "speaker", action.Speaker, indent, seed.Newline);
+            if (action.SpeakerType != original.SpeakerType) SetOptionalField(patches, node, "type", action.SpeakerType, indent, seed.Newline);
             if (NormalizeNewlines(action.Text) != NormalizeNewlines(original.Text) || action.TranslateText != original.TranslateText)
                 SetText("message", action.Text!, action.TranslateText);
             if (NormalizeNewlines(action.Caption) != NormalizeNewlines(original.Caption) || action.TranslateCaption != original.TranslateCaption && action.Caption is not null)
@@ -404,7 +524,7 @@ public static class WccScenarioEventGraphEditor
             void SetText(string key, string value, bool translated)
             {
                 var field = node.Fields.GetValueOrDefault(key);
-                var newline = WccCampaignStructurePlanner.LineEndingAt(seed.OriginalText, field?.AssignmentStart ?? node.Start);
+                var newline = WccCampaignStructurePlanner.LineEndingAt(seed.EditableText, field?.AssignmentStart ?? node.Start);
                 SetField(patches, node, key, EncodeText(value, translated, field?.RawValue, newline), indent, newline);
             }
         }
@@ -431,7 +551,7 @@ public static class WccScenarioEventGraphEditor
         }
         else if (action.Result != original.Result)
             SetField(patches, node, "result", ResultText(action.Result), indent, seed.Newline);
-        return Patch(seed.OriginalText[node.Start..node.End], patches.Select(patch => patch with { Start = patch.Start - node.Start }));
+        return Patch(seed.EditableText[node.Start..node.End], patches.Select(patch => patch with { Start = patch.Start - node.Start }));
     }
 
     private static void SetField(ICollection<WccScenarioFieldSourcePatch> patches, WccDialogueLiteralNode node,
@@ -444,31 +564,55 @@ public static class WccScenarioEventGraphEditor
         string key, string? value, string indent, string newline)
     {
         if (value is null) RemoveField(patches, node, key);
-        else SetField(patches, node, key, EncodeSpeaker(value), indent, newline);
+        else SetField(patches, node, key, key is "x" or "y" ? EncodeCoordinate(value) : EncodeSpeaker(value), indent, newline);
     }
     private static void RemoveField(ICollection<WccScenarioFieldSourcePatch> patches, WccDialogueLiteralNode node, string key)
     {
         if (node.Fields.TryGetValue(key, out var field)) patches.Add(new(field.AssignmentStart, field.AssignmentLength, ""));
     }
 
-    private static string RenderNew(WccScenarioEventGraph graph, string indent, string newline) =>
+    private static string RenderNew(WccScenarioEventGraph graph, string indent, string newline,
+        IReadOnlyDictionary<Guid, WccScenarioEventGraphSeed>? actionSources) =>
         indent + "[event]" + newline + indent + "    name=" + TriggerText(graph) + newline +
         (graph.EventId is null ? "" : indent + "    id=" + EncodeSpeaker(graph.EventId) + newline) +
         indent + "    first_time_only=" + (graph.FirstTimeOnly ? "yes" : "no") + newline +
         (graph.Trigger is WccScenarioEventTrigger.Die or WccScenarioEventTrigger.MoveTo ? RenderFilter(graph, indent + "    ", newline) + newline : "") +
         string.Concat(graph.Actions.Select((action, index) => RenderRegionOpenings(graph, index, indent + "    ", newline) +
-            RenderAction(action, indent + "    ", newline) + newline + RenderRegionClosings(graph, index, indent + "    ", newline))) + indent + "[/event]";
+            RenderMovedAction(action, indent + "    ", newline, actionSources) + newline + RenderRegionClosings(graph, index, indent + "    ", newline))) + indent + "[/event]";
+
+    // Rewiring can move an existing literal from one option, conditional or event
+    // body to another. Its original spelling and comments travel with that card.
+    private static string RenderMovedAction(WccScenarioEventAction action, string indent, string newline,
+        IReadOnlyDictionary<Guid, WccScenarioEventGraphSeed>? actionSources) =>
+        actionSources?.GetValueOrDefault(action.Key) is { } source && source.MessageSources.TryGetValue(action.Key, out var literal)
+            ? RenderCapturedAction(action, literal, source) : RenderAction(action, indent, newline);
 
     private static string RenderFilter(WccScenarioEventGraph graph, string indent, string newline) =>
         indent + "[filter]" + newline +
         (graph.FilterUnitId is null ? "" : indent + "    id=" + EncodeSpeaker(graph.FilterUnitId) + newline) +
-        (graph.FilterX is null ? "" : indent + "    x=" + EncodeSpeaker(graph.FilterX) + newline) +
-        (graph.FilterY is null ? "" : indent + "    y=" + EncodeSpeaker(graph.FilterY) + newline) + indent + "[/filter]";
+        (graph.FilterX is null ? "" : indent + "    x=" + EncodeCoordinate(graph.FilterX) + newline) +
+        (graph.FilterY is null ? "" : indent + "    y=" + EncodeCoordinate(graph.FilterY) + newline) + indent + "[/filter]";
 
-    private static string RenderAction(WccScenarioEventAction action, string indent, string newline) => action.Kind switch
+    private static string EncodeCoordinate(string value) => value.StartsWith('{') ? value : EncodeSpeaker(value);
+
+    private static string RenderAction(WccScenarioEventAction action, string indent, string newline) =>
+        action.RandomSpeakerType is { } type
+        ? WccEventRandomSpeaker.Wrap(RenderAction(action with { RandomSpeakerType = null },"",newline),type,indent,newline)
+        : action.Kind switch
     {
+        WccScenarioEventActionKind.HarmUnit or WccScenarioEventActionKind.KillUnit or WccScenarioEventActionKind.AttackUnit
+            => indent + action.Combat!.Write(action.Kind).ReplaceLineEndings(newline),
+        WccScenarioEventActionKind.CreateItem or WccScenarioEventActionKind.RemoveItem => RenderItemAction(action, indent, newline),
+        WccScenarioEventActionKind.DisableEvent => indent + "[remove_event]" + newline + indent + "    id=" +
+            EncodeSpeaker(action.TargetEventId!) + newline + indent + "[/remove_event]",
+        WccScenarioEventActionKind.Condition => indent + action.ConditionWml!.Trim().ReplaceLineEndings(newline),
+        WccScenarioEventActionKind.DialogueChoice => indent + action.ChoiceWml!.Trim().ReplaceLineEndings(newline),
+        WccScenarioEventActionKind.ApplyEffects => indent + action.ModifyUnitWml!.Trim().ReplaceLineEndings(newline),
+        WccScenarioEventActionKind.GiveObject => indent + action.ObjectWml!.Trim().ReplaceLineEndings(newline),
         WccScenarioEventActionKind.SpawnUnit => WccScenarioUnitInstancePlanner.RenderEventUnit(action.Unit!, action.Side!.Value, indent, newline),
-        WccScenarioEventActionKind.Message => indent + "[message]" + newline + indent + "    speaker=" + EncodeSpeaker(action.Speaker!) + newline +
+        WccScenarioEventActionKind.Message => indent + "[message]" + newline +
+            (action.Speaker is null ? "" : indent + "    speaker=" + EncodeSpeaker(action.Speaker) + newline) +
+            (action.SpeakerType is null ? "" : indent + "    type=" + EncodeSpeaker(action.SpeakerType) + newline) +
             (action.Caption is null ? "" : indent + "    caption=" + EncodeText(action.Caption, action.TranslateCaption, null, newline) + newline) +
             indent + "    message=" + EncodeText(action.Text!, action.TranslateText, null, newline) + newline + indent + "[/message]",
         WccScenarioEventActionKind.MoveUnit => indent + "[move_unit]" + newline + indent + "    id=" + EncodeSpeaker(action.UnitId!) + newline +
@@ -689,7 +833,7 @@ public static class WccScenarioEventGraphEditor
             .Select(_ => indent + "#endif" + newline));
 
     private static void RenderCapturedRegionActions(WccScenarioEventGraph graph, WccScenarioEventGraphSeed seed,
-        ICollection<WccScenarioFieldSourcePatch> patches)
+        ICollection<WccScenarioFieldSourcePatch> patches, IReadOnlyDictionary<Guid, WccScenarioEventGraphSeed>? actionSources)
     {
         foreach (var source in seed.DifficultySources)
         {
@@ -698,13 +842,13 @@ public static class WccScenarioEventGraphEditor
         }
         var sources = seed.Graph.Actions.Select(action => seed.MessageSources[action.Key]).ToArray();
         var rendered = graph.Actions.Select(action => seed.MessageSources.TryGetValue(action.Key, out var original)
-            ? RenderCapturedAction(action, original, seed) : RenderAction(action, seed.Indent + "    ", seed.Newline)).ToArray();
+            ? RenderCapturedAction(action, original, seed) : RenderMovedAction(action, seed.Indent + "    ", seed.Newline, actionSources)).ToArray();
         for (var index = 0; index < sources.Length; index++)
         {
             var source = sources[index];
             if (index >= rendered.Length) { patches.Add(new(source.Start, source.End - source.Start, "")); continue; }
-            var end = AfterLine(seed.OriginalText, source.End);
-            var suffix = seed.OriginalText[source.End..end];
+            var end = AfterLine(seed.EditableText, source.End);
+            var suffix = seed.EditableText[source.End..end];
             var text = RenderRegionOpenings(graph, index, seed.Indent + "    ", seed.Newline) + rendered[index] + suffix +
                 RenderRegionClosings(graph, index, seed.Indent + "    ", seed.Newline);
             patches.Add(new(source.Start, end - source.Start, text));
@@ -714,7 +858,7 @@ public static class WccScenarioEventGraphEditor
             var extras = string.Concat(Enumerable.Range(sources.Length, rendered.Length - sources.Length).Select(index =>
                 RenderRegionOpenings(graph, index, seed.Indent + "    ", seed.Newline) + rendered[index] + seed.Newline +
                 RenderRegionClosings(graph, index, seed.Indent + "    ", seed.Newline)));
-            patches.Add(new(sources.Length == 0 ? seed.Root.ClosingLineStart : AfterLine(seed.OriginalText, sources[^1].End), 0, extras));
+            patches.Add(new(sources.Length == 0 ? seed.Root.ClosingLineStart : AfterLine(seed.EditableText, sources[^1].End), 0, extras));
         }
     }
 
@@ -725,7 +869,7 @@ public static class WccScenarioEventGraphEditor
         if (offset < raw.Length && raw[offset] == '\n') offset++;
         return offset;
     }
-    private static string? ValidateTrigger(WccScenarioEventGraph graph)
+    private static string? ValidateTrigger(WccScenarioEventGraph graph, IReadOnlyList<string>? coordinateParameters = null)
     {
         if (!Enum.IsDefined(graph.Trigger) || graph.Trigger == WccScenarioEventTrigger.Unselected) return "Select a supported event trigger.";
         if (graph.EventId is not null && ValidateId(graph.EventId) is { } idProblem) return "The event ID is invalid: " + idProblem;
@@ -739,7 +883,8 @@ public static class WccScenarioEventGraphEditor
         else if (graph.Trigger == WccScenarioEventTrigger.MoveTo)
         {
             if (graph.FilterUnitId is not null && ValidateId(graph.FilterUnitId) is { } problem) return "The movement trigger unit ID is invalid: " + problem;
-            if (!ValidCoordinateFilter(graph.FilterX) || !ValidCoordinateFilter(graph.FilterY) ||
+            if (!ValidTriggerCoordinate(graph.FilterX, coordinateParameters) ||
+                !ValidTriggerCoordinate(graph.FilterY, coordinateParameters) ||
                 graph.FilterX!.Split(',').Length != graph.FilterY!.Split(',').Length)
                 return "A movement trigger needs positive X and Y coordinates, ranges or paired comma-separated lists with equal counts.";
         }
@@ -748,9 +893,65 @@ public static class WccScenarioEventGraphEditor
         return null;
     }
 
-    private static string? ValidateAction(WccScenarioEventAction action)
+    private static bool HasDirectUnitCode(WmlProjectionNode unitChange)
     {
+        var line = unitChange.StartLine + 1;
+        foreach (var child in unitChange.Children)
+        {
+            while (line < child.StartLine)
+                if (WmlInlineCommentSplitter.Split(unitChange.SourceLines[line++]).Value.Length != 0) return true;
+            line = child.EndLineExclusive;
+        }
+        while (line < unitChange.EndLineExclusive - 1)
+            if (WmlInlineCommentSplitter.Split(unitChange.SourceLines[line++]).Value.Length != 0) return true;
+        return false;
+    }
+
+    public static string? ValidateAction(WccScenarioEventAction action)
+    {
+        if (action.Kind is WccScenarioEventActionKind.HarmUnit or WccScenarioEventActionKind.KillUnit or WccScenarioEventActionKind.AttackUnit ?
+            action.Combat?.Valid(action.Kind) != true : action.Combat is not null)
+            return "Choose a target and enter valid combat settings.";
+        if (action.RandomSpeakerType is { } randomType && (action.Kind is not (WccScenarioEventActionKind.Message or WccScenarioEventActionKind.DialogueChoice) ||
+            randomType.Length > 0 && ValidateId(randomType) is not null || action.Kind == WccScenarioEventActionKind.Message && action.Speaker != "narrator"))
+            return "Choose a valid random speaker or unit type.";
+        if (action.Kind == WccScenarioEventActionKind.DialogueChoice
+            ? action.ChoiceWml is null || WccEventChoice.Read(action.ChoiceWml) is null
+            : action.ChoiceWml is not null)
+            return "A dialogue choice needs a speaker, a prompt and labelled answers. Other message or loop layouts retain WML editing.";
+        if (action.Kind == WccScenarioEventActionKind.ApplyEffects)
+        {
+            if (action.ModifyUnitWml is not { Length: > 0 and <= MaximumEventCharacters } change)
+                return "Configure a unit filter and at least one effect.";
+            if (Wcc.Core.Units.AmlaEditorDocument.Validate(change, "modify_unit") is { } problem) return problem;
+            var unitChange = WmlProjectionTreeParser.ParseAuthored(change, WmlAuthoredStructureScanner.Scan(change)).Roots.SingleOrDefault();
+            if (unitChange is null || HasDirectUnitCode(unitChange) || unitChange.Children.Count(c => c.TagName == "filter") != 1 ||
+                !unitChange.Children.Any(c => c.TagName == "effect") || unitChange.Children.Any(c => c.TagName is not ("effect" or "filter")))
+                return "Apply effects needs one unit filter and at least one effect. Other unit modifications can be edited in WML.";
+        }
+        else if (action.ModifyUnitWml is not null) return "Only Apply effects can carry a unit modification.";
+        if (action.Kind == WccScenarioEventActionKind.GiveObject)
+        {
+            if (action.ObjectWml is not { Length: > 0 and <= MaximumEventCharacters } source)
+                return "Configure the object and its effects.";
+            if (Wcc.Core.Units.AmlaEditorDocument.Validate(source, "object") is { } problem) return problem;
+            var root = WmlProjectionTreeParser.ParseAuthored(source, WmlAuthoredStructureScanner.Scan(source)).Roots.SingleOrDefault();
+            if (root is null || root.Children.Any(c => c.TagName is not ("effect" or "filter")))
+                return "Objects with additional handlers can be edited in WML.";
+        }
+        else if (action.ObjectWml is not null) return "Only an object action can carry object WML.";
+        if (action.Kind == WccScenarioEventActionKind.DisableEvent ? ValidateId(action.TargetEventId) is not null : action.TargetEventId is not null)
+            return "Disable event needs one explicit event ID.";
+        if (action.Kind == WccScenarioEventActionKind.Condition
+            ? action.ConditionWml is null || WccEventConditional.Read(action.ConditionWml) is null
+            : action.ConditionWml is not null)
+            return "A filter needs a predicate, one true path and an optional false path. Additional branches can be edited in WML.";
         if (!Enum.IsDefined(action.Kind) || !Enum.IsDefined(action.Result)) return "The action kind or scenario result is unsupported.";
+        if (action.Kind is WccScenarioEventActionKind.CreateItem or WccScenarioEventActionKind.RemoveItem)
+        {
+            if (ValidateItemAction(action) is { } itemProblem) return itemProblem;
+        }
+        else if (action.Item is not null) return "Only item actions can carry map item settings.";
         if (action.Kind != WccScenarioEventActionKind.Wait && action.DelayMilliseconds is not null ||
             action.Kind is not (WccScenarioEventActionKind.AdjustGold or WccScenarioEventActionKind.SpawnUnit) && action.Side is not null ||
             action.Kind != WccScenarioEventActionKind.AdjustGold && action.Amount is not null ||
@@ -781,14 +982,16 @@ public static class WccScenarioEventGraphEditor
         }
         if (action.Kind == WccScenarioEventActionKind.Message)
         {
-            if (ValidateId(action.Speaker) is { } problem) return "Each message needs a literal speaker ID or narrator: " + problem;
+            if (action.Speaker is not null && ValidateId(action.Speaker) is { } problem) return "Enter a literal speaker ID: " + problem;
+            if (action.SpeakerType is not null && (action.Speaker is not null || ValidateId(action.SpeakerType) is not null))
+                return "Choose a speaker ID or a unit type.";
             if (string.IsNullOrWhiteSpace(action.Text) || action.Text.Length > MaximumTextCharacters || action.Text.Contains('\0') ||
                 action.Caption is { Length: > MaximumTextCharacters } || action.Caption?.Contains('\0') == true)
                 return "Each message needs nonempty text within the bounded text size.";
             return WccScenarioFieldValueCodec.ValidateInput(TextDefinition, action.Text)
                 ?? (action.Caption is null ? null : WccScenarioFieldValueCodec.ValidateInput(TextDefinition, action.Caption));
         }
-        if (action.Speaker is not null || action.Text is not null || action.Caption is not null || !action.TranslateText || !action.TranslateCaption)
+        if (action.Speaker is not null || action.SpeakerType is not null || action.Text is not null || action.Caption is not null || !action.TranslateText || !action.TranslateCaption)
             return "This action cannot silently discard message settings.";
         if (action.Kind == WccScenarioEventActionKind.MoveUnit && ValidateId(action.UnitId) is { } idProblem)
             return "A move action needs one unit ID: " + idProblem;
@@ -801,12 +1004,15 @@ public static class WccScenarioEventGraphEditor
             return "A gold action needs one explicit positive side and a signed integer amount.";
         return null;
     }
-    private static string? ValidateId(string? value)
+    public static string? ValidateId(string? value)
     {
         if (string.IsNullOrWhiteSpace(value) || value != value.Trim() || value.Length > 512 || value.IndexOfAny(['\r', '\n', '\0', ',']) >= 0)
             return "Use one nonempty literal ID.";
         return WccScenarioFieldValueCodec.ValidateInput(SpeakerDefinition, value);
     }
+    public static bool ValidTriggerCoordinate(string? value, IReadOnlyList<string>? parameters = null) =>
+        ValidCoordinateFilter(value) || IsCoordinateParameter(value, parameters);
+
     private static bool ValidCoordinateFilter(string? value)
     {
         if (string.IsNullOrWhiteSpace(value) || value.Length > 512) return false;
@@ -820,6 +1026,9 @@ public static class WccScenarioEventGraphEditor
         }
         return true;
     }
+    private static bool IsCoordinateParameter(string? value, IReadOnlyList<string>? declared) =>
+        value is { Length: > 2 } && value[0] == '{' && value[^1] == '}' &&
+        WmlPreprocessorToken.IsLiteralMacroName(value[1..^1]) && declared?.Contains(value[1..^1], StringComparer.Ordinal) == true;
     private static bool TryPositiveInteger(string value, out int number) =>
         int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out number) && number > 0;
     private static bool TryReadTrigger(string name, out WccScenarioEventTrigger trigger, out int? turn)
@@ -882,7 +1091,7 @@ public static class WccScenarioEventGraphEditor
             NormalizeAction(pair.First) == NormalizeAction(pair.Second) &&
             WccScenarioUnitInstancePlanner.SameEventUnitSpec(pair.First.Unit, pair.Second.Unit)) && RegionShapes(left).SequenceEqual(RegionShapes(right), StringComparer.Ordinal);
     private static WccScenarioEventAction NormalizeAction(WccScenarioEventAction action) => action with
-    { Key = Guid.Empty, Unit = null, Text = NormalizeNewlines(action.Text), Caption = NormalizeNewlines(action.Caption),
+    { Key = Guid.Empty, Unit = null, ChoiceWml = NormalizeNewlines((action.RandomSpeakerType is null ? action.ChoiceWml : WccEventRandomSpeaker.NormalizeChoice(action.ChoiceWml))?.Trim()), ObjectWml = NormalizeNewlines(action.ObjectWml?.Trim()), ConditionWml = NormalizeNewlines(action.ConditionWml?.Trim()), Text = NormalizeNewlines(action.Text), Caption = NormalizeNewlines(action.Caption),
         TranslateCaption = action.Caption is null || action.TranslateCaption };
     private static string? NormalizeNewlines(string? text) => text?.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
     private static bool HasAmendmentPrefix(string raw, WmlEditorTagOccurrence tag)

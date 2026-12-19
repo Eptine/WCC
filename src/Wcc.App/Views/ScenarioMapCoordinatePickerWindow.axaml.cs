@@ -12,7 +12,6 @@ public partial class ScenarioMapCoordinatePickerWindow : Window
         InitializeComponent();
         _viewModel = viewModel;
         DataContext = viewModel;
-        MainMap.HoveredCellChanged += (_, _) => viewModel.HoverCell(MainMap.HoveredCell);
         Closing += (_, _) => viewModel.Cancel();
         Opened += async (_, _) =>
         {

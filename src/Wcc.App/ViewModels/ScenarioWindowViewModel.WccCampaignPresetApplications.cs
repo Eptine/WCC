@@ -18,6 +18,7 @@ public partial class ScenarioWindowViewModel
         if (ReferenceEquals(campaign, _campaignPresetHost)) { RaiseWccPresetApplicationCapabilities(); return; }
         if (_campaignPresetHost is { } old) { old.PropertyChanged -= CampaignPresetHostChanged; old.CampaignFieldDraftsChanged -= CampaignPresetCatalogChanged; }
         _campaignPresetHost = campaign;
+        RefreshMapItemPresetOwners();
         campaign.PropertyChanged += CampaignPresetHostChanged; campaign.CampaignFieldDraftsChanged += CampaignPresetCatalogChanged;
         RefreshInitialUnitPresetCatalog();
         RaiseWccPresetApplicationCapabilities();
@@ -25,7 +26,10 @@ public partial class ScenarioWindowViewModel
     private void CampaignPresetHostChanged(object? sender, PropertyChangedEventArgs args)
     {
         if (args.PropertyName is nameof(CampaignWindowViewModel.CampaignLocalPresets) or nameof(CampaignWindowViewModel.CurrentProject))
+        {
             RefreshInitialUnitPresetCatalog();
+            RefreshMapItemPresetOwners();
+        }
         if (args.PropertyName is nameof(CampaignWindowViewModel.IsCampaignUiLoading) or nameof(CampaignWindowViewModel.IsCampaignFieldSaveBusy)
             or nameof(CampaignWindowViewModel.IsReadOnly) or nameof(CampaignWindowViewModel.CampaignLocalPresets)
             or nameof(CampaignWindowViewModel.HasCampaignPresetDrafts) or nameof(CampaignWindowViewModel.CurrentProject)) RaiseWccPresetApplicationCapabilities();

@@ -11,12 +11,14 @@ using Wcc.App.ViewModels;
 using Wcc.App.ViewModels.Wcc;
 using Wcc.Core.Wml;
 using Wcc.Core.Maps;
+using Wcc.Core.Scenarios;
 
 namespace Wcc.App.Views.Controls;
 
 public partial class WccScenarioEventWorkspaceView : UserControl
 {
     private WccScenarioEventWorkspaceVm? _workspace;
+    private ScenarioMapItemRowVm? _item;
     private long _selectionScrollVersion;
 
     public WccScenarioEventWorkspaceView()
@@ -45,8 +47,35 @@ public partial class WccScenarioEventWorkspaceView : UserControl
         if (DataContext is ScenarioWindowViewModel editor && ReferenceEquals(_workspace?.Editor, editor)) return;
         _selectionScrollVersion++;
         _workspace?.Dispose();
-        _workspace = DataContext is ScenarioWindowViewModel vm ? new WccScenarioEventWorkspaceVm(vm) : null;
+        _workspace = DataContext is ScenarioWindowViewModel vm ? new WccScenarioEventWorkspaceVm(vm, _item) : null;
         WorkspaceContent.DataContext = _workspace;
+    }
+
+    internal void ShowLinkedEvents(ScenarioWindowViewModel editor, ScenarioMapItemRowVm item)
+    {
+        _item = item;
+        WorkspaceContent.ColumnDefinitions = new ColumnDefinitions("*");
+        WorkspaceContent.RowDefinitions = new RowDefinitions("Auto,Auto,Auto");
+        Grid.SetColumn(EventActions, 0);
+        Grid.SetRow(EventActions, 2);
+        EventActions.HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Left;
+        EventsList.MinHeight = 0;
+        EventsList.MaxHeight = 240;
+        EmptyTable.Text = "No linked events in the current preview.";
+        DataContext = editor;
+    }
+
+    internal void RevealMapItemEvent(ScenarioMapItemRowVm item, ScenarioEventProjectionEntry entry)
+    {
+        BindWorkspace();
+        if (_workspace is not { } workspace || !workspace.RevealMapItemEvent(item, entry)) return;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (!ReferenceEquals(workspace, _workspace) || workspace.SelectedRow is not { } selected || !IsEffectivelyVisible) return;
+            EventsList.ScrollIntoView(selected);
+            if (EventsList.ContainerFromItem(selected) is Control container) container.BringIntoView();
+            else EventsList.BringIntoView();
+        }, DispatcherPriority.Loaded);
     }
 
     private async void ApplyEventPresetClicked(object? sender, RoutedEventArgs args)
@@ -84,18 +113,21 @@ public partial class WccScenarioEventWorkspaceView : UserControl
     private async void EditDialogueGraphClicked(object? sender, RoutedEventArgs args)
     {
         if (_workspace?.BeginSelectedDialogue() is not { } draft) return;
-        await OpenDialogueGraphAsync(_workspace.Editor, draft);
+        await OpenDialogueGraphAsync(_workspace.Editor, draft, _workspace.SelectedPickupMatch());
     }
 
-    private async Task OpenDialogueGraphAsync(ScenarioWindowViewModel editor, WccEventDialogueGraphDraft draft)
+    private async Task OpenDialogueGraphAsync(ScenarioWindowViewModel editor, WccEventDialogueGraphDraft draft, string? pickupMatch = null)
     {
         try
         {
             if (TopLevel.GetTopLevel(this) is not Window owner) return;
             using var model = new EventNodeGraphWindowViewModel(draft.Graph, draft.SpeakerIds,
                 () => draft.IsCurrent, draft.Validate, draft.Seed, declaredDifficultyDefines: draft.DeclaredDifficultyDefines, knownUnitPresets: draft.UnitPresets);
+            model.PickupRemovalMatch = pickupMatch;
+            model.ItemArtwork = editor.MapPreview?.ItemArtwork ?? editor.CaptureEventArtwork();
             var window = new EventNodeGraphWindow(model);
             EventGraphCoordinatePicker.Attach(model, window, () => editor.MapPreview, () => draft.IsCurrent);
+            model.UnitTypeSource = editor.EventUnitTypeIds;
             EventGraphUnitPicker.Attach(model, window, draft.BeginSpawnUnitEditor, () => draft.IsCurrent, () => editor.MapPreview);
             await window.ShowDialog(owner);
             if (window.ResultWml is { } text && !draft.TryStage(text))
@@ -163,7 +195,9 @@ public partial class WccScenarioEventWorkspaceView : UserControl
 
     private async Task ConfigureReferencesAsync(Window window, string text, WmlStaticSourceRange? origin)
     {
-        if (TopLevel.GetTopLevel(this)?.DataContext is not AppShellViewModel shell) return;
+        var owner = TopLevel.GetTopLevel(this) as Window;
+        while (owner is not null && owner.DataContext is not AppShellViewModel) owner = owner.Owner as Window;
+        if (owner?.DataContext is not AppShellViewModel shell) return;
         try
         {
             var context = await shell.BuildRawEditorReferenceContextAsync(text, origin?.Source.Path, origin);

@@ -2,8 +2,65 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:vm="using:Wcc.App.ViewModels"
              xmlns:local="using:Wcc.App.Views.Controls"
+             xmlns:mapvm="using:Wcc.App.ViewModels.Wcc"
              x:Class="Wcc.App.Views.Controls.WccScenarioMapWorkspaceView"
              x:Name="Workspace" x:DataType="vm:ScenarioWindowViewModel">
+  <UserControl.Resources>
+    <DataTemplate x:Key="MapItemCard" x:DataType="mapvm:ScenarioMapItemRowVm">
+      <Border Classes="itemCard" PointerPressed="ItemCardPressed" Width="166" Padding="6" BorderThickness="1" CornerRadius="5"
+              ToolTip.Tip="{Binding Details}">
+        <StackPanel Spacing="3">
+          <Grid>
+            <Border Width="64" Height="64" Background="#17212C" CornerRadius="4" Classes.hiddenArtwork="{Binding IsHiddenOnMap}">
+              <local:ScenarioMapItemThumbnail/>
+            </Border>
+            <Button Name="RemoveMapItemButton" HorizontalAlignment="Left" VerticalAlignment="Top"
+                    Width="27" Height="27" Padding="3" Content="Remove" local:WccButtonIcon.Action="Remove"
+                    Click="RemoveItemClicked" IsVisible="{Binding #Workspace.DataContext.CanAuthorMapItems}"
+                    IsEnabled="{Binding HasPlacementSource}" ToolTip.Tip="Remove this placement from the scenario"
+                    AutomationProperties.Name="Remove map item"/>
+            <Button Name="ItemVisibilityButton" HorizontalAlignment="Right" VerticalAlignment="Top"
+                    Width="27" Height="27" Padding="3" Click="ToggleItemVisibilityClicked"
+                    ToolTip.Tip="{Binding VisibilityAction}" AutomationProperties.Name="{Binding VisibilityAction}">
+              <Grid>
+                <local:WccToolbarImage Artwork="/Assets/Wcc/Icons/Buttons/visibility_show.png" IsVisible="{Binding !IsHiddenOnMap}"/>
+                <local:WccToolbarImage Artwork="/Assets/Wcc/Icons/Buttons/visibility_hide.png" IsVisible="{Binding IsHiddenOnMap}"/>
+              </Grid>
+            </Button>
+          </Grid>
+          <TextBlock Text="{Binding Title}" TextAlignment="Center" FontWeight="SemiBold" Height="34"
+                     TextWrapping="Wrap" TextTrimming="CharacterEllipsis" MaxLines="2"/>
+          <TextBlock Text="{Binding Location}" FontSize="12" TextAlignment="Center" TextTrimming="CharacterEllipsis"/>
+          <TextBlock Text="{Binding Phase}" FontSize="11" Opacity="0.75" TextAlignment="Center" TextTrimming="CharacterEllipsis"/>
+          <Button Content="Possible locations" HorizontalAlignment="Center" IsVisible="{Binding HasPossibleLocations}"
+                  Click="PossibleLocationsClicked" ToolTip.Tip="Locate a hex that a caller can supply during play"/>
+          <StackPanel Orientation="Horizontal" Spacing="5" HorizontalAlignment="Center">
+            <Button Content="Edit" local:WccButtonIcon.Action="{Binding IsSharedPreset, Converter={x:Static local:WccEditorIconConverters.EditItemAction}}" Classes="fieldIcon"
+                    Click="EditItemClicked" IsEnabled="{Binding CanInspect}" ToolTip.Tip="{Binding EditHint}"/>
+            <Button Content="Inspect WML" local:WccButtonIcon.Action="ViewCode" Classes="fieldIcon"
+                    Click="InspectItemClicked" IsEnabled="{Binding CanInspect}" ToolTip.Tip="{Binding SourceLabel}"/>
+            <Button Content="Events" local:WccButtonIcon.Action="EditLinkedEvent" Click="ItemEventsClicked" IsVisible="{Binding HasEvents}" Height="30"
+                    Padding="6,1" ToolTip.Tip="Go to a linked event"/>
+          </StackPanel>
+        </StackPanel>
+      </Border>
+    </DataTemplate>
+  </UserControl.Resources>
+  <UserControl.Styles>
+    <Style Selector="Border.hiddenArtwork"><Setter Property="Opacity" Value="0.5"/></Style>
+    <Style Selector="ListBox.itemCards">
+      <Setter Property="AutoScrollToSelectedItem" Value="False"/>
+      <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled"/>
+      <Setter Property="ItemsPanel"><ItemsPanelTemplate><WrapPanel/></ItemsPanelTemplate></Setter>
+    </Style>
+    <Style Selector="ListBox.itemCards ListBoxItem">
+      <Setter Property="Padding" Value="0"/><Setter Property="Margin" Value="0,0,6,6"/>
+    </Style>
+    <Style Selector="Border.itemCard"><Setter Property="Background" Value="#202A36"/><Setter Property="BorderBrush" Value="#665C49"/></Style>
+    <Style Selector="ListBoxItem:selected Border.itemCard">
+      <Setter Property="Background" Value="#39434C"/><Setter Property="BorderBrush" Value="#E6C780"/>
+    </Style>
+  </UserControl.Styles>
   <StackPanel Spacing="10">
     <Border BorderBrush="#55A7DCEE" BorderThickness="1" Padding="8"
             IsVisible="{Binding MapPreview.IsCoordinateSelectionActive}">
@@ -20,21 +77,13 @@
     <Grid ColumnDefinitions="*,330" ColumnSpacing="12">
       <Border BorderThickness="1" BorderBrush="#8E7955" Background="#111923" ClipToBounds="True"
               MinHeight="340" Height="{Binding #Workspace.MapViewportHeight}" VerticalAlignment="Top">
-        <ToolTip.Tip>
-          <StackPanel Spacing="4" MaxWidth="410">
-            <TextBlock Text="Drag to pan; arrow keys pan; Ctrl + mouse wheel zooms." TextWrapping="Wrap"/>
-            <TextBlock Text="Right-click a playable hex to add an initial unit." TextWrapping="Wrap"/>
-            <TextBlock Text="{Binding MapPreview.SpatialProjectionSummary}" TextWrapping="Wrap"/>
-            <TextBlock Text="Terrain uses editor tiles; engine transitions and random visual variants are omitted." TextWrapping="Wrap" Opacity="0.7"/>
-            <TextBlock Text="{Binding MapPreview.SourcePath}" TextWrapping="Wrap" Opacity="0.7"/>
-          </StackPanel>
-        </ToolTip.Tip>
         <Grid>
           <local:ScenarioHexMapControl x:Name="MainMap" Preview="{Binding MapPreview}"
                                       Zoom="{Binding MapPreviewZoom, Mode=TwoWay}" IsVisible="{Binding HasMapPreview}"/>
           <TextBlock Text="{Binding MapPreviewStatus}" IsVisible="{Binding !HasMapPreview}"
                      TextWrapping="Wrap" TextAlignment="Center" Margin="18" MaxWidth="440"
                      VerticalAlignment="Center" HorizontalAlignment="Center"/>
+          <local:MapControlsHelp OffersPlacement="True" IsVisible="{Binding HasMapPreview}"/>
         </Grid>
       </Border>
       <StackPanel Grid.Column="1" Spacing="9">
@@ -46,10 +95,10 @@
             </Border>
             <Border BorderThickness="1" BorderBrush="#554E40" Background="#18232F" Padding="7">
               <StackPanel Spacing="5">
-                <TextBlock Text="Selected tile" FontWeight="SemiBold" Foreground="#E2C58D"/>
-                <TextBlock Text="{Binding MapPreview.SelectedCellSummary}" TextWrapping="Wrap"/>
+                <TextBlock Text="{Binding MapPreview.InspectionLabel}" FontWeight="SemiBold" Foreground="#E2C58D"/>
+                <TextBlock Text="{Binding MapPreview.InspectedCellSummary}" TextWrapping="Wrap"/>
                 <ScrollViewer MaxHeight="150">
-                  <TextBlock Text="{Binding MapPreview.SelectedOverlaySummary}" TextWrapping="Wrap" Opacity="0.85"/>
+                  <TextBlock Text="{Binding MapPreview.InspectedOverlaySummary}" TextWrapping="Wrap" Opacity="0.85"/>
                 </ScrollViewer>
               </StackPanel>
             </Border>
@@ -70,7 +119,7 @@
               </ItemsControl.ItemTemplate>
             </ItemsControl>
             <TextBlock Text="Gold outline: conditional" FontSize="11" TextWrapping="Wrap" Foreground="#D9BF85"/>
-            <TextBlock Text="Cyan: selected event or coordinate" FontSize="11" TextWrapping="Wrap" Foreground="#A7DCEE"/>
+            <TextBlock Text="Cyan: selected event" FontSize="11" TextWrapping="Wrap" Foreground="#A7DCEE"/>
           </StackPanel>
         </Grid>
         <Border BorderThickness="1" BorderBrush="#554E40" Padding="7">
@@ -105,8 +154,9 @@
       </StackPanel>
     </Grid>
     <Border Classes="panel" BorderThickness="1" BorderBrush="#554E40" CornerRadius="5" Padding="9">
-      <StackPanel Spacing="8">
-        <TextBlock Text="Initial units" FontSize="15" FontWeight="SemiBold"/>
+      <TabControl x:Name="MapInspectorTabs" SelectedIndex="{Binding MapInspectorTab, Mode=TwoWay}">
+        <TabItem Header="Initial units">
+          <StackPanel Spacing="8" Margin="0,6,0,0">
         <TextBlock Text="{Binding WccInitialUnitStatus}" TextWrapping="Wrap" Opacity="0.7"/>
         <ScrollViewer MaxHeight="300" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
           <ItemsControl x:Name="InitialUnitRows" ItemsSource="{Binding WccInitialUnitRows}">
@@ -147,7 +197,26 @@
             </ItemsControl.ItemTemplate>
           </ItemsControl>
         </ScrollViewer>
-      </StackPanel>
+          </StackPanel>
+        </TabItem>
+        <TabItem Header="Items &amp; Decorations">
+          <StackPanel Spacing="5" Margin="0,6,0,0">
+            <TextBlock Text="No WML item placements in this scenario." Opacity="0.7"
+                       IsVisible="{Binding MapPreview.HasNoMapItems}"/>
+            <ListBox x:Name="MapItemRows" Classes="itemCards" ItemsSource="{Binding MapPreview.PlacedMapItems}"
+                     ItemTemplate="{StaticResource MapItemCard}" MaxHeight="310"
+                     SelectedItem="{Binding MapPreview.SelectedPlacedItem, Mode=OneWay}" SelectionChanged="ItemCardSelected"/>
+            <Expander Header="{Binding MapPreview.RuntimeItemHeading}" IsVisible="{Binding MapPreview.HasRuntimeMapItems}"
+                      Classes="fieldCategory" IsExpanded="False"
+                      ToolTip.Tip="Temporary artwork and placements whose hex depends on the running scenario">
+              <ListBox x:Name="RuntimeMapItemRows" Classes="itemCards" ItemsSource="{Binding MapPreview.RuntimeMapItems}"
+                       ItemTemplate="{StaticResource MapItemCard}" MaxHeight="295"
+                       SelectedItem="{Binding MapPreview.SelectedRuntimeItem, Mode=OneWay}" SelectionChanged="ItemCardSelected"/>
+            </Expander>
+            <Button Content="Initial map" Click="InitialItemSceneClicked" IsVisible="{Binding MapPreview.CanReturnToInitialItems, FallbackValue=False}"/>
+          </StackPanel>
+        </TabItem>
+      </TabControl>
     </Border>
   </StackPanel>
 </UserControl>

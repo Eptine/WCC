@@ -88,9 +88,8 @@ public static partial class WccCampaignLocalPresetStoragePlanner
             IReadOnlyList<WccCampaignLocalPresetEntry> definitions;
             try
             {
-                var units = WccCampaignLocalPresetCatalog.ReadPackageDefinitions(capturedSources, selected[0], content.Presets, root, packagePlans)
-                    .Where(entry => entry.Role == WccCampaignLocalPresetRole.Unit && entry.IsSupported).ToArray();
-                definitions = ReadScopedStorage(matches[0], selected[0], content.Presets, root, packagePlans, units);
+                var available = WccCampaignLocalPresetCatalog.ReadPackageDefinitions(capturedSources, selected[0], content.Presets, root, packagePlans);
+                definitions = ReadScopedStorage(matches[0], selected[0], content.Presets, root, packagePlans, available);
             }
             catch (Exception issue) when (issue is InvalidOperationException or ArgumentException)
             { return Retain("The chapter preset utility is not completely supported and owned; its source is preserved. " + issue.Message); }

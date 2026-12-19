@@ -704,7 +704,7 @@ public partial class ScenarioWindowViewModel
                 { _musicScheduleProblem = Status = "The source or editing context changed. These music and schedule drafts are retained."; RaiseWccMusicScheduleChanged(); return false; }
                 if (!TryBuildWccMusicScheduleCandidate(fresh: true, out var candidate, out var problem))
                 { _musicScheduleProblem = Status = problem ?? "This music or schedule draft cannot be applied."; RaiseWccMusicScheduleChanged(); return false; }
-                if (HasWccInlineDrafts || HasWccSideFlagDrafts || HasWccEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft)
+                if (HasWccInlineDrafts || HasWccSideFlagDrafts || HasMapOrEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft)
                 { _musicScheduleProblem = Status = "Save the collected field, flag, event, music and schedule changes together."; RaiseWccMusicScheduleChanged(); return false; }
                 var rawDraft = BeginWccScenarioSourceRawEdit();
                 if (rawDraft is null || rawDraft.Text != _musicScheduleSourceDraft!.Text ||

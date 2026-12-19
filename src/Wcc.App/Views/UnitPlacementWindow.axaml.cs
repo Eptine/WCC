@@ -1,4 +1,3 @@
-using System.Linq;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Wcc.App.ViewModels;
@@ -14,18 +13,6 @@ public partial class UnitPlacementWindow : Window
     public UnitPlacementWindow() { InitializeComponent(); Activated += (_, _) => (DataContext as UnitPlacementWindowViewModel)?.RefreshAvailability();
         Closed += (_, _) => (DataContext as UnitPlacementWindowViewModel)?.Dispose(); }
     public UnitPlacementWindow(UnitPlacementWindowViewModel model) : this() => DataContext = model;
-    private async void PickTypeClicked(object? sender, RoutedEventArgs args)
-    {
-        if (DataContext is not UnitPlacementWindowViewModel model || model.BeginTypePick() is not { } capture) return;
-        var picker = new CatalogPickerWindow(capture.Picker);
-        await picker.ShowDialog(this);
-        if (ReferenceEquals(DataContext, model) && picker.WasAccepted)
-            model.TrySetPickedType(capture, picker.SelectedSelections.Count == 1 ? picker.SelectedSelections.Single() : null);
-    }
-    private async void PickCoordinatesClicked(object? sender, RoutedEventArgs args)
-    {
-        if (DataContext is UnitPlacementWindowViewModel model) await model.PickCoordinatesAsync();
-    }
     private void ApplyClicked(object? sender, RoutedEventArgs args)
     {
         if (DataContext is not UnitPlacementWindowViewModel model) return;

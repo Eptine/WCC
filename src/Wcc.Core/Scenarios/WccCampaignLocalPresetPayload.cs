@@ -4,7 +4,7 @@ using Wcc.Core.Wml;
 
 namespace Wcc.Core.Scenarios;
 
-public enum WccCampaignLocalPresetRole { Leader, Side, Unit, Event }
+public enum WccCampaignLocalPresetRole { Leader, Side, Unit, Event, Item, WML }
 
 /// <summary>Bounded reusable Side/Leader/Unit/Event intent; never source-write authority.</summary>
 public sealed class WccCampaignLocalPresetPayload
@@ -47,9 +47,11 @@ public sealed class WccCampaignLocalPresetPayload
             throw new ArgumentException("The preset literal payload exceeds its bounded size.");
     }
 
-    private WccCampaignLocalPresetPayload(WccScenarioUnitTemplate? unit, string? eventText, WccScenarioEventGraphSeed? eventSeed)
+    private WccCampaignLocalPresetPayload(WccScenarioUnitTemplate? unit, string? eventText, WccScenarioEventGraphSeed? eventSeed, CampaignItemPresetContent? item = null, CampaignWmlPresetContent? wml = null)
     {
-        Role = unit is null ? WccCampaignLocalPresetRole.Event : WccCampaignLocalPresetRole.Unit;
+        Item = item;
+        Wml = wml;
+        Role = wml is not null ? WccCampaignLocalPresetRole.WML : item is not null ? WccCampaignLocalPresetRole.Item : unit is null ? WccCampaignLocalPresetRole.Event : WccCampaignLocalPresetRole.Unit;
         UnitTemplate = unit; EventText = eventText; EventSeed = eventSeed;
         var fields = unit?.Values ?? (eventSeed?.Graph.EventId is { } id
             ? new Dictionary<string, string>(StringComparer.Ordinal) { ["id"] = id } : new Dictionary<string, string>(StringComparer.Ordinal));
@@ -73,6 +75,12 @@ public sealed class WccCampaignLocalPresetPayload
         if (!captured.CanEdit) throw new ArgumentException(captured.Diagnostic, nameof(eventWml));
         return new(null, eventWml, captured.Seed!);
     }
+    public static WccCampaignLocalPresetPayload FromItem(CampaignItemPresetContent item) =>
+        new(null, null, null, item ?? throw new ArgumentNullException(nameof(item)));
+    public static WccCampaignLocalPresetPayload FromWml(CampaignWmlPresetContent content) =>
+        new(null, null, null, wml: content ?? throw new ArgumentNullException(nameof(content)));
+    public CampaignWmlPresetContent? Wml { get; }
+    public CampaignItemPresetContent? Item { get; }
     public WccScenarioUnitTemplate? UnitTemplate { get; }
     public string? EventText { get; }
     public WccScenarioEventGraphSeed? EventSeed { get; }
@@ -111,14 +119,18 @@ public static partial class WccCampaignLocalPresetCatalog
     }
 
     /// <summary>Ordinary portable WML text only. The existing checked transaction must prove its location and activation.</summary>
-    public static string RenderDefinition(Guid id, string name, WccCampaignLocalPresetPayload payload, WmlCampaignEvaluationPlan? plan)
+    public static string RenderDefinition(Guid id, string name, WccCampaignLocalPresetPayload payload, WmlCampaignEvaluationPlan? plan) =>
+        RenderDefinition(id, name, payload, plan, includeMarker: true);
+
+    internal static string RenderDefinition(Guid id, string name, WccCampaignLocalPresetPayload payload, WmlCampaignEvaluationPlan? plan, bool includeMarker)
     {
         ArgumentNullException.ThrowIfNull(payload);
         if (!ValidName(name)) throw new ArgumentException("Use a portable macro name beginning with an ASCII letter or underscore.", nameof(name));
         ValidateSlots(payload.DifficultyValues.Values.Concat(payload.Leaders.SelectMany(leader => leader.DifficultyValues.Values)), plan);
         ValidateEventDifficultyRegions(payload, plan);
-        var text = new StringBuilder("#define " + name + "\n    " + Marker(payload.Role, id) + "\n");
-        if (payload.EventText is { } eventText) return text.Append(eventText).Append(eventText.EndsWith('\n') ? "" : "\n").Append("#enddef\n").ToString();
+        var text = new StringBuilder("#define " + name + (payload.Item is null ? payload.Wml?.HeaderSuffix : " X Y") + "\n");
+        if (includeMarker) text.Append("    ").Append(Marker(payload.Role, id)).Append('\n');
+        if ((payload.Item?.Body ?? payload.Wml?.Body ?? payload.EventText) is { } eventText) return text.Append(eventText).Append(eventText.EndsWith('\n') ? "" : "\n").Append("#enddef\n").ToString();
         AppendFields(text, "    ", payload.EncodedValues, payload.EncodedDifficultyValues, plan);
         if (payload.UnitTemplate?.IsLoyal == true) text.Append(WccScenarioUnitInstancePlanner.RenderPresetLoyalty("    ", "\n"));
         foreach (var leader in payload.Leaders)
@@ -133,13 +145,13 @@ public static partial class WccCampaignLocalPresetCatalog
     internal static string Kind(WccCampaignLocalPresetRole role) => role switch
     {
         WccCampaignLocalPresetRole.Leader => "leader", WccCampaignLocalPresetRole.Side => "side",
-        WccCampaignLocalPresetRole.Unit => "unit", WccCampaignLocalPresetRole.Event => "event",
+        WccCampaignLocalPresetRole.Unit => "unit", WccCampaignLocalPresetRole.Event => "event", WccCampaignLocalPresetRole.Item => "item", WccCampaignLocalPresetRole.WML => "wml",
         _ => throw new ArgumentOutOfRangeException(nameof(role))
     };
     internal static bool TryRole(string kind, out WccCampaignLocalPresetRole role)
     {
         role = kind switch { "leader" => WccCampaignLocalPresetRole.Leader, "side" => WccCampaignLocalPresetRole.Side,
-            "unit" => WccCampaignLocalPresetRole.Unit, "event" => WccCampaignLocalPresetRole.Event, _ => (WccCampaignLocalPresetRole)(-1) };
+            "unit" => WccCampaignLocalPresetRole.Unit, "event" => WccCampaignLocalPresetRole.Event, "item" => WccCampaignLocalPresetRole.Item, "wml" => WccCampaignLocalPresetRole.WML, _ => (WccCampaignLocalPresetRole)(-1) };
         return Enum.IsDefined(role);
     }
     private static void AppendFields(StringBuilder text, string indent, IReadOnlyDictionary<string, string> values,

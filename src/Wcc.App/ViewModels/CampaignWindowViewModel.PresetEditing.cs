@@ -91,7 +91,7 @@ public partial class CampaignWindowViewModel
                 && PresetMutationPublicationReady();
             var snapshot = binding.Configuration.Snapshot!;
             var visible = WccLibraryRevisionVisibility.GetVisibleRevisionIds(snapshot, binding.Configuration.RootRevision!.Value);
-            if (entry.Role is WccCampaignLocalPresetRole.Unit or WccCampaignLocalPresetRole.Event)
+            if (entry.Role is WccCampaignLocalPresetRole.Unit or WccCampaignLocalPresetRole.Event or WccCampaignLocalPresetRole.Item or WccCampaignLocalPresetRole.WML)
                 return CreateContentPresetForm(entry.Role, entry.Id, ReadCampaignPresetStorage(),
                     PresetUnitChoices(snapshot, visible, install), binding, Current, entry,
                     _campaignPresetMutations.SingleOrDefault(row => row.Target.Id == entry.Id)?.Replacement ?? entry.Payload!);
@@ -112,6 +112,31 @@ public partial class CampaignWindowViewModel
             form.SelectedScope = form.ScopeChoices[0];
             return form;
         }
+    }
+
+    public WmlEditorDocumentViewModel? BeginManagedItemSourceEdit(WccCampaignLocalPresetEntry entry)
+    {
+        if (entry.Role != WccCampaignLocalPresetRole.Item || BeginCampaignPresetEdit(entry) is not { } form) return null;
+        var mutation = _campaignPresetMutations.SingleOrDefault(m => m.Target.Id == entry.Id);
+        var initial = mutation is null ? entry.DefinitionRange.Text : WccCampaignLocalPresetStoragePlanner.RenderMutationPreview(mutation, EffectiveCampaignPlan);
+        return new("Edit shared item preset", initial, text =>
+        {
+            if (text == initial) return;
+            if (!form.CanConfigureContent) throw new InvalidOperationException("The selected preset changed. Reopen its editor.");
+            // Legacy projects keep the durable ID in the source; newer campaigns use a companion receipt.
+            if (!entry.HasContentReceipt)
+            {
+                var lines = text.ReplaceLineEndings("\n").Split('\n').ToList();
+                var index = lines.FindIndex(1, line => !string.IsNullOrWhiteSpace(line));
+                if (index < 0 || lines[index].Trim() != WccCampaignLocalPresetCatalog.Marker(entry.Role, entry.Id))
+                    throw new InvalidOperationException("Keep the preset identity comment beneath the macro header.");
+                lines.RemoveAt(index);
+                text = string.Join("\n", lines);
+            }
+            var item = CampaignItemPresetContent.FromEditor(text, entry.Name);
+            form.LoadContentPayload(WccCampaignLocalPresetPayload.FromItem(item), saved: false);
+            if (!form.Stage()) throw new InvalidOperationException(form.Problem ?? Status);
+        }, descriptionText: "Changes affect every placement. Apply stages this shared definition for Global Save.");
     }
 
     public bool StageCampaignPresetDeletion(WccCampaignLocalPresetEntry entry)

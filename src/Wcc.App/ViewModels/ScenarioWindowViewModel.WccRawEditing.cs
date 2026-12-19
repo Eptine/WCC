@@ -142,7 +142,8 @@ public partial class ScenarioWindowViewModel
         return ApplyWccAuthoredSourceDraft(draft, raw, wholeFile: false);
     }
 
-    private bool ApplyWccAuthoredSourceDraft(WccScenarioRawEditDraft draft, string replacement, bool wholeFile)
+    private bool ApplyWccAuthoredSourceDraft(WccScenarioRawEditDraft draft, string replacement, bool wholeFile,
+        WccAppliedScenarioRawEdit? preceding = null, PlacementPreview? placedItems = null)
     {
         var source = new WmlStaticSource(draft.SourcePath, draft.SourceText);
         var span = draft.Document.BlockSpan;
@@ -150,11 +151,13 @@ public partial class ScenarioWindowViewModel
             new WmlStaticSourceRange(source, span.StartIndex, span.EndIndexExclusive - span.StartIndex);
         var candidateSource = wholeFile ? replacement : ReplaceWccRawDraft(draft, replacement);
         var documents = ScenarioImporter.ImportAllFromText(candidateSource);
+        if (documents.Count != Scenarios.Count) return false;
         var scenarioIndex = Scenarios.IndexOf(SelectedScenario!);
         var sideIndex = GetAuthoredSideIndex(SelectedSide);
         var asset = _currentScenarioAsset!;
+        var edit = new WccAppliedScenarioRawEdit(new(range, replacement), scenarioIndex, wholeFile);
         var pending = new AppliedScenarioRawSource(asset, _sourceHostSession, CurrentWccFieldProjectIdentity,
-            new(new(range, replacement), scenarioIndex, wholeFile), candidateSource, EditVersion + 1);
+            preceding?.Append(edit) ?? edit, candidateSource, EditVersion + 1, PlacedItems: placedItems);
         InvalidateSourceEditingSession();
         if (!ReferenceEquals(asset, _currentScenarioAsset) || !ReferenceEquals(draft.Document, SelectedScenario?.Document) ||
             IsReadOnly || !ReferenceEquals(pending.Host, _sourceHostSession)) return false;
@@ -179,18 +182,22 @@ public partial class ScenarioWindowViewModel
         return true;
     }
 
-    private bool IsCurrentWccRawDraft(WccScenarioRawEditDraft draft) =>
+    private bool IsCurrentWccRawDraft(WccScenarioRawEditDraft draft, AppliedScenarioRawSource? preceding = null) =>
         !IsReadOnly && _sourceHostSession.CanWrite && _sourceHostSession.Scope == WccEditorSessionScope.Project &&
-        !HasWccInlineDrafts && !HasWccSideFlagDrafts && !HasWccEventDrafts && !HasWccSideTopologyDrafts && !HasWccLeaderAdditionDrafts && !HasWccInitialUnitDrafts && !HasWccStoryDraft && !IsWccInlineSaveBusy &&
+        !HasWccInlineDrafts && !HasWccSideFlagDrafts && !HasMapOrEventDrafts && !HasWccSideTopologyDrafts && !HasWccLeaderAdditionDrafts && !HasWccInitialUnitDrafts && !HasWccStoryDraft && !IsWccInlineSaveBusy &&
         (!HasWccMusicScheduleDrafts || IsUsingWccMusicScheduleSourceDraft) &&
-        !WccFieldEditSession.IsBusy && !_hasAuthoredSourceChanges &&
+        !WccFieldEditSession.IsBusy && (preceding is null ? !_hasAuthoredSourceChanges :
+            _hasAuthoredSourceChanges && ReferenceEquals(preceding, _appliedScenarioRawSource) &&
+            ReferenceEquals(preceding.Host, _sourceHostSession) && preceding.ProjectIdentity == CurrentWccFieldProjectIdentity &&
+            preceding.AppliedVersion == EditVersion && preceding.WorkingText == draft.SourceText &&
+            preceding.Edit.CandidateText == draft.SourceText) &&
         !_externalSourceChangesPending && _currentScenarioAsset is not null &&
         draft.HostGeneration == _sourceHostGeneration && draft.StaticGeneration == _staticInitialValuesGeneration &&
         ReferenceEquals(draft.Document, SelectedScenario?.Document) &&
         PathsEqual(draft.SourcePath, _currentSourcePath ?? LoadedPath) &&
         IsPathInsideRoot(draft.SourcePath, _sourceHostSession.RootPath) && !IsProtectedWesnothInstallPath(draft.SourcePath) &&
-        string.Equals(draft.SourceText, _pristineLoadedSourceText, StringComparison.Ordinal) &&
-        string.Equals(draft.SourceText, _currentScenarioAsset.RawTextSnapshot, StringComparison.Ordinal);
+        string.Equals(preceding?.Edit.Source.Text ?? draft.SourceText, _pristineLoadedSourceText, StringComparison.Ordinal) &&
+        string.Equals(preceding?.Edit.Source.Text ?? draft.SourceText, _currentScenarioAsset.RawTextSnapshot, StringComparison.Ordinal);
 
     private static string ReplaceWccRawDraft(WccScenarioRawEditDraft draft, string raw) =>
         draft.SourceText[..draft.Document.BlockSpan.StartIndex] + raw +

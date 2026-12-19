@@ -9,7 +9,7 @@ internal static class WesnothNativeInstallationProbe
 {
     private const int OutputLimit = 16 * 1024;
 
-    public static (string DataRoot, WesnothVersion Version)? Detect(string executable)
+    public static (string DataRoot, WesnothVersion Version)? Detect(string executable, string? knownDataRoot = null)
     {
         // Shared deadline covers both processes and redirected output. Detection is
         // infrequent; executable lookup and resource resolution never call this probe.
@@ -17,9 +17,10 @@ internal static class WesnothNativeInstallationProbe
         using var deadline = new CancellationTokenSource(WesnothProcessStartInfo.IdentityTimeout(executable));
         try
         {
-            var data = QueryAsync(executable, "--data-path", deadline.Token).GetAwaiter().GetResult();
+            var data = knownDataRoot ?? QueryAsync(executable, "--data-path", deadline.Token).GetAwaiter().GetResult();
             var versionText = QueryAsync(executable, "--simple-version", deadline.Token).GetAwaiter().GetResult();
             if (string.IsNullOrWhiteSpace(data) || !Path.IsPathFullyQualified(data) || data.Contains('\n') ||
+                versionText is null || versionText.Contains('\r') || versionText.Contains('\n') ||
                 !WesnothVersion.TryParse(versionText, out var version)) return null;
             return (Path.GetFullPath(data), version!);
         }
@@ -33,6 +34,8 @@ internal static class WesnothNativeInstallationProbe
     private static async Task<string?> QueryAsync(string executable, string argument, CancellationToken cancellation)
     {
         var start = WesnothProcessStartInfo.Create(executable);
+        if (OperatingSystem.IsWindows())
+            start.ArgumentList.Add("--wnoconsole");
         start.ArgumentList.Add("--no-log-to-file");
         start.ArgumentList.Add(argument);
         using var process = new Process { StartInfo = start };

@@ -1,6 +1,3 @@
-using System.Diagnostics;
-using System.ComponentModel;
-using System.Text.RegularExpressions;
 using Wcc.Core.Projects;
 using Wcc.Core.References;
 
@@ -8,10 +5,6 @@ namespace Wcc.Core.Compatibility;
 
 public static class WesnothInstallationIdentityDetector
 {
-    private static readonly Regex ChangelogVersionPattern = new(
-        @"^##\s+Version\s+(?<version>\d+\.\d+(?:\.\d+)?(?:[-+ ][^\r\n]*)?)\s*$",
-        RegexOptions.CultureInvariant | RegexOptions.Compiled);
-
     public static WesnothInstallationDetectionResult Detect(string? configuredInstallPath)
     {
         if (string.IsNullOrWhiteSpace(configuredInstallPath))
@@ -36,38 +29,30 @@ public static class WesnothInstallationIdentityDetector
                 "No Wesnoth executable was found in the configured installation folder.");
         }
 
-        var installRoot = ResolveInstallRoot(configuredPath, executablePath);
-        var coreDataRoot = WccCoreInstallPaths.GetCoreDataRoot(installRoot);
-        // ELF has no reliable Windows file-version metadata. A nearby changelog
-        // cannot prove that a split-layout executable belongs to these data files.
-        var version = OperatingSystem.IsLinux() ? null : DetectVersion(executablePath, installRoot);
-        if (OperatingSystem.IsLinux())
+        var selectedRoot = ResolveInstallRoot(configuredPath, executablePath);
+        var isLinux = OperatingSystem.IsLinux();
+        var native = WesnothNativeInstallationProbe.Detect(executablePath, isLinux ? null : selectedRoot);
+        if (native is not { } installation)
         {
-            var native = WesnothNativeInstallationProbe.Detect(executablePath);
-            if (native is null)
-                return Failure("The Linux Wesnoth executable did not report a valid data path and exact version. " +
-                               "Select its installed game data folder and check that the executable can run. " +
-                               "For Steam installations, also check that Steam Linux Runtime 4 is installed.");
+            return Failure(isLinux
+                ? "The Linux Wesnoth executable did not report a valid data path and exact version. " +
+                  "Check that it can run with --data-path and --simple-version. " +
+                  "For Steam installations, also check that Steam Linux Runtime 4 is installed."
+                : "The Wesnoth executable did not report a valid version with --simple-version. " +
+                  "Check that the selected game can run.");
+        }
 
-            var nativeCore = WccCoreInstallPaths.GetCoreDataRoot(native.Value.DataRoot);
-            if (Directory.Exists(coreDataRoot) && !PathComparer.Equals(Path.GetFullPath(coreDataRoot), Path.GetFullPath(nativeCore)))
+        var installRoot = installation.DataRoot;
+        var coreDataRoot = WccCoreInstallPaths.GetCoreDataRoot(installRoot);
+        if (isLinux)
+        {
+            var selectedCore = WccCoreInstallPaths.GetCoreDataRoot(selectedRoot);
+            if (Directory.Exists(selectedCore) && !PathComparer.Equals(Path.GetFullPath(selectedCore), Path.GetFullPath(coreDataRoot)))
                 return Failure("The selected Wesnoth data folder does not match the executable's reported data path. " +
                                "Select the data folder belonging to this installed version.");
-
-            installRoot = native.Value.DataRoot;
-            coreDataRoot = nativeCore;
-            version = native.Value.Version;
         }
         if (!Directory.Exists(coreDataRoot))
-        {
             return Failure($"The Wesnoth Core data folder was not found: {coreDataRoot}");
-        }
-
-        if (version is null)
-        {
-            return Failure(
-                "The Wesnoth executable was found, but its exact version could not be detected.");
-        }
 
         var dataRoot = Directory.GetParent(coreDataRoot)?.FullName ??
                        Path.Combine(installRoot, "data");
@@ -95,7 +80,7 @@ public static class WesnothInstallationIdentityDetector
                 CoreDataRoot = Path.GetFullPath(coreDataRoot),
                 CampaignsRoot = Path.GetFullPath(campaignsRoot),
                 SchemaRoot = Path.GetFullPath(schemaRoot),
-                Version = version
+                Version = installation.Version
             },
             Warnings = warnings
         };
@@ -125,64 +110,6 @@ public static class WesnothInstallationIdentityDetector
         }
 
         return candidates.FirstOrDefault() ?? Path.GetDirectoryName(executablePath)!;
-    }
-
-    private static WesnothVersion? DetectVersion(string executablePath, string installRoot)
-    {
-        try
-        {
-            var info = FileVersionInfo.GetVersionInfo(executablePath);
-            foreach (var candidate in new[] { info.ProductVersion, info.FileVersion })
-            {
-                if (WesnothVersion.TryParse(candidate, out var version))
-                    return version;
-            }
-        }
-        catch (Exception ex) when (ex is ArgumentException or IOException or
-                                   UnauthorizedAccessException or Win32Exception)
-        {
-            // Some Unix builds and test fixtures do not expose native file-version metadata.
-            // The installed changelog is an official build artifact and is the next source.
-        }
-
-        foreach (var changelogPath in new[]
-                 {
-                     Path.Combine(installRoot, "changelog.txt"),
-                     Path.Combine(installRoot, "changelog.md")
-                 })
-        {
-            var version = DetectVersionFromChangelog(changelogPath);
-            if (version is not null)
-                return version;
-        }
-
-        return null;
-    }
-
-    private static WesnothVersion? DetectVersionFromChangelog(string path)
-    {
-        if (!File.Exists(path))
-            return null;
-
-        try
-        {
-            using var reader = File.OpenText(path);
-            for (var lineNumber = 0; lineNumber < 100 && reader.ReadLine() is { } line; lineNumber++)
-            {
-                var match = ChangelogVersionPattern.Match(line);
-                if (match.Success &&
-                    WesnothVersion.TryParse(match.Groups["version"].Value, out var version))
-                {
-                    return version;
-                }
-            }
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return null;
-        }
-
-        return null;
     }
 
     private static WesnothInstallationDetectionResult Failure(string message)

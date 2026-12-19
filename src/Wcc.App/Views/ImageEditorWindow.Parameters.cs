@@ -201,7 +201,7 @@ public partial class ImageEditorWindow
                 using var stream = new StandardAssetLoader().Open(new Uri("avares://Wcc.App/Assets/Wcc/Icons/ImageEditor/colorpicker.png"));
                 _pipetteIcon = new Bitmap(stream);
             }
-            return new Image { Source = _pipetteIcon, Width = 25, Height = 25, Stretch = Stretch.Uniform };
+            return new WccToolbarImage { Artwork = _pipetteIcon, Width = 25, Height = 25, Stretch = Stretch.Uniform };
         }
         catch (Exception error) when (error is System.IO.IOException or InvalidOperationException or ArgumentException or NotSupportedException)
         { return "⌾"; }

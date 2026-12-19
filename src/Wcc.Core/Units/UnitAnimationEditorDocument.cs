@@ -37,7 +37,7 @@ public sealed record UnitAnimationEditorFrame(
 /// </summary>
 public sealed partial class UnitAnimationEditorDocument
 {
-    private const int MaximumCharacters = 1024 * 1024;
+    internal const int MaximumCharacters = 1024 * 1024;
     private const int MaximumValueCharacters = 4096;
     public const int MaximumSequenceFrames = 4096;
     private static readonly HashSet<string> EditableKeys = new(StringComparer.Ordinal)

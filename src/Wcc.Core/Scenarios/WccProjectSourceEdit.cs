@@ -97,6 +97,7 @@ public sealed record WccScenarioInitialSettingsComposeResult(bool IsSuccess, str
 /// <summary>Explicit authored RAW intent at original source coordinates, separate from generated output.</summary>
 public sealed record WccAuthoredSourcePatch(WmlStaticSourceRange Range, string ReplacementText)
 {
+    public bool IsMapItemEdit { get; init; }
     public bool AuthorizesPersistence => false;
 }
 

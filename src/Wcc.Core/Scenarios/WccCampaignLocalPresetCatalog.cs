@@ -37,6 +37,9 @@ public sealed class WccCampaignLocalPresetEntry
     public bool ProvesActivation => false;
     public string DisplayName => Payload?.Values.GetValueOrDefault("name") is { Length: > 0 } name ? name
         : Payload?.Values.GetValueOrDefault("id") is { Length: > 0 } id ? id : Name;
+    internal WccCampaignLocalPresetEntry WithItem(CampaignItemPresetContent item) =>
+        new(Id, Role, Name, DefinitionRange, BodyRange, WccCampaignLocalPresetPayload.FromItem(item), Diagnostic)
+        { Scope = Scope, HasContentReceipt = HasContentReceipt };
     internal WccCampaignLocalPresetEntry Refused(string diagnostic) => new(Id, Role, Name, DefinitionRange, BodyRange, Payload, diagnostic) { Scope = Scope, HasContentReceipt = HasContentReceipt };
 }
 
@@ -62,7 +65,7 @@ public static partial class WccCampaignLocalPresetCatalog
     public static IReadOnlyList<WccCampaignLocalPresetEntry> ReadDefinitions(WmlStaticSource source, WmlCampaignEvaluationPlan? plan) =>
         ReadDefinitions(source, plan, null);
     internal static IReadOnlyList<WccCampaignLocalPresetEntry> ReadDefinitions(WmlStaticSource source, WmlCampaignEvaluationPlan? plan,
-        IReadOnlyList<WccCampaignLocalPresetEntry>? unitPresets)
+        IReadOnlyList<WccCampaignLocalPresetEntry>? unitPresets, CampaignExternalItemSources? external = null)
     {
         ArgumentNullException.ThrowIfNull(source);
         if (!source.IsAuthored || source.Text.Length > 8 * 1024 * 1024) return [];
@@ -87,7 +90,7 @@ public static partial class WccCampaignLocalPresetCatalog
                 if (entries[index].Role == WccCampaignLocalPresetRole.Event)
                     entries[index] = rebound.Single(entry => entry.DefinitionRange.StartOffset == entries[index].DefinitionRange.StartOffset);
         }
-        return Array.AsReadOnly(entries.ToArray());
+        return unitPresets is null ? BindItemDefinitions(entries, external) : Array.AsReadOnly(entries.ToArray());
     }
 
     public static WccCampaignLocalPresetEntry? ReadDefinition(WmlStaticSource source, WmlStaticSourceRange exactDefinition, WmlCampaignEvaluationPlan? plan)
@@ -118,8 +121,9 @@ public static partial class WccCampaignLocalPresetCatalog
         try
         {
             if (problem is not null) throw new InvalidOperationException(problem);
-            if (header.Length != 2 || header[0] != "#define" || !ValidName(name))
-                throw new InvalidOperationException("Managed presets need one portable zero-parameter macro header.");
+            if (header.Length < 2 || header[0] != "#define" || !ValidName(name) ||
+                (role == WccCampaignLocalPresetRole.Item ? header is not [_, _, "X", "Y"] : role != WccCampaignLocalPresetRole.WML && header.Length != 2))
+                throw new InvalidOperationException("Use a portable macro name with X Y parameters for an item and no parameters for other preset types.");
             if (range.Text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n').TrimEnd().Split('\n').Last().Trim() != "#enddef")
                 throw new InvalidOperationException("Managed presets need a separate exact closing #enddef line.");
             if (body.Length > 2 * 1024 * 1024) throw new InvalidOperationException("The managed preset body exceeds its bounded size.");
@@ -130,7 +134,9 @@ public static partial class WccCampaignLocalPresetCatalog
             var scope = receipt?.Scope ?? WccCampaignPresetScope.Package;
             var permittedUnits = unitPresets?.Where(unit => unit.IsSupported && unit.Role == WccCampaignLocalPresetRole.Unit &&
                 (unit.Scope.IsPackage || !scope.IsPackage && unit.Scope == scope)).ToArray();
-            payload = ReadPayload(body, role, plan, permittedUnits);
+            var headerText = source.Text[range.StartOffset..headerEnd];
+            var nameStart = headerText.IndexOf(name, headerText.IndexOf("#define", StringComparison.Ordinal) + 7, StringComparison.Ordinal);
+            payload = ReadPayload(body, role, plan, permittedUnits, headerText[(nameStart + name.Length)..]);
         }
         catch (Exception exception) when (exception is InvalidOperationException or ArgumentException)
         { problem = exception.Message; }

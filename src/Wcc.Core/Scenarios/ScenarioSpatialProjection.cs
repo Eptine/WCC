@@ -36,6 +36,9 @@ public enum ScenarioSpatialSourceKind
     CapturedStaticEvaluation
 }
 
+/// <summary>One physical source fragment in the selected scenario block.</summary>
+public sealed record ScenarioMapItemSource(int ScenarioOffset, string Text);
+
 public sealed class ScenarioSpatialEntry
 {
     public required string Id { get; init; }
@@ -56,6 +59,50 @@ public sealed class ScenarioSpatialEntry
     public bool CanEditDirectly { get; init; }
     public IReadOnlyList<ScenarioMapCoordinate> Coordinates { get; init; } = [];
     public WmlMacroExpansionProvenance? MacroProvenance { get; init; }
+    public string? ItemImage { get; init; }
+    public string? ItemName { get; init; }
+    public string? ItemHalo { get; init; }
+    public string? ItemHaloFirstFrame { get; init; }
+    public double ItemZOrder { get; init; }
+    public string? ItemLocationId { get; init; }
+    public string? ItemLocationHint { get; init; }
+    public IReadOnlyList<string> ItemPossibleLocationIds { get; init; } = [];
+    public bool IsTransientItem { get; internal set; }
+    public string? ItemRemovalSelector { get; init; }
+    public bool CanApplyItemRemoval { get; init; }
+    public string? ItemWml { get; init; }
+    public string? ItemInvocationId { get; init; }
+    /// <summary>Control containers enclosing this action within its event, in this projection.</summary>
+    public string? ItemActionScope { get; init; }
+    public string? ItemInvocation { get; init; }
+    public WmlStaticSourceRange? ItemDefinition { get; init; }
+    public ScenarioMapItemSource? ItemSource { get; internal set; }
+    // When an edit above this placement shifts its offset, a retained item
+    // window still needs to recognize the original physical occurrence.
+    public ScenarioMapItemSource? OriginalItemSource { get; private set; }
+    internal ScenarioSpatialEntry WithItemSource(ScenarioMapItemSource source)
+    {
+        var copy = (ScenarioSpatialEntry)MemberwiseClone();
+        copy.OriginalItemSource ??= ItemSource;
+        copy.ItemSource = source;
+        return copy;
+    }
+    public ScenarioSpatialEntry WithItemArtwork(ScenarioSpatialEntry edited) => new()
+    {
+        Id = Id, Kind = Kind, Phase = Phase, PositionState = PositionState, SourceKind = SourceKind,
+        Title = edited.Title, Description = edited.Description, TagName = TagName,
+        EventName = EventName, OwningEventId = OwningEventId, RawX = RawX, RawY = RawY,
+        StartingPosition = StartingPosition, ProjectedLine = ProjectedLine, IsConditional = IsConditional,
+        CanEditDirectly = CanEditDirectly, Coordinates = Coordinates, MacroProvenance = MacroProvenance,
+        ItemImage = edited.ItemImage, ItemName = edited.ItemName, ItemHalo = edited.ItemHalo,
+        ItemHaloFirstFrame = edited.ItemHaloFirstFrame, ItemZOrder = edited.ItemZOrder,
+        ItemLocationId = ItemLocationId, ItemLocationHint = ItemLocationHint, ItemPossibleLocationIds = ItemPossibleLocationIds,
+        IsTransientItem = IsTransientItem, ItemRemovalSelector = ItemRemovalSelector, CanApplyItemRemoval = CanApplyItemRemoval,
+        ItemWml = edited.ItemWml, ItemInvocationId = ItemInvocationId, ItemActionScope = ItemActionScope,
+        ItemInvocation = edited.ItemInvocation, ItemSource = ItemSource, ItemDefinition = ItemDefinition
+    };
+    public bool IsInitialItem => Kind == ScenarioSpatialKind.Item && !IsConditional && !IsTransientItem &&
+        Phase is ScenarioSpatialPhase.ScenarioSetup or ScenarioSpatialPhase.Prestart or ScenarioSpatialPhase.Start;
 
     public string PhaseLabel => Phase switch
     {
@@ -111,11 +158,11 @@ public sealed class ScenarioSpatialProjection
         x.PositionState == ScenarioSpatialPositionState.NotApplicable);
 
     public IReadOnlyList<ScenarioSpatialEntry> InitialEntries =>
-        Entries.Where(x => x.OwningEventId is null).ToArray();
+        Entries.Where(x => x.Kind == ScenarioSpatialKind.Item ? x.IsInitialItem : x.OwningEventId is null).ToArray();
 
     public IReadOnlyList<ScenarioSpatialEntry> EntriesForEventContext(string? selectedEventId)
         => Entries.Where(x =>
-                x.OwningEventId is null ||
+                (x.Kind == ScenarioSpatialKind.Item ? x.IsInitialItem : x.OwningEventId is null) ||
                 (!string.IsNullOrWhiteSpace(selectedEventId) &&
                  string.Equals(x.OwningEventId, selectedEventId, StringComparison.Ordinal)))
             .ToArray();

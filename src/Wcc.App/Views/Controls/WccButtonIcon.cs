@@ -21,7 +21,9 @@ public enum WccActionIcon
 {
     None, Add, Remove, Delete, Copy, Browse, Info, Help, Close, Undo, Redo,
     Previous, Next, Up, Down, Preview, Play, Pause, Stop, Settings,
-    Accept, Edit, EditCode, FieldSettings, Locate, Manage, Preset, Reset, Save, Select, ViewCode, ImageEditor, Tester
+    Accept, Edit, EditCode, FieldSettings, Locate, Manage, Preset, Reset, Save, Select, ViewCode, ImageEditor, Tester,
+    Arrange, NodeList, EditEvent, EditLinkedEvent, EditEventRaw, PresetManager, AddPreset, EditPreset, PickPreset,
+    AddAnimation, EditAnimation, RemoveAnimation, PickAnimation, Animation, AddCode, PickCode, RemoveCode, Code, Refresh, Custom
 }
 
 public enum WccFieldStatusIcon { None, Absent, Macro, Override, Unresolved, Value }
@@ -99,55 +101,92 @@ public sealed class WccButtonIcon : AvaloniaObject
         Presentations.GetValue(button, static owner => new Presentation(owner)).Refresh();
     }
 
-    private static string AssetPath(Button button)
+    private static Bitmap? ArtworkFor(Button button)
     {
         const string custom = "avares://Wcc.App/Assets/Wcc/Icons/";
-        if (GetAction(button) == WccActionIcon.ImageEditor) return custom + "ImageEditor/ImageEditor.png";
-        if (GetAction(button) == WccActionIcon.Tester) return custom + "Tester.png";
-        // Status is explicit presentation metadata, independent of a button's
-        // source navigation/edit authority. Static status artwork has no hover state.
-        if (GetFieldStatus(button) is { } status && status != WccFieldStatusIcon.None)
-            return custom + "FS_" + status + (GetIsBlocked(button) ? "_Blocked" : "") + ".png";
+        const string engine = "avares://Wcc.App/Assets/Wesnoth/UI/icons/action/";
+        var action = GetAction(button);
+        var enabled = button.IsEffectivelyEnabled;
+        var pressed = enabled && button.IsPressed;
+        var hover = enabled && button.IsPointerOver;
+        var state = pressed ? "_pressed" : hover ? "_hover" : "";
         if (GetTab(button) is { } tab && tab != WccEditorTabIcon.None)
-            return custom + (tab == WccEditorTabIcon.InitialSettings ? "IS" : "ME")
-                + (!button.IsEffectivelyEnabled ? "_inactive" : GetIsSelected(button) ? "_active"
-                    : button.IsPointerOver ? "_hover" : "_inactive") + ".png";
-        if (GetAction(button) == WccActionIcon.Save)
-            return custom + (!button.IsEffectivelyEnabled || !GetHasPendingChanges(button) ? "save_inactive"
-                : button.IsPressed ? "save_pending_pressed" : button.IsPointerOver ? "save_pending_hover" : "save_pending") + ".png";
-        var customStem = GetAction(button) switch
         {
-            WccActionIcon.Accept => "Accept", WccActionIcon.Edit => "Edit", WccActionIcon.EditCode => "EditCode",
-            WccActionIcon.FieldSettings => "FieldSettings", WccActionIcon.Locate => "Locate", WccActionIcon.Manage => "Manage",
-            WccActionIcon.Preset => "Preset", WccActionIcon.Reset => "Reset", WccActionIcon.Select => "Select",
-            WccActionIcon.ViewCode => "ViewCode", _ => null
-        };
-        if (customStem is not null)
-        {
-            var suffix = !button.IsEffectivelyEnabled ? "" : button.IsPressed ? "_pressed" : button.IsPointerOver ? "_hover" : "";
-            // Supplied source spelling is preserved for case-sensitive packages.
-            if (GetAction(button) == WccActionIcon.Locate && suffix.Length == 0) customStem = "locate";
-            if (GetAction(button) == WccActionIcon.ViewCode && suffix == "_pressed") customStem = "VIewCode";
-            return custom + customStem + suffix + ".png";
+            var selected = enabled && (GetIsSelected(button) || pressed);
+            var file = tab == WccEditorTabIcon.InitialSettings
+                ? selected ? "IS_active" : hover ? "IS_hover" : "IS_inactive"
+                : selected ? "ME_active" : hover ? "ME_hover" : "ME_inactive";
+            return ImageFor(custom + file + ".png");
         }
-        var stem = GetAction(button) switch
+
+        if (GetFieldStatus(button) is { } status && status != WccFieldStatusIcon.None)
+            return Ordinary(custom + "Fields/status_" + status.ToString().ToLowerInvariant() +
+                (GetIsBlocked(button) ? "_blocked.png" : ".png"));
+        if (action == WccActionIcon.Save)
         {
-            WccActionIcon.Add => "action/add_25", WccActionIcon.Remove => "action/delete_25",
-            WccActionIcon.Delete => "action/trash_25", WccActionIcon.Copy => "action/copy_25",
-            WccActionIcon.Browse => "action/browse_25", WccActionIcon.Info => "action/about_25",
-            WccActionIcon.Help => "action/help_25", WccActionIcon.Close => "action/close_25",
-            WccActionIcon.Undo => "action/undo_25", WccActionIcon.Redo => "action/redo_25",
-            WccActionIcon.Previous => "arrows/arrows_left_25", WccActionIcon.Next => "arrows/arrows_right_25",
-            WccActionIcon.Up => "arrows/arrows_up_25", WccActionIcon.Down => "arrows/arrows_down_25",
-            WccActionIcon.Preview => "action/preview_25", WccActionIcon.Play => "action/play_25",
-            WccActionIcon.Pause => "action/pause_25", WccActionIcon.Stop => "action/stop_25",
-            WccActionIcon.Settings => "action/settings", _ => throw new ArgumentOutOfRangeException(nameof(button))
+            if (!enabled || !GetHasPendingChanges(button)) return ImageFor(custom + "save_inactive.png");
+            return pressed ? ImageFor(custom + "save_pressed.png") : Ordinary(custom + "save_pending.png");
+        }
+        if (action == WccActionIcon.Accept)
+            return ImageFor(custom + "Buttons/accept" + (state.Length == 0 ? "_accept" : state) + ".png");
+        if (action == WccActionIcon.Close)
+            return ImageFor(custom + "Buttons/decline" + state + ".png");
+        if (action == WccActionIcon.Help || action == WccActionIcon.Stop)
+            return Ordinary(engine + (action == WccActionIcon.Help ? "help_25.png" : "stop_25.png"));
+
+        var fileName = action switch
+        {
+            WccActionIcon.Add => "Buttons/add",
+            WccActionIcon.Remove => "Buttons/remove",
+            WccActionIcon.Delete => "Buttons/delete",
+            WccActionIcon.Copy => "Buttons/copy",
+            WccActionIcon.Browse => "Buttons/openFile",
+            WccActionIcon.Info => "Buttons/information",
+            WccActionIcon.Undo => "Buttons/undo",
+            WccActionIcon.Redo => "Buttons/redo",
+            WccActionIcon.Previous => "Buttons/arrow_left",
+            WccActionIcon.Next => "Buttons/arrow_right",
+            WccActionIcon.Up => "Buttons/arrow_up",
+            WccActionIcon.Down => "Buttons/arrow_down",
+            WccActionIcon.Preview => "Buttons/visibility_show",
+            WccActionIcon.Play => "AnimationEditor/play_play",
+            WccActionIcon.Pause => "AnimationEditor/play_pause",
+            WccActionIcon.Settings => "settings",
+            WccActionIcon.Edit => "Buttons/edit",
+            WccActionIcon.EditCode => "code_edit",
+            WccActionIcon.FieldSettings => "Fields/settings",
+            WccActionIcon.Locate => "locate",
+            WccActionIcon.Manage => "Manage",
+            WccActionIcon.Preset or WccActionIcon.PickPreset => "Presets/presetsPick",
+            WccActionIcon.Reset => "Buttons/reset",
+            WccActionIcon.Select => "Buttons/select",
+            WccActionIcon.ViewCode => "code_view",
+            WccActionIcon.ImageEditor => "ImageEditor/ImageEditor",
+            WccActionIcon.Tester => "Tester",
+            WccActionIcon.Arrange => "EventEditor/Arrange",
+            WccActionIcon.NodeList => "EventEditor/NodeList",
+            WccActionIcon.EditEvent => "EventEditor/EditEvent",
+            WccActionIcon.EditLinkedEvent => "EventEditor/EditEventLink",
+            WccActionIcon.EditEventRaw => "EventEditor/EditEventRaw",
+            WccActionIcon.PresetManager => "Presets/presets",
+            WccActionIcon.AddPreset => "Presets/presetsAdd",
+            WccActionIcon.EditPreset => "Presets/presetsEdit",
+            WccActionIcon.AddAnimation => "AnimationEditor/animation_add",
+            WccActionIcon.EditAnimation => "AnimationEditor/animation_edit",
+            WccActionIcon.RemoveAnimation => "AnimationEditor/animation_remove",
+            WccActionIcon.PickAnimation => "AnimationEditor/animation_pick",
+            WccActionIcon.Animation => "AnimationEditor/animation_animation",
+            WccActionIcon.AddCode => "code_add",
+            WccActionIcon.PickCode => "code_pick",
+            WccActionIcon.RemoveCode => "code_remove",
+            WccActionIcon.Code => "code_code",
+            WccActionIcon.Refresh => "Buttons/refresh",
+            WccActionIcon.Custom => "Buttons/custom",
+            _ => throw new ArgumentOutOfRangeException(nameof(action))
         };
-        // Disabled actions use normal artwork. Pressed wins over hover; keyboard
-        // focus keeps the normal artwork and the native button's focus cue.
-        var state = !button.IsEffectivelyEnabled ? "" : button.IsPressed ? "-pressed"
-            : button.IsPointerOver ? "-active" : "";
-        return "avares://Wcc.App/Assets/Wesnoth/UI/icons/" + stem + state + ".png";
+        return Ordinary(custom + fileName + ".png");
+
+        Bitmap? Ordinary(string path) => ImageFor(path) is { } bitmap ? WccIconTint.ForButton(bitmap, button) : null;
     }
 
     private static Bitmap? ImageFor(string path)
@@ -251,7 +290,7 @@ public sealed class WccButtonIcon : AvaloniaObject
         {
             if (_disposed) return;
             var image = (Image)panel.Children[0];
-            image.Source = ImageFor(AssetPath(_button));
+            image.Source = ArtworkFor(_button);
             image.IsVisible = image.Source is not null;
             var hasDedicatedState = GetFieldStatus(_button) != WccFieldStatusIcon.None || GetTab(_button) != WccEditorTabIcon.None
                 || GetAction(_button) == WccActionIcon.Save;

@@ -22,7 +22,11 @@ internal sealed class WccPresetFieldImagePreviews(WccLibrarySnapshot snapshot, W
     private sealed record DependencyIconRequest(WccStaticSourceCaptureResult? Capture,
         WccPackageRevisionId? Provider, string AddonId, bool Core);
     private sealed record Request(string Key, string? Value, string? Type)
-    { public DependencyIconRequest? DependencyIcon { get; init; } }
+    {
+        public DependencyIconRequest? DependencyIcon { get; init; }
+        public bool IsMapArtwork { get; init; }
+        public string? FirstHaloFrame { get; init; }
+    }
     private sealed record Result(WccUnitPreviewResolution Resolution, Bitmap? Bitmap, bool Inherited, bool CompositeIsUnproved)
     { public string? Status { get; init; } }
     private readonly Dictionary<(WmlStaticScalarOwner, string), WccFieldImagePreviewVm> _previews = new();
@@ -33,11 +37,15 @@ internal sealed class WccPresetFieldImagePreviews(WccLibrarySnapshot snapshot, W
     // The host captures immutable source evidence, but the first preview worker
     // builds its resource projection. A property getter must not do that work.
     internal Lazy<WccCapturedImageResourceContext?>? CapturedResourceContext { private get; init; } = new(() => capturedResources);
-    public WccFieldImagePreviewVm Get(WmlStaticScalarOwner owner, string key, Func<string, string?> value)
+    public WccFieldImagePreviewVm Get(WmlStaticScalarOwner owner, string key, Func<string, string?> value) =>
+        Get(owner, key, value, false, null);
+    internal WccFieldImagePreviewVm Get(WmlStaticScalarOwner owner, string key, Func<string, string?> value,
+        bool isMapArtwork, string? firstHaloFrame)
     {
         if (!_previews.TryGetValue((owner, key), out var preview)) _previews[(owner, key)] = preview = new();
         if (_disposed || !isCurrent()) { preview.Dispose(); return preview; }
-        var request = new Request(key, key == "unit_sprite" ? null : value(key), value("type"));
+        var request = new Request(key, key == "unit_sprite" ? null : value(key), value("type"))
+            { IsMapArtwork = isMapArtwork, FirstHaloFrame = firstHaloFrame };
         if (!Equals(request, preview.RequestIdentity))
         {
             var work = preview.Begin(request);
@@ -116,6 +124,15 @@ internal sealed class WccPresetFieldImagePreviews(WccLibrarySnapshot snapshot, W
         try
         {
             token.ThrowIfCancellationRequested();
+            if (request.IsMapArtwork && CapturedResourceContext?.Value is { } captured)
+            {
+                var art = new ScenarioMapItemArtwork(new(() => captured), true, mainPath, installPath);
+                var baseImage = request.Value;
+                var loaded = string.IsNullOrWhiteSpace(baseImage) ? null : art.Load(baseImage, token);
+                var used = loaded is null ? request.FirstHaloFrame : baseImage;
+                if (loaded is null && !string.IsNullOrWhiteSpace(used)) loaded = art.Load(used, token);
+                return new(captured.Resolve(used), loaded, false, false);
+            }
             var portrait = request.Key is "profile" or "small_profile";
             var kind = portrait ? WccAssetReferenceKind.Portrait : WccAssetReferenceKind.Image;
             var inherited = false;

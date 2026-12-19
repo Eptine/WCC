@@ -473,10 +473,35 @@ recipe; no format or support is implemented.
 ### Bounded event graph and authored RAW events
 
 [WccScenarioEventGraph](../src/Wcc.Core/Scenarios/WccScenarioEventGraph.cs) describes
-one ordered action chain. The selectable triggers are start, prestart, victory,
+the trigger, actions and supported branches of a native WML event. The canvas
+shows True and False exits on a filter, one exit per answer on a player choice
+and one per declared difficulty on a Difficulty node. Answers can share a later
+action, end at an unconnected exit, or return to their prompt. Player choices use native
+`[message]`, `[option]` and `[command]`. A repeating menu uses `[while]`,
+`[continue]` and `[break]`. The selectable triggers are start, prestart, victory,
 turn number, death of a literal unit ID, and entry into a coordinate filter.
 Actions are message, move unit, end scenario with victory or defeat, Spawn Unit,
-Wait, Scroll camera and Adjust gold. Wait requires positive milliseconds; camera
+Wait, Scroll camera, Adjust gold, Create item, Remove item, Apply object to unit,
+Apply effects to unit, Damage unit, Kill unit, Attack unit and Disable event.
+Message and Player choice share the speaker selector. A by-type speaker filter
+selects the first match. Random speakers use a scoped `[random_placement]` over
+matching occupied hexes. The combat action uses a native attack command on an
+enemy within the minimum and maximum distance of the selected weapon. Damage can be lethal or stop at one hitpoint.
+The resizable action inspector embeds the same effects and spawn forms used by
+the other editors. Incomplete drafts stay with their card while editing another.
+Several answers can share an ordinary action sequence. When WML needs a copy
+of a shared sequence in each branch, a checked WML comment lets WCC restore
+the shared cards on reopen. Repeated nested decisions can reopen separately.
+More complex jumps retain their WML source. A local event ending preserves the
+caller when this event was invoked through `[fire_event]`.
+An object can carry an ID and duration. Direct effects go inside `[modify_unit]` alongside its unit filter.
+An item removal can match a specific name or artwork on a hex. **This item**
+restores the trigger coordinates and the linked item's match. The detached
+picker shows the visible map artwork. A blank removal selector clears the hex. A repeatable
+pickup can disable its named event after a successful collection. Guided
+conditions produce native WML for checks such as the triggering unit's weapon
+range or current HP percentage. Custom predicates and unsupported path actions
+can be edited as WML. Wait requires positive milliseconds; camera
 movement requires positive X/Y; gold requires an explicit positive side and signed amount.
 [WccScenarioEventGraphEditor](../src/Wcc.Core/Scenarios/WccScenarioEventGraphEditor.cs)
 classifies and patches the supported literal source; it uses the shared WML
@@ -489,14 +514,15 @@ expressions and control structures retain RAW editing rather than being flattene
 [EventNodeGraphWindowViewModel](../src/Wcc.App/ViewModels/EventNodeGraphWindowViewModel.cs)
 and [EventNodeGraphWindow](../src/Wcc.App/Views/EventNodeGraphWindow.axaml) own the
 detached canvas, compact cards, palette, selected-node settings and connections.
-Connections determine execution order, and Arrange lays the chain out horizontally.
-Resizable difficulty regions have no execution ports. Whole-card containment assigns
+Connections determine execution order. Arrange follows branch output order and
+keeps shorter paths on their rows. Difficulty branches compile into native
+preprocessor guards. The editor also understands earlier difficulty regions.
+These regions have no execution ports. Whole-card containment assigns
 explicit action-key membership; Core requires a consecutive chain interval, disjoint
 siblings or strict same-difficulty nesting, and actual declared difficulty symbols.
 Crossings, partial cards and disconnected actions block Apply until repaired. Removing
 a region keeps its actions. WML stores whole-action `#ifdef`/`#endif` guards, not canvas
-geometry. Node keys retain source identity in memory and are never emitted as WML IDs,
-hashes or layout comments. The optional native event
+geometry. Node keys retain source identity in memory. The optional native event
 ID is separate and is locked when editing a captured event. The host's duplicate-ID
 feedback covers known events in the current scenario context, not dynamic runtime
 handlers or every other context.
@@ -580,6 +606,97 @@ they cannot be used to write the detached representation back.
 [ScenarioWindowViewModel.CapturedInitialMap](../src/Wcc.App/ViewModels/ScenarioWindowViewModel.CapturedInitialMap.cs)
 replaces inspection overlays only under the current source/owner/context/generation
 checks. Ordinary editable scenarios retain their existing authored mappings.
+
+The Map and Events workspace shares its hex selection between the Initial units
+and Items & Decorations tabs. An item card groups visual layers from the same
+macro call on the same hex and in the same event and conditional branch. The map draws the base
+image and a still from the halo sequence. Selecting an event placement previews
+its artwork against the initial scene. Exact removals in setup or the selected
+event respect WML order and the item's name, image or halo selector. A complete
+campaign evaluation can supply the item visuals and handlers for a nested macro
+while the Event Editor retains the authored event and its write permissions.
+Card thumbnails use the same artwork as the map. Inspect WML shows the authored
+invocation or inline block when its physical source is known. A projection-only
+fragment is labelled separately. Selecting a card focuses its known hex and
+previews the placement while preserving the page scroll position and selected
+event. The Events button opens a linked handler. An item can have several.
+Linked events carry an I badge in the event list. The eye on each card toggles
+its artwork in the working map view. The authored item and its events still
+belong to the scenario. The startup scene applies direct placements, followed by
+unconditional prestart and start actions, including removals.
+
+The item editor opens a table scoped to the handlers linked to that placement.
+Its selection is independent of the main Events table. Scenario-owned events
+use the existing event graph and WML editors. A standalone preset can expose
+its own authored event blocks, with editing governed by the preset's source.
+Create linked event opens the event graph with a moveto filter for the item.
+A handler added to a placement follows that occurrence's source scope and
+difficulty. A handler added to a reusable definition uses its coordinate
+parameters. The card's minus button stages removal. With linked events, the
+author can select separate handlers to remove as well. Handlers emitted by the
+same macro call are included with it.
+
+In the project map workspace, item placements and removals retain their individual
+source spans in the pending scenario batch. Initial units, event handlers and
+other scenario edits share the ordinary checked Save. Map overlays and the unit
+and item lists use the pending edits while the original source remains available
+for validating ownership at Save.
+
+The item editor uses the available package artwork for both image pickers and
+the layered preview. The Image Editor edits a still texture. The Animation
+Editor timeline edits the halo as a looping sequence and writes native halo WML.
+The item settings include fog and team visibility, redraw, submergence and draw
+order. Physical inline changes go into the scenario draft for Global Save.
+For a scalar placement such as `{PLACE_HALO scenery/pool.png 7 14}`, the editor
+shows the supplied artwork and updates the argument on that occurrence.
+Editing a shared preset opens its own definition under its existing permissions.
+Generated artwork can be inspected with access to the complete preset WML.
+The read-only halo timeline shows the resolved frames and their durations.
+The Items Library can create named decoration macros using the same editor.
+
+In a campaign Item preset, **Pick Item** links to a saved Item in scope or a
+placeable Core or add-on macro visible to the campaign. WCC displays the base
+artwork, settings, and inherited handlers. The resulting WML call forwards the
+placement coordinates in the base macro’s declared order. Additional scalar
+arguments such as a potion ID are set on the derived preset. If a pickup places
+separate artwork layers on the same hex, each layer keeps its own settings
+and the shared preset keeps its original handlers.
+**Pick Event** adds a saved Event with its original trigger and filters.
+**Create linked event** creates a movement handler for the placement hex.
+
+Middle-drag pans the map and the Event Editor canvas. The event workspace grows
+in any direction as needed. On the map, the yellow outline marks the selection
+and the blue outline marks the hex whose details are being inspected.
+Right-click selects the target hex before opening its menu. The main map and
+coordinate pickers share a collapsible Controls panel and remember its state.
+
+Right-click a map hex to place an inline decoration or a campaign-visible item
+preset. The preset picker maps the chosen hex to the coordinate arguments and
+asks for any remaining required arguments. The picker shows the base image or
+the first halo frame. Helpers requiring the caller to supply the artwork or
+effect code can still be resolved when reading existing scenarios. For example,
+Core's Holy Water preset supplies the effect to its shared bottle helper. The
+author enters the pickup ID when placing it. Simple decorations from the WCC
+Library can be copied into a scenario as independent inline items. The copy
+uses artwork available to that campaign. Difficulty checkboxes default to all.
+Selecting a subset writes ordinary WML preprocessor conditions. Global Save
+writes the staged placement into the scenario. Until then, the preview retains
+the existing map artwork and item links and projects additions in the selected
+difficulty.
+
+The During play group includes unresolved placements and artwork removed later
+in the same handler. An uninterrupted sequence of literal assignments can
+establish a coordinate. Named locations supplied by multiple event callers appear
+as possible destinations. Choosing one focuses the map while the item's runtime
+position remains unresolved. Large pickup handlers are inspected through their
+item-related actions and surrounding conditions. The complete event source
+remains available when opening the handler.
+
+The standalone Items Library lists inline items and whole native macro
+definitions. Library analysis records placement arguments and event locations.
+The catalog follows resolved macro references through the selected package
+revisions so a shared visual and a pickup built from it have separate entries.
+The original definition supplies the WML for inspection and editing.
 
 [WccCapturedScenarioSchedulePreview](../src/Wcc.Core/Scenarios/WccCapturedScenarioSchedulePreview.cs)
 reads the same exact physical scenario from a complete full projection or an explicit
@@ -1070,8 +1187,20 @@ review, native writer and source publication remain responsible for saving.
 
 Campaign instance presets share one catalog and Save route. They are separate from
 unit type definitions and from the standalone WCC Library. The current structured
-payloads are Side, Leader, Unit and Event. One type-first manager reuses the existing
-field controls, Unit placement form and Event graph rather than separate editors.
+payloads are Side, Leader, Unit, Event and Item. The WML category supports a
+named macro with a checked RAW body. The manager filters by category, package or
+chapter scope and search text. Its creation form embeds the Unit and Item editors
+and opens the Event graph in its own window.
+
+An Item preset places artwork at its X and Y coordinates and can register
+handlers there. A derived preset stores an ordinary WML call to its base and
+may add events of its own. Campaign files keep the original definitions of
+imported items. The picker matches the selected definition and its helpers
+against the campaign's visible sources, prompts for extra arguments and
+forwards the hex in the base macro's declared argument order. The form shows
+the inherited handlers and read-only artwork layers. It derives both from the
+source again when the campaign opens. Multiple permanent startup layers drawn
+by the same call on one hex share one map card, including in the pending preview.
 
 | Responsibility | Connection point |
 | --- | --- |

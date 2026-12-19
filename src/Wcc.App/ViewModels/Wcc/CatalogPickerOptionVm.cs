@@ -33,6 +33,8 @@ public sealed class CatalogPickerOptionVm : ViewModelBase
     public string? PreviewPath { get; init; }
     public Func<string?>? PreviewPathResolver { get; init; }
     public Func<CancellationToken, Task<string?>>? PreviewPathResolverAsync { get; init; }
+    internal Func<CancellationToken, Task<Bitmap?>>? ItemArtworkPreview { get; init; }
+    private bool HasManagedPreview => PreviewPathResolverAsync is not null || CapturedUnitPreview is not null || ItemArtworkPreview is not null;
     /// <summary>Optional display expression for the shared bounded bitmap decoder.</summary>
     public string? PreviewImageExpression { get; init; }
     public Func<string?>? PreviewImageExpressionResolver { get; init; }
@@ -78,7 +80,7 @@ public sealed class CatalogPickerOptionVm : ViewModelBase
             if (!_previewTried && !_previewRetired)
             {
                 _previewTried = true;
-                if (CapturedUnitPreview is not null || PreviewPathResolverAsync is not null || PreviewPathResolver is not null || PreviewImageExpressionResolver is not null)
+                if (HasManagedPreview || PreviewPathResolver is not null || PreviewImageExpressionResolver is not null)
                 {
                     var cancellation = new CancellationTokenSource();
                     lock (_previewLifetimeSync) _previewLoadCancellation = cancellation;
@@ -115,7 +117,7 @@ public sealed class CatalogPickerOptionVm : ViewModelBase
     internal void RefreshPreview()
     {
         // Ordinary static catalog art is unaffected by campaign context changes.
-        if (PreviewPathResolverAsync is null && CapturedUnitPreview is null || _previewRetired) return;
+        if (!HasManagedPreview || _previewRetired) return;
         _previewGeneration++;
         CancelPreviewLoad();
         _previewTried = false;
@@ -129,7 +131,7 @@ public sealed class CatalogPickerOptionVm : ViewModelBase
 
     internal void RetirePreview()
     {
-        if (PreviewPathResolverAsync is null && CapturedUnitPreview is null || _previewRetired) return;
+        if (!HasManagedPreview || _previewRetired) return;
         _previewRetired = true;
         _previewGeneration++;
         CancelPreviewLoad();
@@ -162,10 +164,10 @@ public sealed class CatalogPickerOptionVm : ViewModelBase
             // Waiting for shared context preparation must not occupy a bitmap slot.
             var unit = CapturedUnitPreview is { } resolveUnit ? await resolveUnit(token) : null;
             var path = CapturedUnitPreview is not null ? unit?.Path : PreviewPathResolverAsync is { } resolveAsync
-                ? await resolveAsync(token) : await Task.Run(() => PreviewPathResolver is { } resolve ? resolve() : PreviewPath, token);
+                ? await resolveAsync(token) : PreviewPathResolver is { } resolve ? await Task.Run(resolve, token) : PreviewPath;
             await PreviewLoadGate.WaitAsync(token);
             entered = true;
-            bitmap = await Task.Run(() => BitmapFileLoader.TryLoad(path,
+            bitmap = ItemArtworkPreview is { } load ? await load(token) : await Task.Run(() => BitmapFileLoader.TryLoad(path,
                 PreviewImageExpressionResolver is { } expression ? expression() : PreviewImageExpression), token);
             await Dispatcher.UIThread.InvokeAsync(() =>
             {

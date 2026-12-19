@@ -5,6 +5,8 @@ using System.ComponentModel;
 using System.Linq;
 using System.Threading.Tasks;
 using Wcc.Core.Library;
+using Wcc.Core.References;
+using Wcc.Core.Wml;
 
 namespace Wcc.App.ViewModels;
 
@@ -45,6 +47,37 @@ public sealed class PresetManagerWindowViewModel : ViewModelBase, IDisposable
     public string TitleText => _adapter.ManagerTitle;
     public string LibraryTitle => _adapter.LibraryTitle;
     public string SearchWatermark => _adapter.SearchWatermark;
+    public bool IsItemManager => _adapter is ItemPresetManagerAdapter;
+    public bool HasPresetSource => IsAmlaManager || IsItemManager;
+    internal Wcc.ScenarioMapItemArtwork? ItemArtwork(bool creating = false)
+    {
+        if (!IsItemManager) return null;
+        var snapshot = _shell.LibrarySnapshot;
+        string? path = null;
+        string? root = creating ? _shell.ManagedLibraryArtworkRoot : null;
+        if (!creating && SelectedEntry?.LibraryEntityId is { } id && snapshot is not null &&
+            snapshot.EntitiesById.TryGetValue(id, out var entity) && snapshot.SourceFilesById.TryGetValue(entity.SourceFileId, out var file))
+        {
+            path = file.StoragePath;
+            var owner = snapshot.FindPackageForEntity(id);
+            if (owner?.SourceKind == WccPackageSourceKinds.WccManagedLibrary) root = _shell.ManagedLibraryArtworkRoot;
+            else if (owner is { IsAvailable: true } && owner.CurrentRevisionId == file.PackageRevisionId &&
+                owner.SourceKind == WccPackageSourceKinds.WesnothAddon) root = owner.SourceLocation;
+        }
+        var owned = creating || (SelectedEntry?.CanEdit == true && root == _shell.ManagedLibraryArtworkRoot);
+        var entry = SelectedEntry;
+        return new(null, false, path, _shell.WesnothInstallPath, root)
+        {
+            ImportImage = owned && root is not null ? (source, token) => Task.Run(() =>
+            {
+                token.ThrowIfCancellationRequested();
+                if (_disposed || _shell.ManagedLibraryArtworkRoot != root || (!creating && !ReferenceEquals(entry, SelectedEntry)))
+                    throw new InvalidOperationException("The selected Library preset changed. Reopen its image picker.");
+                return WccPackageImageImporter.Import(root, source, WccPackageImageTarget.ItemIcon);
+            }, token) : null
+        };
+    }
+
     public bool IsAmlaManager => _adapter is AmlaPresetManagerAdapter;
     internal MainWindowViewModel? AmlaPickerContext => (_adapter as AmlaPresetManagerAdapter)?.PickerContext;
 
@@ -124,7 +157,7 @@ public sealed class PresetManagerWindowViewModel : ViewModelBase, IDisposable
         get
         {
             if (SelectedEntry is not { } selected || _adapter is not IPresetManagerManagedMacroCopyAdapter
-                || selected.DefinitionSourceKind == ReusableDefinitionSourceKind.Registry) return null;
+                || !UsesMacroClone(selected)) return null;
             if (selected.LibraryEntityId is not { } entityId || _shell.LibrarySnapshot is not { } snapshot
                 || snapshot.FindPackageForEntity(entityId) is not { } package)
                 return "Refresh this package and select its indexed macro before cloning it to WCC.";
@@ -205,8 +238,7 @@ public sealed class PresetManagerWindowViewModel : ViewModelBase, IDisposable
         bool SourceCurrent() => Current() && rawEpoch == _selectedRawEpoch && selected.RawText == originalRaw;
         var initial = _adapter.BuildDuplicateTemplate(_shell, selected);
         if (string.IsNullOrWhiteSpace(initial)) return null;
-        if (_adapter is IPresetManagerManagedMacroCopyAdapter managed &&
-            selected.DefinitionSourceKind != ReusableDefinitionSourceKind.Registry)
+        if (_adapter is IPresetManagerManagedMacroCopyAdapter managed && UsesMacroClone(selected))
         {
             if (selected.LibraryEntityId is not { } entityId)
             { _shell.Status = "This macro has no indexed source for copying its helpers and resources. Refresh its package and select it again."; return null; }
@@ -259,6 +291,27 @@ public sealed class PresetManagerWindowViewModel : ViewModelBase, IDisposable
         }
     }
 
+    private static bool UsesMacroClone(PresetManagerItemVm entry)
+        => entry.DefinitionSourceKind is null or ReusableDefinitionSourceKind.Macro;
+
+    internal WmlEditorDocumentViewModel CreateNewItemDocument(string template, Func<bool> hostCurrent)
+    {
+        var snapshot = _shell.LibrarySnapshot;
+        var epoch = _duplicateEpoch;
+        return new("New item preset", template, text =>
+        {
+            if (_disposed || !hostCurrent() || _duplicateEpoch != epoch || !ReferenceEquals(snapshot, _shell.LibrarySnapshot))
+                throw new InvalidOperationException("The Items library changed. Reopen the preset.");
+            if (WmlMacroDefinitionScanner.Scan(text) is not [var preset])
+                throw new InvalidOperationException("A new item preset needs one complete macro definition.");
+            if (snapshot?.FindEntities(WccEntityTypes.MacroDefinition).Any(entry => entry.ExportSymbol == preset.Name &&
+                snapshot.FindPackageForEntity(entry.Id) is { SourceKind: var kind, CurrentRevisionId: var revision } &&
+                kind == WccPackageSourceKinds.WccManagedLibrary && snapshot.FindRevisionForEntity(entry.Id)?.Id == revision) == true)
+                throw new InvalidOperationException("The WCC Library already has a macro with this name. Choose another name.");
+            SaveNew(text);
+        }, descriptionText: "Create a reusable item macro in the WCC Library.");
+    }
+
     public void SaveNew(string rawText)
     {
         _adapter.SaveNew(_shell, rawText);
@@ -275,7 +328,8 @@ public sealed class PresetManagerWindowViewModel : ViewModelBase, IDisposable
     public Task<WmlEditorDocumentViewModel?> CreateSelectedSourceDocumentAsync() =>
         CreateSourceDocumentForHostAsync(() => true);
 
-    internal async Task<WmlEditorDocumentViewModel?> CreateSourceDocumentForHostAsync(Func<bool> hostCurrent)
+    internal async Task<WmlEditorDocumentViewModel?> CreateSourceDocumentForHostAsync(Func<bool> hostCurrent,
+        WmlEditorClosePolicy closePolicy = WmlEditorClosePolicy.ApplyOnClose)
     {
         var selected = SelectedEntry;
         var epoch = _duplicateEpoch;
@@ -286,6 +340,7 @@ public sealed class PresetManagerWindowViewModel : ViewModelBase, IDisposable
         {
             if (!Current() || selected.RawText != opened)
                 throw new InvalidOperationException("The selected definition changed. Reopen its source before applying.");
+            if (IsItemManager && opened == text) return;
             if (selected.ProjectDefinitionMutation is { } edit)
             {
                 if (!edit(_shell, text)) throw new InvalidOperationException(_shell.Status);
@@ -293,8 +348,9 @@ public sealed class PresetManagerWindowViewModel : ViewModelBase, IDisposable
             else SaveEntry(selected, text);
         }
         return new(selected.CanEdit ? "Edit Package Entry" : "View Package Entry", opened, selected.CanEdit ? Apply : null,
-            isReadOnly: !selected.CanEdit, closePolicy: WmlEditorClosePolicy.ApplyOnClose, descriptionText: selected.CanEdit
-                ? "Edit the definition WML below. Changes are saved to its owning editable package when this window closes."
+            isReadOnly: !selected.CanEdit, closePolicy: closePolicy, descriptionText: selected.CanEdit
+                ? closePolicy == WmlEditorClosePolicy.ExplicitApply ? "Apply saves this shared definition in its owning package."
+                    : "Edit the definition WML below. Changes are saved to its owning editable package when this window closes."
                 : "This package entry is read-only here. Clone it to WCC or explicitly open its package for editing.");
     }
 

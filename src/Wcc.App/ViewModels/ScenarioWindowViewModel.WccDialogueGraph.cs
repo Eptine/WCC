@@ -107,7 +107,11 @@ public partial class ScenarioWindowViewModel
         }
     }
 
-    public WccEventDialogueGraphDraft? BeginWccDialogueGraphEdit(ScenarioEventProjectionEntry entry)
+    public WccEventDialogueGraphDraft? BeginWccDialogueGraphEdit(ScenarioEventProjectionEntry entry) =>
+        BeginWccDialogueGraphEdit(entry, null);
+
+    internal WccEventDialogueGraphDraft? BeginWccDialogueGraphEdit(ScenarioEventProjectionEntry entry,
+        Func<ScenarioEventProjectionEntry?>? tableSelection)
     {
         // Exact RAW source correspondence does not turn the captured display
         // into an authored graph projection or a live graph preview.
@@ -116,7 +120,7 @@ public partial class ScenarioWindowViewModel
         long hostGeneration; long displayGeneration;
         lock (_wccInitialFieldRefreshGate)
         {
-            if (BeginWccEventDraft(entry) is not { CanEdit: true, IsMacroGroup: false } current) return null;
+            if (BeginWccEventDraft(entry, captureHelpers: true, tableSelection) is not { CanEdit: true, IsMacroGroup: false } current) return null;
             token = current; presetHost = _campaignPresetHost;
             hostGeneration = _sourceHostGeneration; displayGeneration = _staticInitialValuesGeneration;
         }
@@ -225,6 +229,7 @@ public partial class ScenarioWindowViewModel
     }
 
     internal IReadOnlyList<string> PresetEventSpeakerIds() => Array.AsReadOnly(CaptureDialogueSpeakerIds().ToArray());
+    internal IReadOnlyList<string> EventUnitTypeIds() => InitialUnitTypeOptions().Select(option => option.ValueId).Distinct().ToArray();
     private IEnumerable<string> CaptureDialogueSpeakerIds()
     {
         var ids = new HashSet<string>(StringComparer.Ordinal);

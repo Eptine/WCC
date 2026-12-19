@@ -86,7 +86,7 @@ public partial class ScenarioWindowViewModel : ViewModelBase
         T value,
         [CallerMemberName] string? propertyName = null)
     {
-        if (!IsSynchronizingUi && (HasWccInlineDrafts || IsWccInlineSaveBusy || HasWccMusicScheduleDrafts || (HasWccSideFlagDrafts || HasWccEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft)) && propertyName is not null &&
+        if (!IsSynchronizingUi && (HasWccInlineDrafts || IsWccInlineSaveBusy || HasWccMusicScheduleDrafts || (HasWccSideFlagDrafts || HasMapOrEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft)) && propertyName is not null &&
             AuthoredMutationPropertyNames.Contains(propertyName))
         {
             Status = "Save or discard pending field, music, schedule, flag or event drafts before changing other source fields.";
@@ -494,6 +494,31 @@ public partial class ScenarioWindowViewModel : ViewModelBase
     }
 
     private ScenarioMapPreviewVm? _mapPreview;
+    private int _mapInspectorTab;
+    public int MapInspectorTab
+    {
+        get => _mapInspectorTab;
+        set
+        {
+            if (SetField(ref _mapInspectorTab, value) && _mapPreview is not null)
+                _mapPreview.IsItemInspectionActive = value == 1;
+        }
+    }
+
+    internal Func<string, ItemArtworkImport?>? CaptureItemImageImport { get; set; }
+
+    internal ScenarioMapItemArtwork CaptureEventArtwork() => CurrentPlacementPreview()?.Artwork ?? new(_wccCapturedImageResources,
+        _sourceEvaluationPlan is not null, _currentSourcePath ?? LoadedPath, _wesnothSourceInstallPath ?? _wesnothInstallPath)
+    {
+        ImportImage = _sourceHostSession is { Scope: WccEditorSessionScope.Project, CanWrite: true, RootPath: { } root }
+            ? CaptureItemImageImport?.Invoke(root) : null
+    };
+
+    private void RefreshMapItemArtwork()
+    {
+        if (_mapPreview is not null)
+            _mapPreview.ItemArtwork = CaptureEventArtwork();
+    }
 
     public ScenarioMapPreviewVm? MapPreview
     {
@@ -512,7 +537,12 @@ public partial class ScenarioWindowViewModel : ViewModelBase
             if (!SetField(ref _mapPreview, value))
                 return;
             if (_mapPreview is not null)
+            {
+                _mapPreview.IsItemInspectionActive = MapInspectorTab == 1;
                 _mapPreview.PropertyChanged += MapPreviewOnPropertyChanged;
+                RefreshMapItemPresetOwners();
+                RefreshMapItemArtwork();
+            }
             OnPropertyChanged(nameof(EventWorkspacePreview));
             RefreshWccInitialUnitRows();
             OnPropertyChanged(nameof(HasMapPreview));
@@ -574,7 +604,7 @@ public partial class ScenarioWindowViewModel : ViewModelBase
             var section = Math.Clamp(value, 0, 2);
             if (section == _selectedEditorSectionIndex) return;
             using var displayRefresh = DeferFieldDisplayRefresh();
-            if (HasWccMusicScheduleDrafts || (HasWccSideFlagDrafts || HasWccEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft))
+            if (HasWccMusicScheduleDrafts || (HasWccSideFlagDrafts || HasMapOrEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft))
             {
                 RunMusicDraftUiViewingSelection(() => base.SetField(ref _selectedEditorSectionIndex, section,
                     nameof(SelectedEditorSectionIndex)));
@@ -589,7 +619,7 @@ public partial class ScenarioWindowViewModel : ViewModelBase
     public bool IsReadOnly =>
         _isReadOnly || _campaignEntryInspectionOnly && !HasSelectedScenarioSourceBinding || IsBoundedScenarioInspection || _collectedSaveRecoveryPending || WccFieldEditSession.Recovery is not null;
 
-    public bool CanEditDocument => !_campaignEntryInspectionOnly && !IsReadOnly && !HasWccInlineDrafts && !HasWccSideFlagDrafts && !HasWccEventDrafts && !HasWccSideTopologyDrafts && !HasWccLeaderAdditionDrafts && !HasWccInitialUnitDrafts && !HasWccStoryDraft && !IsWccInlineSaveBusy &&
+    public bool CanEditDocument => !_campaignEntryInspectionOnly && !IsReadOnly && !HasWccInlineDrafts && !HasWccSideFlagDrafts && !HasMapOrEventDrafts && !HasWccSideTopologyDrafts && !HasWccLeaderAdditionDrafts && !HasWccInitialUnitDrafts && !HasWccStoryDraft && !IsWccInlineSaveBusy &&
         (!HasWccMusicScheduleDrafts || IsUsingWccMusicScheduleSourceDraft);
 
     public void SetReadOnly(bool isReadOnly)
@@ -687,7 +717,7 @@ public partial class ScenarioWindowViewModel : ViewModelBase
                 return;
 
             var requestedScenarioIndex = value is null ? -1 : Scenarios.IndexOf(value);
-            if (!IsSynchronizingUi && (HasWccInlineDrafts || IsWccInlineSaveBusy || HasWccMusicScheduleDrafts || (HasWccSideFlagDrafts || HasWccEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft)) &&
+            if (!IsSynchronizingUi && (HasWccInlineDrafts || IsWccInlineSaveBusy || HasWccMusicScheduleDrafts || (HasWccSideFlagDrafts || HasMapOrEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft)) &&
                 (BeforeWccInlineSourceNavigation?.Invoke(() =>
                      SelectedScenario = value is null ? null : Scenarios.ElementAtOrDefault(requestedScenarioIndex)) !=
                  true))
@@ -730,7 +760,7 @@ public partial class ScenarioWindowViewModel : ViewModelBase
                 return;
 
             using var displayRefresh = DeferFieldDisplayRefresh();
-            if (HasWccMusicScheduleDrafts || (HasWccSideFlagDrafts || HasWccEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft))
+            if (HasWccMusicScheduleDrafts || (HasWccSideFlagDrafts || HasMapOrEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft))
             {
                 RunMusicDraftUiViewingSelection(() =>
                 {
@@ -794,7 +824,7 @@ public partial class ScenarioWindowViewModel : ViewModelBase
             using var displayRefresh = DeferFieldDisplayRefresh();
             if (!IsSynchronizingUi && !_refreshingWccInitialLeaders && value is { IsLegacyInline: false })
                 RememberAuthoredNestedLeaderSelection(value);
-            if (HasWccMusicScheduleDrafts || (HasWccSideFlagDrafts || HasWccEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft))
+            if (HasWccMusicScheduleDrafts || (HasWccSideFlagDrafts || HasMapOrEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft))
             {
                 RunMusicDraftUiViewingSelection(() =>
                 {
@@ -1395,7 +1425,7 @@ public partial class ScenarioWindowViewModel : ViewModelBase
                 return null;
             if (SelectedSide.IsGenerated)
                 return SelectedStaticSideOwner is { } owner ? RenderResolvedSideAttributes(owner) : null;
-            if (HasWccMusicScheduleDrafts || (HasWccSideFlagDrafts || HasWccEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft))
+            if (HasWccMusicScheduleDrafts || (HasWccSideFlagDrafts || HasMapOrEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft))
                 return SelectedSide.Document.EditableBlock.ToRawText();
             if (_sourceHostSession.Scope == WccEditorSessionScope.Project && ProjectModelViewText() is { } source)
                 return ProjectModelChildText(source, leader: false);
@@ -1464,7 +1494,7 @@ public partial class ScenarioWindowViewModel : ViewModelBase
         {
             if (SelectedScenario is null || SelectedLeader is null)
                 return null;
-            if (HasWccMusicScheduleDrafts || (HasWccSideFlagDrafts || HasWccEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft))
+            if (HasWccMusicScheduleDrafts || (HasWccSideFlagDrafts || HasMapOrEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft))
                 return SelectedLeader.Document.EditableBlock.ToRawText();
             if (_sourceHostSession.Scope == WccEditorSessionScope.Project && ProjectModelViewText() is { } source)
                 return ProjectModelChildText(source, leader: true);
@@ -1740,7 +1770,7 @@ public partial class ScenarioWindowViewModel : ViewModelBase
         // shares their publication gate, including model pushes and selection.
         lock (_wccInitialFieldRefreshGate)
         {
-            if (HasWccInlineDrafts || IsWccInlineSaveBusy || HasWccMusicScheduleDrafts || (HasWccSideFlagDrafts || HasWccEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft))
+            if (HasWccInlineDrafts || IsWccInlineSaveBusy || HasWccMusicScheduleDrafts || (HasWccSideFlagDrafts || HasMapOrEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft))
             {
                 Status = "Save or discard pending field, music, schedule, flag or event drafts before rendering or exporting the source.";
                 return null;
@@ -2180,7 +2210,7 @@ public partial class ScenarioWindowViewModel : ViewModelBase
     {
         lock (_wccInitialFieldRefreshGate)
         {
-            if ((HasWccSideFlagDrafts || HasWccEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft) || SelectedScenario is null)
+            if ((HasWccSideFlagDrafts || HasMapOrEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft) || SelectedScenario is null)
                 return;
 
             InvalidateSourceEditingSession();
@@ -2223,7 +2253,7 @@ public partial class ScenarioWindowViewModel : ViewModelBase
     {
         lock (_wccInitialFieldRefreshGate)
         {
-            if ((HasWccSideFlagDrafts || HasWccEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft) || IsSynchronizingUi || SelectedSide?.AuthoredDocument?.CanEditTyped != true)
+            if ((HasWccSideFlagDrafts || HasMapOrEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft) || IsSynchronizingUi || SelectedSide?.AuthoredDocument?.CanEditTyped != true)
                 return;
 
             InvalidateSourceEditingSession();
@@ -2327,7 +2357,7 @@ public partial class ScenarioWindowViewModel : ViewModelBase
     {
         lock (_wccInitialFieldRefreshGate)
         {
-            if ((HasWccSideFlagDrafts || HasWccEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft) || IsSynchronizingUi || SelectedLeader is not { CanEditTyped: true } selected)
+            if ((HasWccSideFlagDrafts || HasMapOrEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft) || IsSynchronizingUi || SelectedLeader is not { CanEditTyped: true } selected)
                 return;
 
             InvalidateSourceEditingSession();
@@ -2448,6 +2478,7 @@ public partial class ScenarioWindowViewModel : ViewModelBase
 
     private void RaiseEditingStateChangedCore()
     {
+        OnPropertyChanged(nameof(CanAuthorMapItems));
         RaiseWccScenarioContentChanged();
         RaiseInitialScalarFieldsChanged();
         OnPropertyChanged(nameof(ScenarioIdIsEditable));
@@ -2593,6 +2624,7 @@ public partial class ScenarioWindowViewModel : ViewModelBase
         object? sender,
         System.ComponentModel.PropertyChangedEventArgs e)
     {
+        if (e.PropertyName == nameof(ScenarioMapPreviewVm.MapItems)) RefreshMapItemPresetOwners();
         if (e.PropertyName == nameof(ScenarioMapPreviewVm.SelectedEvent))
             RaiseEventEditingStateChanged();
     }
@@ -3118,6 +3150,14 @@ public partial class ScenarioWindowViewModel : ViewModelBase
             CancelBackgroundOperations(reuseStaticSources);
             var exactPreviewGeneration = _exactPreviewGeneration;
 
+            if (CurrentPlacementPreview() is { } placed)
+            {
+                MapPreview = RestoreCapturedMapViewState(placed.CreateMap(), MapPreview);
+                MapPreviewStatus = placed.MapStatus;
+                SetMapPreviewDiagnosticMessages(placed.Diagnostics);
+                StartStaticInitialValuesRefresh();
+                return;
+            }
             MapPreview = null;
             _initialMapConditionalAdvisory = null;
             SetMapPreviewDiagnosticMessages([]);
@@ -3154,7 +3194,7 @@ public partial class ScenarioWindowViewModel : ViewModelBase
                 _evaluationContext,
                 localDefinitions,
                 _macroDefinitionResolver,
-                new WmlMacroExpansionOptions(MaxExpansionDepth: 24, MaxExpandedLines: 65536));
+                new WmlMacroExpansionOptions(MaxExpansionDepth: 24, MaxExpandedLines: 65536, CaptureLiteralSourceLines: true));
             var source = _mapSourceResolver.Resolve(
                 SelectedScenario.Document,
                 _currentSourcePath ?? LoadedPath,

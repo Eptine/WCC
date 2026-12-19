@@ -23,7 +23,8 @@ internal sealed record WccAppliedScenarioRawSave(string ProjectRoot, WmlStaticSo
 public partial class ScenarioWindowViewModel
 {
     private sealed record AppliedScenarioRawSource(ScenarioFileAsset Asset, WccEditorSessionContext Host, string ProjectIdentity,
-        WccAppliedScenarioRawEdit Edit, string WorkingText, int AppliedVersion, ScenarioDocument? ChildDocument = null);
+        WccAppliedScenarioRawEdit Edit, string WorkingText, int AppliedVersion, ScenarioDocument? ChildDocument = null,
+        PlacementPreview? PlacedItems = null);
 
     private readonly ConditionalWeakTable<ScenarioFileAsset, AppliedScenarioRawSource> _appliedScenarioRawSources = new();
     private AppliedScenarioRawSource? _appliedScenarioRawSource =>

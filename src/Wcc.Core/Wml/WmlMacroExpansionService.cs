@@ -83,6 +83,10 @@ public sealed record WmlMacroExpansionProvenance(
 public sealed class WmlMacroExpansionResult
 {
     public string ExpandedText { get; internal set; } = string.Empty;
+    internal string? InputText { get; set; }
+    // Consecutive physical input lines copied verbatim into the output. A
+    // generated line has no entry, even if it matches text elsewhere in the file.
+    internal List<(int Output, int Input, int Count)> LiteralRuns { get; } = [];
     public List<WmlMacroExpansionProvenance> Expansions { get; } = new();
     public List<WmlMacroExpansionIssue> Issues { get; } = new();
 
@@ -140,7 +144,8 @@ public sealed class WmlMacroExpansionResult
 /// </summary>
 public sealed record WmlMacroExpansionOptions(
     int MaxExpansionDepth = 16,
-    int MaxExpandedLines = 8192);
+    int MaxExpandedLines = 8192,
+    bool CaptureLiteralSourceLines = false);
 
 public sealed record WmlMacroInvocationExpansion(
     int SourceLineIndex,
@@ -195,7 +200,8 @@ public sealed partial class WmlMacroExpansionService : IWmlMacroExpansionService
             throw new ArgumentOutOfRangeException(nameof(options), "Expanded line limit must be positive.");
 
         var newLine = sourceText.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
-        var result = new WmlMacroExpansionResult { ExpandedText = sourceText };
+        var result = new WmlMacroExpansionResult { ExpandedText = sourceText,
+            InputText = options.CaptureLiteralSourceLines ? sourceText : null };
         var localByName = (localDefinitions ?? Array.Empty<WmlMacroExpansionDefinition>())
             .GroupBy(x => x.Name, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(x => x.Key, x => (IReadOnlyList<WmlMacroExpansionDefinition>)x.ToArray(),
@@ -310,6 +316,15 @@ public sealed partial class WmlMacroExpansionService : IWmlMacroExpansionService
         int? rootLineIndex)
     {
         var output = new List<string>();
+        var physicalOutput = 0;
+        var literalStart = 0;
+        var literalCount = 0;
+        void RecordLiteralRun()
+        {
+            if (literalCount == 0) return;
+            state.Result.LiteralRuns.Add((physicalOutput - literalCount, literalStart, literalCount));
+            literalCount = 0;
+        }
         for (var lineIndex = 0; lineIndex < lines.Count; lineIndex++)
         {
             if (output.Count >= state.Options.MaxExpandedLines)
@@ -327,10 +342,16 @@ public sealed partial class WmlMacroExpansionService : IWmlMacroExpansionService
                     out var invocation,
                     out var consumedLineCount))
             {
+                if (state.Options.CaptureLiteralSourceLines)
+                {
+                    if (literalCount++ == 0) literalStart = lineIndex;
+                    physicalOutput++;
+                }
                 output.Add(lines[lineIndex]);
                 continue;
             }
 
+            RecordLiteralRun();
             var invocationLineIndex = rootLineIndex ?? lineIndex;
             var expandedInvocation = ExpandInvocation(
                 sourceInvocation,
@@ -340,9 +361,12 @@ public sealed partial class WmlMacroExpansionService : IWmlMacroExpansionService
                 parentExpansionId,
                 invocationLineIndex);
             output.AddRange(expandedInvocation);
+            if (state.Options.CaptureLiteralSourceLines)
+                foreach (var value in expandedInvocation) physicalOutput += 1 + value.AsSpan().Count('\n');
             lineIndex += consumedLineCount - 1;
         }
 
+        RecordLiteralRun();
         return output;
     }
 

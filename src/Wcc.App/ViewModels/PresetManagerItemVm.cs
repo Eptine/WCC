@@ -5,7 +5,8 @@ namespace Wcc.App.ViewModels;
 public enum ReusableDefinitionSourceKind
 {
     Macro,
-    Registry
+    Registry,
+    Inline
 }
 
 public sealed class PresetManagerItemVm : ViewModelBase
@@ -39,6 +40,7 @@ public sealed class PresetManagerItemVm : ViewModelBase
     {
         ReusableDefinitionSourceKind.Macro => "Macro",
         ReusableDefinitionSourceKind.Registry => "Registry ID",
+        ReusableDefinitionSourceKind.Inline => "Inline",
         _ => string.Empty
     };
     public bool HasSourceKindLabel => DefinitionSourceKind is not null;

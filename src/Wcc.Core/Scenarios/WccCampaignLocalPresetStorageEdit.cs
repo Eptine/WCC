@@ -14,6 +14,7 @@ public sealed class WccCampaignLocalPresetStorageSnapshot
     { Main = main; StorageSource = storage; MainEntries = Array.AsReadOnly(moved.ToArray());
         StoredEntries = Array.AsReadOnly(stored.ToArray()); Entries = Array.AsReadOnly(MainEntries.Concat(StoredEntries).ToArray());
         CanStore = canStore; Diagnostic = diagnostic; }
+    public CampaignExternalItemSources? ExternalItems { get; internal init; }
     public WmlStaticSource Source => Main.Source;
     public WmlStaticSource? StorageSource { get; }
     public string StorageRelativePath => WccCampaignLocalPresetStoragePlanner.SharedStorageRelativePath;
@@ -113,13 +114,13 @@ public static partial class WccCampaignLocalPresetStoragePlanner
         }).ToArray();
     }
 
-    internal static IReadOnlyList<WccCampaignLocalPresetEntry> ReadStorage(WmlStaticSource source, WmlCampaignEvaluationPlan? plan)
+    internal static IReadOnlyList<WccCampaignLocalPresetEntry> ReadStorage(WmlStaticSource source, WmlCampaignEvaluationPlan? plan, CampaignExternalItemSources? external = null)
     {
         if (!source.IsAuthored || source.Text.Length > 8 * 1024 * 1024
             || source.Text.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n').FirstOrDefault(line => !string.IsNullOrWhiteSpace(line)) != StorageHeader)
             throw new InvalidOperationException("The existing utility is not an exact managed preset storage file; preserve it and use RAW.");
         _ = ReadStorageEnvelope(source, plan is null ? null : ExpectedStorageGuard(source, Path.GetDirectoryName(plan.CampaignMainSourcePath)!));
-        var definitions = WccCampaignLocalPresetCatalog.ReadDefinitions(source, plan);
+        var definitions = WccCampaignLocalPresetCatalog.ReadDefinitions(source, plan, null, external);
         ValidateStorageCoverage(source, definitions);
         return definitions;
     }

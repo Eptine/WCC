@@ -3,14 +3,22 @@ using System.Collections.ObjectModel;
 namespace Wcc.Core.Scenarios;
 
 public enum WccScenarioEventTrigger { Unselected = -1, Start, Prestart, Victory, Turn, Die, MoveTo }
-public enum WccScenarioEventActionKind { Message, MoveUnit, EndLevel, Wait, ScrollCamera, AdjustGold, SpawnUnit }
+public enum WccScenarioEventActionKind { Message, MoveUnit, EndLevel, Wait, ScrollCamera, AdjustGold, SpawnUnit, Condition, CreateItem, RemoveItem, GiveObject, DisableEvent, ApplyEffects, DialogueChoice, HarmUnit, KillUnit, AttackUnit }
 public enum WccScenarioEventResult { Victory, Defeat }
 
 /// <summary>One supported literal action. Key retains its captured source identity through local edits.</summary>
 public sealed record WccScenarioEventAction(WccScenarioEventActionKind Kind)
 {
     public Guid Key { get; init; } = Guid.NewGuid();
+    public string? TargetEventId { get; init; }
+    public string? ConditionWml { get; init; }
+    public string? ChoiceWml { get; init; }
+    public string? ObjectWml { get; init; }
+    public string? ModifyUnitWml { get; init; }
     public string? Speaker { get; init; }
+    public string? SpeakerType { get; init; }
+    public string? RandomSpeakerType { get; init; }
+    public WccEventCombat? Combat { get; init; }
     public string? Text { get; init; }
     public string? Caption { get; init; }
     public bool TranslateText { get; init; } = true;
@@ -23,6 +31,7 @@ public sealed record WccScenarioEventAction(WccScenarioEventActionKind Kind)
     public int? Side { get; init; }
     public int? Amount { get; init; }
     public WccScenarioUnitInstanceSpec? Unit { get; init; }
+    public WccEventMapItem? Item { get; init; }
 }
 
 /// <summary>Explicit semantic membership in the ordered action chain; no canvas geometry or write authority.</summary>
@@ -76,7 +85,7 @@ public sealed class WccScenarioEventGraphSeed
         WccDialogueLiteralNode? filter, string indent, string newline,
         IEnumerable<WccDialogueDifficultySource>? difficultySources = null)
     {
-        OriginalText = originalText;
+        EditableText = originalText;
         Graph = graph;
         Root = root;
         MessageSources = new ReadOnlyDictionary<Guid, WccDialogueLiteralNode>(new Dictionary<Guid, WccDialogueLiteralNode>(messages));
@@ -86,7 +95,15 @@ public sealed class WccScenarioEventGraphSeed
         Newline = newline;
     }
 
-    public string OriginalText { get; }
+    internal string EditableText { get; }
+    internal string? LocalExitSource { get; set; }
+    internal IReadOnlyList<(int Start, int Length, int NewLength)> ScopeEdits { get; set; } = [];
+    internal int PhysicalOffset(int offset, bool exclusiveEnd = false) => offset + ScopeEdits
+        .Where(e => e.Length == 0 ? e.Start < offset || !exclusiveEnd && e.Start == offset : e.Start + e.Length <= offset)
+        .Sum(e => e.NewLength - e.Length);
+    public string OriginalText => LocalExitSource ?? EditableText;
+    public string? GetCapturedActionText(Guid key) => MessageSources.TryGetValue(key, out var location)
+        ? EditableText[location.Start..location.End].Trim() : null;
     public WccScenarioEventGraph Graph { get; }
     public bool AuthorizesPersistence => false;
     internal WccDialogueLiteralNode Root { get; }

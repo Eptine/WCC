@@ -27,11 +27,13 @@ public sealed class WccEventEditDraft
     internal ScenarioEventProjectionEntry? Entry { get; }
     internal string? Identity { get; }
     internal WmlStaticSourceRange? Target { get; }
+    internal ScenarioMapItemSource? PendingItemEvent { get; init; }
     internal IReadOnlyList<WmlMacroExpansionDefinition> Definitions { get; }
     internal Func<string?>? AdditionalCurrencyCheck { get; private init; }
+    internal Func<ScenarioEventProjectionEntry?>? TableSelection { get; set; }
     internal WccEventEditDraft WithAdditionalCurrencyCheck(Func<string?> check) =>
         new(Editor, Binding, Version, Context, Preview, Entry, Identity, Target, Text, IsMacroGroup, Definitions,
-            CanEdit || CanRemove) { AdditionalCurrencyCheck = check };
+            CanEdit || CanRemove) { AdditionalCurrencyCheck = check, TableSelection = TableSelection, PendingItemEvent = PendingItemEvent };
     public string Text { get; }
     public bool IsMacroGroup { get; }
     public bool CanEdit { get; }
@@ -70,7 +72,8 @@ public sealed class WccEventDraftContribution
 
 public partial class ScenarioWindowViewModel
 {
-    private sealed record EventRowSource(string? Identity, WmlStaticSourceRange? Target, bool IsMacro);
+    private sealed record EventRowSource(string? Identity, WmlStaticSourceRange? Target, bool IsMacro,
+        ScenarioMapItemSource? PendingItemEvent = null);
     private WccMusicScheduleSourceBinding? _eventSourceBinding;
     private WccMusicScheduleSourceBinding? _eventInspectionBinding;
     private IReadOnlyList<WccScenarioEventDraft> _eventDrafts = Array.Empty<WccScenarioEventDraft>();
@@ -113,6 +116,8 @@ public partial class ScenarioWindowViewModel
     private ScenarioMapPreviewVm? _eventOverlayPreview;
     private ScenarioEventProjection? _eventOverlayBaseline;
     private ScenarioSpatialProjection? _eventOverlaySpatialBaseline;
+    private (ScenarioSpatialProjection Spatial, ScenarioEventProjection Events, IReadOnlyDictionary<string,string> Links)? _eventItemBaseline;
+    private ScenarioMapPreviewVm? _mirroredItemMap;
     private readonly Dictionary<ScenarioEventProjectionEntry, EventRowSource> _eventRowSources = new();
     private string? _eventInventoryRaw;
     private IReadOnlyList<ScenarioContentSourceEntry> _eventInventory = [];
@@ -165,7 +170,9 @@ public partial class ScenarioWindowViewModel
             _eventOverlayPreview = null;
             _eventOverlayBaseline = null;
             _eventOverlaySpatialBaseline = null;
-            if (HasWccEventDrafts) RefreshWccEventDraftPreview();
+            _eventItemBaseline = null;
+            _mirroredItemMap = null;
+            if (HasMapOrEventDrafts) RefreshWccEventDraftPreview();
             BindAuthoredEventMapSelection();
         }
     }
@@ -266,14 +273,17 @@ public partial class ScenarioWindowViewModel
     public WccEventEditDraft? BeginWccEventDraft(ScenarioEventProjectionEntry entry) =>
         BeginWccEventDraft(entry, captureHelpers: true);
 
-    internal WccEventEditDraft? BeginWccEventDraft(ScenarioEventProjectionEntry entry, bool captureHelpers)
+    internal WccEventEditDraft? BeginWccEventDraft(ScenarioEventProjectionEntry entry, bool captureHelpers,
+        Func<ScenarioEventProjectionEntry?>? tableSelection = null)
     {
         lock (_wccInitialFieldRefreshGate)
         {
             InitializeWccEventDrafts();
             if (!CanInspectWccEventSource || EventWorkspacePreview is not { } preview ||
                 !preview.EventProjection.Events.Any(row => ReferenceEquals(row, entry)) || entry.IsAmendment) return null;
-            return ReadEventDraft(entry, preview, EventInspectionBinding(), CanStageWccEvents, captureHelpers);
+            var draft = ReadEventDraft(entry, preview, EventInspectionBinding(), CanStageWccEvents, captureHelpers);
+            if (draft is not null) draft.TableSelection = tableSelection;
+            return draft;
         }
     }
 
@@ -310,9 +320,10 @@ public partial class ScenarioWindowViewModel
         var pending = row.Identity is { } identity
             ? _eventDrafts.SingleOrDefault(draft => draft.Identity == identity) : null;
         // Keep the exact physical fragment including its original line endings.
-        var text = pending?.Recipe.EventText ?? row.Target?.Text ?? entry.EffectiveRawWml;
+        var text = pending?.Recipe.EventText ?? row.PendingItemEvent?.Text ?? row.Target?.Text ?? entry.EffectiveRawWml;
         return new(this, binding, _eventDraftVersion, _evaluationContext.SemanticKey, preview, entry,
-            row.Identity, row.Target, text, row.IsMacro, captureHelpers ? EventInspectionDefinitions(text) : [], canStage);
+            row.Identity, row.Target, text, row.IsMacro, captureHelpers ? EventInspectionDefinitions(text) : [], canStage)
+            { PendingItemEvent = row.PendingItemEvent };
     }
 
     private EventRowSource? FindCapturedEventRowSource(ScenarioEventProjectionEntry entry,
@@ -387,6 +398,7 @@ public partial class ScenarioWindowViewModel
         {
             if (EventTokenProblem(draft) is { } problem) return problem;
             if (!draft.CanEdit) return "This projected event has no editable local source fragment. Inspect its source through global RAW.";
+            if (draft.PendingItemEvent is not null) return WmlSingleBlockValidator.Validate(text, "event").Problem;
             var recipe = EventRecipe(draft, text);
             return WccScenarioEventSourcePlanner.Plan(((WccMusicScheduleSourceBinding)draft.Binding).Range, recipe).Diagnostic;
         }
@@ -398,7 +410,7 @@ public partial class ScenarioWindowViewModel
             draft.Version != _eventDraftVersion || draft.Context != _evaluationContext.SemanticKey ||
             !ReferenceEquals(draft.Preview, EventWorkspacePreview) || draft.Entry is { } entry &&
                 (!EventWorkspacePreview!.EventProjection.Events.Any(row => ReferenceEquals(row, entry)) ||
-                 !ReferenceEquals(EventWorkspacePreview.SelectedEvent, entry)))
+                 !ReferenceEquals(draft.TableSelection is { } selected ? selected() : EventWorkspacePreview.SelectedEvent, entry)))
             return "The event, selected context or draft changed. Reopen the event editor.";
         if (draft.AdditionalCurrencyCheck?.Invoke() is { } additional) return additional;
         if (!CanStageWccEvents) return "The event source is no longer writable or current. Existing drafts are retained.";
@@ -436,6 +448,7 @@ public partial class ScenarioWindowViewModel
                 return false;
             }
             if (draft.Entry is not null && text == draft.Text) return true;
+            if (draft.PendingItemEvent is { } pending) return ChangePendingMapEvent(pending, text);
             var binding = (WccMusicScheduleSourceBinding)draft.Binding;
             var recipe = EventRecipe(draft, text, raw: graphSeed is null) with { GraphSeed = graphSeed, PreviousGraphSeed = previousGraphSeed };
             if (!recipe.IsRawText && EventTokenDefinitionProblem(draft, text) is { } helperProblem)
@@ -458,6 +471,7 @@ public partial class ScenarioWindowViewModel
         {
             if (EventTokenProblem(draft) is { } problem) { Status = problem; return false; }
             if (!draft.CanRemove) { Status = "Select an existing event to remove."; return false; }
+            if (draft.PendingItemEvent is { } pending) return ChangePendingMapEvent(pending, null);
             if (EventTokenDefinitionProblem(draft) is { } helperProblem)
             { Status = helperProblem; return false; }
             var binding = (WccMusicScheduleSourceBinding)draft.Binding;
@@ -501,10 +515,11 @@ public partial class ScenarioWindowViewModel
         if (!IsOpeningTokenCurrent()) return false;
         _eventSourceBinding = next.Count == 0 ? null : binding;
         _eventDrafts = next.AsReadOnly();
+        if (next.Count == 0 && _mapItemEdits?.Edits.Patches.Count == 0) _mapItemEdits = null;
         _eventDraftDefinitions = definitions;
         _eventDraftVersion++;
         var version = _eventDraftVersion;
-        RefreshWccEventDraftPreview(preferred);
+        RefreshWccEventDraftPreview(token.TableSelection is null ? preferred : null);
         Status = HasWccEventDrafts ? "Event changes staged. Save checks all pending changes together." : "Event matches the saved source.";
         RaiseEventDraftsChanged();
         return version == _eventDraftVersion && EventBindingProblem(binding) is null;
@@ -540,7 +555,10 @@ public partial class ScenarioWindowViewModel
             { patches = []; problem = plan.Diagnostic ?? "The event source patch is unavailable."; return false; }
             planned.Add((plan.Patch.Start, plan.Patch.Length, plan.Patch.ReplacementText, draft.Identity));
         }
-        planned = planned.OrderBy(patch => patch.Start).ToList();
+        if (_mapItemEdits is { } items)
+            planned.AddRange(items.Edits.Patches.Select(p =>
+                (binding.Range.StartOffset + p.Start, p.Length, p.ReplacementText, MapPatchIdentity)));
+        planned = planned.OrderBy(patch => patch.Start).ThenBy(patch => patch.Length).ToList();
         for (var index = 1; index < planned.Count; index++)
             if (planned[index].Start < planned[index - 1].Start + planned[index - 1].Length)
             { patches = []; problem = "Event source changes overlap. Revert one of the pending event changes."; return false; }
@@ -552,21 +570,29 @@ public partial class ScenarioWindowViewModel
     private void RefreshWccEventDraftPreview(string? preferredIdentity = null)
     {
         if (_publishingEventDrafts || EventWorkspacePreview is not { } preview) return;
-        if (!HasWccEventDrafts)
+        if (!HasMapOrEventDrafts)
         {
             if (ReferenceEquals(preview, _eventOverlayPreview) && _eventOverlayBaseline is { } savedEvents &&
                 _eventOverlaySpatialBaseline is { } savedSpatial)
             {
                 _publishingEventDrafts = true;
-                try { preview.ReplaceEventPreview(savedSpatial, savedEvents); }
+                try
+                {
+                    preview.ReplaceEventPreview(savedSpatial, savedEvents);
+                    if (_eventItemBaseline is { } items) preview.ReplaceCapturedItemPreview(items.Spatial, items.Events, items.Links);
+                    if (_eventItemBaseline is { } savedItems && _mirroredItemMap is { } visible && ReferenceEquals(visible, MapPreview))
+                        visible.ReplaceCapturedItemPreview(savedItems.Spatial, savedItems.Events, savedItems.Links);
+                }
                 finally { _publishingEventDrafts = false; }
             }
             _eventOverlayPreview = null; _eventOverlayBaseline = null; _eventOverlaySpatialBaseline = null;
+            _eventItemBaseline = null;
+            _mirroredItemMap = null;
             _eventRowSources.Clear(); return;
         }
-        if (_eventSourceBinding is not { } binding || EventBindingProblem(binding) is not null ||
+        if ((_eventSourceBinding ?? _mapItemEdits?.Binding) is not { } binding || EventBindingProblem(binding) is not null ||
             !TryBuildEventDraftSource(binding, out var candidate, out var patches, out _)) return;
-        if (RefreshCapturedEventDraftSources(preview, binding)) return;
+        if (!HasMapItemEdits && RefreshCapturedEventDraftSources(preview, binding)) return;
         var version = _eventDraftVersion;
         var context = _evaluationContext.SemanticKey;
         var document = ScenarioImporter.ImportAllFromText(candidate).SingleOrDefault(doc =>
@@ -575,7 +601,7 @@ public partial class ScenarioWindowViewModel
         var raw = candidate.Substring(document.BlockSpan.StartIndex, document.BlockSpan.EndIndexExclusive - document.BlockSpan.StartIndex);
         var previewDefinitions = GetWccMusicScheduleDefinitions(EventDefinitionNames(_eventDrafts));
         var effective = _effectiveDocumentProjector.Project(raw, _evaluationContext, previewDefinitions,
-            _macroDefinitionResolver, new WmlMacroExpansionOptions());
+            _macroDefinitionResolver, new WmlMacroExpansionOptions(CaptureLiteralSourceLines: true));
         var events = SeparateInitialMusicEvents(_eventProjectionBuilder.Build(document, effective));
         var spatial = _spatialProjectionBuilder.Build(document, effective);
         var mapped = new Dictionary<ScenarioEventProjectionEntry, EventRowSource>();
@@ -592,6 +618,7 @@ public partial class ScenarioWindowViewModel
                 var proposedStart = patch.Start + delta;
                 if (start >= proposedStart && end <= proposedStart + patch.Text.Length && patch.Text.Length != 0)
                 {
+                    if (patch.Identity == MapPatchIdentity) return null;
                     mappedDraftIdentity = patch.Identity;
                     return _eventDrafts.Single(item => item.Identity == patch.Identity).Recipe.Target;
                 }
@@ -625,6 +652,14 @@ public partial class ScenarioWindowViewModel
                 {
                     if (start >= patch.Start + delta && start < patch.Start + delta + patch.Text.Length)
                     {
+                        if (patch.Identity == MapPatchIdentity)
+                        {
+                            if (entry.PlacementSource is { } pending &&
+                                binding.Range.StartOffset + pending.ScenarioOffset >= patch.Start + delta &&
+                                binding.Range.StartOffset + pending.ScenarioOffset + pending.Text.Length <= patch.Start + delta + patch.Text.Length)
+                                row = new(null, null, false, pending);
+                            break;
+                        }
                         var draft = _eventDrafts.Single(item => item.Identity == patch.Identity);
                         row = new(draft.Identity, draft.Recipe.Target, false); break;
                     }
@@ -635,22 +670,57 @@ public partial class ScenarioWindowViewModel
         }
         if (version != _eventDraftVersion || context != _evaluationContext.SemanticKey ||
             !ReferenceEquals(preview, EventWorkspacePreview) || EventBindingProblem(binding) is not null) return;
+        // Projected event IDs are line numbers. An edit above another table's
+        // selection may move its line while preserving the original source owner.
+        var selectionId = preferredIdentity is not null
+            ? mapped.FirstOrDefault(pair => pair.Value.Identity == preferredIdentity).Key?.Id
+            : null;
+        if (preferredIdentity is null && preview.SelectedEvent is { } selected &&
+            FindEventRowSource(selected, preview, binding) is { } owner)
+        {
+            var matches = mapped.Where(pair => owner.Target is { } target
+                ? pair.Value.Target == target : owner.Identity is not null && pair.Value.Identity == owner.Identity)
+                .Take(2).ToArray();
+            selectionId = matches is [var match] ? match.Key.Id : "";
+        }
         if (!ReferenceEquals(preview, _eventOverlayPreview))
         {
             _eventOverlayPreview = preview; _eventOverlayBaseline = preview.EventProjection;
             _eventOverlaySpatialBaseline = preview.SpatialProjection;
+            var display = MapPreview ?? preview;
+            _eventItemBaseline = (display.DisplayedItemSpatial, display.DisplayedItemEvents, display.DisplayedItemLinks);
         }
+        var sourceChange = new ScenarioMapItemSourceChange(binding.Range.Text,
+            patches.Select(patch => new WccScenarioFieldSourcePatch(
+                patch.Start - binding.Range.StartOffset, patch.Length, patch.Text)).ToArray());
         var combinedSpatial = new ScenarioSpatialProjection
         {
             Entries = _eventOverlaySpatialBaseline!.Entries.Where(entry => entry.OwningEventId is null)
+                .Select(sourceChange.RebasePlacement).OfType<ScenarioSpatialEntry>()
                 .Concat(spatial.Entries.Where(entry => entry.OwningEventId is not null)).ToArray(),
             Diagnostics = spatial.Diagnostics, MacroExpansion = spatial.MacroExpansion
         };
         _eventRowSources.Clear();
         foreach (var pair in mapped) _eventRowSources.Add(pair.Key, pair.Value);
         _publishingEventDrafts = true;
-        try { preview.ReplaceEventPreview(combinedSpatial, events,
-            mapped.FirstOrDefault(pair => pair.Value.Identity == preferredIdentity && preferredIdentity is not null).Key?.Id); }
+        try
+        {
+            if (HasMapItemEdits)
+                combinedSpatial = new() {
+                    Entries = combinedSpatial.Entries.Where(e => e.Kind != ScenarioSpatialKind.Item && e.TagName != "remove_item")
+                        .Concat(spatial.Entries.Where(e => e.Kind == ScenarioSpatialKind.Item || e.TagName == "remove_item")).ToArray(),
+                    Diagnostics = spatial.Diagnostics, MacroExpansion = spatial.MacroExpansion
+                };
+            preview.ReplaceEventPreview(combinedSpatial, events, selectionId);
+            if (!PublishPendingItemScene(preview) && _eventItemBaseline is { } original)
+                RetainCapturedMapPresets(preview, sourceChange, original.Spatial, original.Events);
+            if (MapPreview is { } visible && !ReferenceEquals(visible, preview))
+            {
+                _mirroredItemMap = visible;
+                visible.ReplaceCapturedItemPreview(preview.DisplayedItemSpatial, preview.DisplayedItemEvents,
+                    ItemEventLinks(visible, preview.DisplayedItemEvents));
+            }
+        }
         finally { _publishingEventDrafts = false; }
         if (version != _eventDraftVersion || context != _evaluationContext.SemanticKey ||
             !ReferenceEquals(preview, EventWorkspacePreview) || EventBindingProblem(binding) is not null) _eventRowSources.Clear();
@@ -668,6 +738,7 @@ public partial class ScenarioWindowViewModel
         _eventOverlayPreview = preview;
         _eventOverlayBaseline = preview.EventProjection;
         _eventOverlaySpatialBaseline = preview.SpatialProjection;
+        _eventItemBaseline ??= (preview.DisplayedItemSpatial, preview.DisplayedItemEvents, preview.DisplayedItemLinks);
         _eventRowSources.Clear();
         foreach (var entry in captured.Events.Events)
         {
@@ -743,7 +814,11 @@ public partial class ScenarioWindowViewModel
         {
             if (IsWccInlineSaveBusy || !_eventDrafts.Any(draft => draft.Identity == identity)) return;
             _eventDrafts = Array.AsReadOnly(_eventDrafts.Where(draft => draft.Identity != identity).ToArray());
-            if (!HasWccEventDrafts) _eventSourceBinding = null;
+            if (!HasWccEventDrafts)
+            {
+                _eventSourceBinding = null;
+                if (_mapItemEdits?.Edits.Patches.Count == 0) _mapItemEdits = null;
+            }
             var needed = EventDraftMacroNames(_eventDrafts.Where(draft => !draft.Recipe.IsRawText)).ToHashSet(StringComparer.Ordinal);
             var queue = new Queue<string>(needed);
             while (queue.TryDequeue(out var name))
@@ -760,6 +835,7 @@ public partial class ScenarioWindowViewModel
         lock (_wccInitialFieldRefreshGate)
         {
             if (IsWccInlineSaveBusy) return;
+            if (_mapItemEdits?.Edits.Patches.Count == 0) _mapItemEdits = null;
             ClearWccEventDrafts(); RefreshWccEventDraftPreview(); RaiseEventDraftsChanged();
         }
     }
@@ -777,6 +853,7 @@ public partial class ScenarioWindowViewModel
     {
         CollectedSaveAuthorityChanging?.Invoke();
         OnPropertyChanged(nameof(HasWccEventDrafts)); OnPropertyChanged(nameof(WccEventDrafts));
+        OnPropertyChanged(nameof(CanAuthorMapItems));
         OnPropertyChanged(nameof(CanEditDocument)); OnPropertyChanged(nameof(CanEditWccScenarioContent));
         RaiseEventEditingStateChanged(); WccEventDraftsChanged?.Invoke(this, EventArgs.Empty);
     }

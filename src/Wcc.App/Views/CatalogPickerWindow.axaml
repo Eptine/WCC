@@ -22,7 +22,7 @@
     </Style>
   </Window.Styles>
 
-  <DockPanel Margin="10">
+  <DockPanel Name="CatalogBody" Margin="10">
     <StackPanel DockPanel.Dock="Top" Spacing="8">
       <TextBlock Text="{Binding TitleText}" FontSize="21" FontWeight="SemiBold"/>
       <TextBlock Text="{Binding DescriptionText}"
@@ -32,12 +32,16 @@
     </StackPanel>
 
     <StackPanel DockPanel.Dock="Bottom" Spacing="6">
+      <TextBlock Name="UploadProblem" IsVisible="False" TextWrapping="Wrap" Foreground="#E9BA85"/>
       <TextBlock Text="{Binding SelectionProblem}" IsVisible="{Binding HasSelectionProblem}"
                  TextWrapping="Wrap" Foreground="#E9BA85"/>
       <StackPanel Orientation="Horizontal"
                 HorizontalAlignment="Right"
                 Spacing="8"
                 Margin="0,10,0,0">
+      <Button Name="UploadCustomImage" IsVisible="False" Content="Upload custom image…"
+              ToolTip.Tip="Copy a local image into this package and use it. The imported file stays available if you cancel the event edit."
+              Click="UploadCustomImageClicked"/>
       <Button Content="Clear" IsEnabled="{Binding !IsCheckingSelection}" icons:WccButtonIcon.Action="Remove" icons:WccButtonIcon.ShowLabel="True" ToolTip.Tip="Clear the current picker selection" Click="ClearClicked"/>
       <Button Content="Cancel" icons:WccButtonIcon.Action="Close" icons:WccButtonIcon.ShowLabel="True" Click="CancelClicked"/>
       <Button x:Name="CatalogUseSelectionButton" Content="Use Selection" IsEnabled="{Binding !IsCheckingSelection}" icons:WccButtonIcon.Action="Accept" icons:WccButtonIcon.ShowLabel="True" Classes="primary" Click="UseSelectionClicked"/>
@@ -50,7 +54,9 @@
         <DataTemplate DataType="wccvm:CatalogPickerOptionVm">
           <StackPanel>
             <TextBlock Text="{Binding RaceHeading}" IsVisible="{Binding ShowsRaceHeading}" Foreground="#D9BF85" FontWeight="SemiBold" Margin="0,8,0,5"/>
-          <Grid ColumnDefinitions="56,Auto,*,Auto,Auto"
+          <CheckBox FlowDirection="RightToLeft" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
+                    IsChecked="{Binding IsChecked, Mode=TwoWay}" AutomationProperties.Name="{Binding DisplayName}">
+          <Grid FlowDirection="LeftToRight" ColumnDefinitions="56,Auto,*,Auto"
                 ColumnSpacing="10"
                 Margin="0,2,0,2">
             <Border Grid.Column="0"
@@ -87,10 +93,8 @@
               <TextBlock Text="{Binding ResourceSourceLabel}" FontSize="11" MaxWidth="110" TextWrapping="Wrap"/>
             </Border>
 
-            <CheckBox Grid.Column="4"
-                      VerticalAlignment="Center"
-                      IsChecked="{Binding IsChecked}"/>
           </Grid>
+          </CheckBox>
           </StackPanel>
         </DataTemplate>
       </ListBox.ItemTemplate>

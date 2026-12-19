@@ -77,7 +77,7 @@
                   icons:WccButtonIcon.Action="{Binding SelectedEntry.CanEdit, Converter={x:Static icons:WccEditorIconConverters.CodeAction}}" icons:WccButtonIcon.ShowLabel="True"
                   Click="ViewOrEditClicked"
                   IsEnabled="{Binding CanViewOrEditSelected}"/>
-          <Button x:Name="PresetSourceButton" Content="Preset WML" IsVisible="{Binding IsAmlaManager}"
+          <Button x:Name="PresetSourceButton" Content="Preset WML" IsVisible="{Binding HasPresetSource}"
                   IsEnabled="{Binding CanViewOrEditSelected}" icons:WccButtonIcon.Action="EditCode"
                   ToolTip.Tip="Open the entire macro definition in WML" Click="ViewOrEditClicked"/>
           <Button Content="Delete Selected"

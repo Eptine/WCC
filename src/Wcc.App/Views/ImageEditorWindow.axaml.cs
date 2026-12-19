@@ -212,7 +212,7 @@ public partial class ImageEditorWindow : Window
         var cancel = new Button { Content = "Back to editor" }; var apply = new Button { Content = _model.IsStandalone ? "Copy expression" : "Use expression" };
         WccButtonIcon.SetAction(cancel, WccActionIcon.Close); WccButtonIcon.SetShowLabel(cancel, true);
         WccButtonIcon.SetAction(apply, WccActionIcon.Accept); WccButtonIcon.SetShowLabel(apply, true);
-        var save = new Button { Content = WorkspaceImage("Save_Image.png"), Padding = new Thickness(5) };
+        var save = new Button { Content = WorkspaceImage("saveImage.png"), Padding = new Thickness(5) };
         ToolTip.SetTip(save, "Save Wesnoth rendered PNG"); Avalonia.Automation.AutomationProperties.SetName(save, "Save Wesnoth rendered PNG");
         apply.IsEnabled = _model.IsComparisonCurrent(comparison) && !_model.HasTemporaryResources;
         save.IsEnabled = _model.IsComparisonCurrent(comparison);

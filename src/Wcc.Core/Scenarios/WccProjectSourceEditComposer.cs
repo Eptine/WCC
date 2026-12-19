@@ -10,6 +10,7 @@ internal sealed record WccProjectAuthorizedRegion(WmlStaticSourceRange Before,
     WmlStaticSourceRange After, string Kind, WccScenarioSideFlagPresetEdit? SideFlag = null,
     WccScenarioEventSourceEdit? EventEdit = null)
 {
+    public bool IsMapItemEdit { get; init; }
     public WccScenarioSideTopologyEdit? SideTopology { get; init; }
     public WccScenarioLeaderAdditionEdit? LeaderAddition { get; init; }
     public WccScenarioStoryEdit? StoryEdit { get; init; }
@@ -96,7 +97,7 @@ internal static class WccProjectSourceEditComposer
 {
     private readonly record struct Part(WccScenarioFieldSourcePatch Patch, string? Kind = null,
         WccScenarioSideFlagPresetEdit? SideFlag = null, WccScenarioEventSourceEdit? EventEdit = null,
-        WccScenarioLeaderAdditionEdit? Leaders = null, WccScenarioUnitInstanceEdit? Unit = null);
+        WccScenarioLeaderAdditionEdit? Leaders = null, WccScenarioUnitInstanceEdit? Unit = null, bool IsMapItemEdit = false);
 
     internal static WccScenarioInitialSettingsComposeResult ComposeInitialSettings(WccScenarioInitialSettingsEdit settings)
     {
@@ -261,7 +262,7 @@ internal static class WccProjectSourceEditComposer
         {
             RequireRange(raw.Range, source);
             if (raw.ReplacementText is null) throw new InvalidOperationException("A RAW replacement is missing.");
-            parts.Add(new(new(raw.Range.StartOffset, raw.Range.Length, raw.ReplacementText), "RAW"));
+            parts.Add(new(new(raw.Range.StartOffset, raw.Range.Length, raw.ReplacementText), "RAW", IsMapItemEdit: raw.IsMapItemEdit));
         }
         parts.RemoveAll(part => source.Text.Substring(part.Patch.Start, part.Patch.Length) == part.Patch.ReplacementText);
         var groups = parts.GroupBy(part => (part.Patch.Start, part.Patch.Length))
@@ -324,6 +325,7 @@ internal static class WccProjectSourceEditComposer
             return new WccProjectAuthorizedRegion(new(source, part.Patch.Start, part.Patch.Length),
                 new(candidate, region.AfterStart, part.Patch.ReplacementText.Length), part.Kind!, part.SideFlag, part.EventEdit)
             {
+                IsMapItemEdit = part.IsMapItemEdit,
                 SideTopology = part.Kind == "SideTopology" ? request.SideTopology : null,
                 StoryEdit = part.Kind == "Story" ? request.StoryEdit : null,
                 LeaderAddition = part.Leaders,

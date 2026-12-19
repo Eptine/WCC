@@ -185,8 +185,16 @@ public sealed partial class UnitPlacementWindowViewModel : ViewModelBase, IDispo
     }
     public Task WaitForGenderChoicesAsync() => _genderLoadingTask;
     internal bool HasCurrentContext => _isCurrent() && (_preset is null || _unitPresetBinding?.ContainsCurrent(_preset) == true);
+    internal long EditVersion => _version;
     public bool CanEdit => !_disposed && HasCurrentContext;
     public bool CanApply => LocalProblem is null;
+    public bool MissingSpawnType => IsEventSpawn && string.IsNullOrWhiteSpace(TypeId);
+    public bool InvalidSpawnSide => IsEventSpawn && EventSideNumber is null;
+    public bool InvalidSpawnX => IsEventSpawn && !Nonnegative(X, true);
+    public bool InvalidSpawnY => IsEventSpawn && !Nonnegative(Y, true);
+    public bool InvalidSpawnHp => IsEventSpawn && Hitpoints.Length > 0 && !Nonnegative(Hitpoints, true);
+    public bool InvalidSpawnXp => IsEventSpawn && Experience.Length > 0 && !Nonnegative(Experience, false);
+    public bool InvalidSpawnMoves => IsEventSpawn && Moves.Length > 0 && !Nonnegative(Moves, false);
     public bool CanChooseSide => CanEdit && SideChoices.Count > 0 && (_selectedSide is null || SideChoices.Count > 1);
     public bool CanChooseScope => CanEdit && ScopeChoices.Count > 0 && (_selectedScope is null || ScopeChoices.Count > 1);
     public bool CanPickType => CanEdit && _unitTypes.Count > 0;
@@ -202,7 +210,17 @@ public sealed partial class UnitPlacementWindowViewModel : ViewModelBase, IDispo
             if (_values.ContainsKey("generate_name")) Set("generate_name", string.IsNullOrEmpty(UnitName) ? "yes" : "no");
         }
     }
-    public string TypeId => Read("type") ?? "";
+    public bool CanEnterTypeId => IsEventSpawn && CanEdit && _unitTypes.Count == 0;
+    public string TypeId
+    {
+        get => Read("type") ?? "";
+        set
+        {
+            if (!CanEnterTypeId || value == TypeId) return;
+            Set("type", value);
+            RefreshGenderChoices();
+        }
+    }
     public string X { get => Read("x") ?? ""; set { if (!_templateMode) Set("x", value); } }
     public string Y { get => Read("y") ?? ""; set { if (!_templateMode) Set("y", value); } }
     public string Hitpoints { get => Read("hitpoints") ?? ""; set => Set("hitpoints", value); }
@@ -266,7 +284,7 @@ public sealed partial class UnitPlacementWindowViewModel : ViewModelBase, IDispo
     }
     public void RefreshAvailability()
     {
-        foreach (var name in new[] { nameof(CanEdit), nameof(CanEditUnitId), nameof(CanApply), nameof(CanChooseSide), nameof(CanChooseEventSide), nameof(CanPickCoordinates), nameof(CanChooseScope), nameof(CanPickType), nameof(CanChooseGender), nameof(CanChooseUnitPreset), nameof(UnitPresetGuidance), nameof(GenderStatus), nameof(Status) }) OnPropertyChanged(name);
+        foreach (var name in new[] { nameof(CanEdit), nameof(CanEditUnitId), nameof(CanApply), nameof(CanChooseSide), nameof(CanChooseEventSide), nameof(CanPickCoordinates), nameof(CanChooseScope), nameof(CanPickType), nameof(CanChooseGender), nameof(CanChooseUnitPreset), nameof(MissingSpawnType), nameof(InvalidSpawnSide), nameof(InvalidSpawnX), nameof(InvalidSpawnY), nameof(InvalidSpawnHp), nameof(InvalidSpawnXp), nameof(InvalidSpawnMoves), nameof(UnitPresetGuidance), nameof(GenderStatus), nameof(Status) }) OnPropertyChanged(name);
     }
     private string? LocalProblem => !CanEdit ? "The scenario or map context changed. Reopen the unit dialog."
         : PresetProblem is { } presetProblem ? presetProblem

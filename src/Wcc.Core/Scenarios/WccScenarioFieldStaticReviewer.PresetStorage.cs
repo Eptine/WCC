@@ -160,7 +160,8 @@ internal static partial class WccScenarioFieldStaticReviewer
             {
                 if (mutation is not null)
                 {
-                    RequireAuthoredPresetCall(oldCalls[index]); RequireAuthoredPresetCall(newCalls[index]);
+                    RequireAuthoredPresetCall(oldCalls[index], entry.Role, previous);
+                    RequireAuthoredPresetCall(newCalls[index], entry.Role, definitions);
                 }
                 if (oldCalls[index].Outcome != WmlStaticInvocationOutcome.Expanded || newCalls[index].Outcome != oldCalls[index].Outcome
                     || oldCalls[index].Definition is not { } oldDefinition || newCalls[index].Definition is not { } newDefinition
@@ -170,18 +171,41 @@ internal static partial class WccScenarioFieldStaticReviewer
             }
         }
 
-        static void RequireAuthoredPresetCall(WmlStaticInvocationTrace call)
+        static void RequireAuthoredPresetCall(WmlStaticInvocationTrace call, WccCampaignLocalPresetRole role,
+            IReadOnlyList<WccCampaignLocalPresetEntry> inventory)
         {
             if (call.InvocationOrigins.Count != 1 || !call.InvocationOrigins[0].Source.IsAuthored)
                 throw new InvalidOperationException("Shared preset edits require one exact authored invocation occurrence. Use RAW for generated or split calls.");
-            var origin = call.InvocationOrigins[0]; var syntax = WmlMacroInvocationSyntaxScanner.Scan(origin.Text).ToArray();
-            if (syntax.Length != 1 || syntax[0].Name != call.Name || syntax[0].Arguments.Count != 0
-                || syntax[0].Span.StartOffset != 0 || syntax[0].Span.Length != origin.Length)
+            var origin = call.InvocationOrigins[0];
+            if (!WmlMacroInvocationSyntaxScanner.TryParseSingle(origin.Text, out var syntax) || syntax!.Name != call.Name ||
+                role != WccCampaignLocalPresetRole.WML && syntax.Arguments.Count != (role == WccCampaignLocalPresetRole.Item ? 2 : 0))
                 throw new InvalidOperationException("A generated preset name has no exact authored invocation footprint. Use RAW for this caller.");
+            if (WmlMacroInvocationSyntaxScanner.Scan(origin.Text).Count > 1)
+            {
+                var parent = call.ExpansionStack.LastOrDefault();
+                if (role != WccCampaignLocalPresetRole.Item || parent is null ||
+                    !inventory.Any(entry => entry.Name == parent.MacroName && SameRange(entry.DefinitionRange, parent.Definition) &&
+                        entry.Payload?.Item?.BaseItem is { } child && SameRange(call.Definition, child.DefinitionRange) &&
+                        IsReferenceInside(call.InvocationOrigins, entry.BodyRange, child)))
+                    throw new InvalidOperationException("Nested operands require a captured base Item reference with forwarded coordinates.");
+            }
+        }
+
+        // A map draft has independently checked source patches. An actual direct Item call
+        // inside that patch can be added or removed in the same Save as its definition.
+        bool IsMapPlacement(WmlStaticInvocationTrace call, WccCampaignLocalPresetEntry entry, bool after)
+        {
+            if (entry.Role != WccCampaignLocalPresetRole.Item || call.Outcome != WmlStaticInvocationOutcome.Expanded ||
+                call.ExpansionStack.Count != 0 || call.InvocationOrigins is not [{ Source.IsAuthored: true } origin] ||
+                !regions.Any(region => region.IsMapItemEdit && InsideProposedScalar(origin, after ? region.After : region.Before)))
+                return false;
+            return WmlMacroInvocationSyntaxScanner.TryParseSingle(origin.Text, out var syntax) && syntax!.Name == entry.Name &&
+                syntax.Arguments.Count == 2 && ScenarioItemSourceIndex.IsPlacement(origin.Source.Text, new(origin.StartOffset, origin.Text));
         }
 
         bool IsTypedOldCall(WmlStaticInvocationTrace call, WccCampaignLocalPresetEntry entry)
         {
+            if (IsComposedCall(call, entry, false) || IsMapPlacement(call, entry, false)) return true;
             if (!ExactAuthoredCall(call, entry)) return false;
             return regions.Any(region => InsideProposedScalar(call.InvocationOrigins[0], region.Before)
                 && (region.UnitInstance?.Entry?.Preset is { } selected && SameSelected(selected, entry)
@@ -193,6 +217,9 @@ internal static partial class WccScenarioFieldStaticReviewer
 
         bool IsTypedNewCall(WmlStaticInvocationTrace call, WccCampaignLocalPresetEntry entry)
         {
+            if (IsComposedCall(call, entry, true)) return true;
+            if (IsMapPlacement(call, entry, true) && call.Definition is { } placed &&
+                SameMappedRange(entry.DefinitionRange, placed, change)) return true;
             if (!ExactAuthoredCall(call, entry) || call.Definition is not { } definition
                 || !SameMappedRange(entry.DefinitionRange, definition, change)) return false;
             return regions.Any(region => InsideProposedScalar(call.InvocationOrigins[0], region.After)
@@ -203,6 +230,34 @@ internal static partial class WccScenarioFieldStaticReviewer
                     .Concat(region.EventEdit?.GraphSeed?.Graph.Actions.Where(action => action.Unit?.Preset is not null).Select(action => action.Unit!.Preset!) ?? [])
                     .Any(selected => SameSelected(selected, entry))))
                 || IsTypedNestedEventUnit(call, entry, true);
+        }
+
+        bool IsComposedCall(WmlStaticInvocationTrace call, WccCampaignLocalPresetEntry target, bool after)
+        {
+            if (call.Outcome != WmlStaticInvocationOutcome.Expanded || call.ExpansionStack.Count == 0) return false;
+            var root = call.ExpansionStack[0];
+            var inventory = after ? definitions : previous;
+            var owner = inventory.FirstOrDefault(entry => entry.Role == WccCampaignLocalPresetRole.Item &&
+                entry.Name == root.MacroName && SameRange(entry.DefinitionRange, root.Definition));
+            if (owner is null || root.InvocationOrigins is not [{ Source.IsAuthored: true } placement] ||
+                !WmlMacroInvocationSyntaxScanner.TryParseSingle(placement.Text, out var syntax) || syntax!.Name != root.MacroName ||
+                syntax.Arguments.Count != 2) return false;
+            bool Changed(WccCampaignLocalPresetEntry entry) => edit.Mutations.Any(row => row.Target.Id == entry.Id) ||
+                after && edit.Presets.Any(row => row.Id == entry.Id);
+            var modified = Changed(owner) || regions.Any(region => region.IsMapItemEdit &&
+                InsideProposedScalar(placement, after ? region.After : region.Before) &&
+                ScenarioItemSourceIndex.IsPlacement(placement.Source.Text, new(placement.StartOffset, placement.Text)));
+            foreach (var frame in call.ExpansionStack.Skip(1))
+            {
+                var next = ItemDependency(owner.Payload!, frame.MacroName);
+                if (next is null || !SameRange(frame.Definition, next.DefinitionRange) ||
+                    !IsReferenceInside(frame.InvocationOrigins, owner.BodyRange, next)) return false;
+                owner = next;
+                modified |= Changed(owner);
+            }
+            var child = ItemDependency(owner.Payload!, call.Name);
+            return modified && child?.Id == target.Id && SameRange(child.DefinitionRange, call.Definition) &&
+                IsReferenceInside(call.InvocationOrigins, owner.BodyRange, child);
         }
 
         bool IsTypedNestedEventUnit(WmlStaticInvocationTrace call, WccCampaignLocalPresetEntry unit, bool after)
@@ -257,9 +312,16 @@ internal static partial class WccScenarioFieldStaticReviewer
             var tag = WccCampaignLocalPresetCatalog.Kind(definition.Role);
             probeText.Append("[wcc_preset_probe]\nprobe_id=").Append(definition.Id.ToString("N")).Append("\n#ifdef ")
                 .Append(definition.Name).Append("\nactive=yes\n");
-            if (definition.Role != WccCampaignLocalPresetRole.Event) probeText.Append('[').Append(tag).Append("]\n");
-            probeText.Append('{').Append(definition.Name).Append("}\n");
-            if (definition.Role != WccCampaignLocalPresetRole.Event) probeText.Append("[/").Append(tag).Append("]\n");
+            // A user-defined macro may require a particular enclosing tag, operands or game state.
+            // Its definition is checked byte-for-byte; probe availability without fabricating a caller.
+            if (definition.Role == WccCampaignLocalPresetRole.WML)
+            {
+                probeText.Append("#else\nactive=no\n#endif\n[/wcc_preset_probe]\n");
+                continue;
+            }
+            if (definition.Role is not (WccCampaignLocalPresetRole.Event or WccCampaignLocalPresetRole.Item)) probeText.Append('[').Append(tag).Append("]\n");
+            probeText.Append('{').Append(definition.Name).Append(definition.Role == WccCampaignLocalPresetRole.Item ? " 11 17}\n" : "}\n");
+            if (definition.Role is not (WccCampaignLocalPresetRole.Event or WccCampaignLocalPresetRole.Item)) probeText.Append("[/").Append(tag).Append("]\n");
             probeText.Append("#else\nactive=no\n#endif\n[/wcc_preset_probe]\n");
         }        var probe = new WmlStaticSource("wcc-preset-storage-activation:" + main.ContentHash + ":" + context.SemanticKey, probeText.ToString(), isAuthored: false);
         var resolver = new PresetActivationResolver(probe, candidateCapture.EntrySource!, candidateCapture.IncludeResolver);
@@ -290,12 +352,28 @@ internal static partial class WccScenarioFieldStaticReviewer
                     throw new InvalidOperationException("A gameplay preset becomes active in the campaign menu.");
                 continue;
             }
-            if (wrapper.GetKnownValue("active") != "yes" || wrapper.DirectChildren.Count != 1 || calls.Length != 1
+            if (definition.Role == WccCampaignLocalPresetRole.WML)
+            {
+                if (wrapper.GetKnownValue("active") != "yes" || calls.Length != 0 || wrapper.DirectChildren.Count != 0)
+                    throw new InvalidOperationException("The WML preset is unavailable in its declared scope.");
+                continue;
+            }
+            if (wrapper.GetKnownValue("active") != "yes" || (definition.Role != WccCampaignLocalPresetRole.Item && wrapper.DirectChildren.Count != 1) || calls.Length != 1
                 || calls[0].Outcome != WmlStaticInvocationOutcome.Expanded || !SameRange(calls[0].Definition, definition.DefinitionRange))
                 throw new InvalidOperationException("A stored preset is not the actual uniquely surviving requested definition.");
             var payload = edit.Mutations.SingleOrDefault(row => row.Target.Id == definition.Id)?.Replacement
                 ?? edit.Presets.SingleOrDefault(preset => preset.Id == definition.Id)?.Payload
                 ?? previous.Single(preset => preset.Id == definition.Id).Payload!;
+            if (payload.Item is { } item)
+            {
+                var rebound = item.BindReferences(definitions.Where(entry => entry.Scope.IsPackage || entry.Scope == definition.Scope).ToArray(), candidateStorage.ExternalItems);
+                if (item.ExternalBase is { } before && (rebound.ExternalBase is not { } after ||
+                    before.Ranges.Count != after.Ranges.Count || before.Ranges.Zip(after.Ranges).Any(pair =>
+                        !SameMappedRange(pair.First, pair.Second, change) || pair.First.Text != pair.Second.Text)))
+                    throw new InvalidOperationException("The selected external item or a helper changed in this save. Reopen its preset.");
+                VerifyItemPresetProbe(rebound, wrapper, definition, context, evaluation.Text);
+                continue;
+            }
             if (payload.Role is WccCampaignLocalPresetRole.Unit or WccCampaignLocalPresetRole.Event)
             {
                 var tag = WccCampaignLocalPresetCatalog.Kind(payload.Role);
@@ -402,7 +480,7 @@ internal static partial class WccScenarioFieldStaticReviewer
         // source closure and requested whole payload were independently proved above.
         foreach (var segment in original.Evaluation.Segments)
         {
-            var producers = selected.Where(row => row.Role is WccCampaignLocalPresetRole.Unit or WccCampaignLocalPresetRole.Event
+            var producers = selected.Where(row => row.Role is WccCampaignLocalPresetRole.Unit or WccCampaignLocalPresetRole.Event or WccCampaignLocalPresetRole.Item or WccCampaignLocalPresetRole.WML
                 && segment.ExpansionStack.Any(frame => frame.MacroName == row.Name && SameRange(frame.Definition, row.Definition))).ToArray();
             if (producers.Length == 0) continue;
             if (segment.Text != segment.Origin.Text || !ExactUnitEventSegment(segment, producers.Select(row => row.Name).ToArray()))
@@ -414,6 +492,49 @@ internal static partial class WccScenarioFieldStaticReviewer
         bool ExactUnitEventSegment(WmlStaticOutputSegment segment, IReadOnlyList<string> producers)
         {
             var frames = segment.ExpansionStack;
+            if (frames.Any(frame => selected.Any(row => row.Role == WccCampaignLocalPresetRole.WML && row.Name == frame.MacroName &&
+                    SameRange(frame.Definition, row.Definition) && frame.InvocationOrigins is [var origin] && origin.Source.IsAuthored &&
+                    WmlMacroInvocationSyntaxScanner.TryParseSingle(origin.Text, out var call) && call!.Name == row.Name))) return true;
+            if (frames.Count > 1 && frames[0].RequiredParameters is ["X", "Y"] &&
+                frames[0].InvocationOrigins is [{ Source.IsAuthored: true } placement] &&
+                WmlMacroInvocationSyntaxScanner.TryParseSingle(placement.Text, out var syntaxRoot) &&
+                syntaxRoot!.Name == frames[0].MacroName && syntaxRoot.Arguments.Count == 2)
+            {
+                foreach (var root in edit.Snapshot.Entries.Where(entry => entry.IsSupported && entry.Role == WccCampaignLocalPresetRole.Item && entry.Name == syntaxRoot.Name))
+                {
+                    var owner = root;
+                    for (var index = 0; index < frames.Count; index++)
+                    {
+                        var mapped = after ? BindProposedPreset(owner, change) : null;
+                        var body = mapped?.Body ?? owner.BodyRange;
+                        if (!SameRange(frames[index].Definition, mapped?.Definition ?? owner.DefinitionRange)) break;
+                        if (index == frames.Count - 1)
+                        {
+                            if (InsideProposedScalar(segment.Origin, body) || syntaxRoot.Arguments.Any(arg =>
+                                InsideProposedScalar(segment.Origin, new(placement.Source, placement.StartOffset + arg.Span.StartOffset, arg.Span.Length)))) return true;
+                            break;
+                        }
+                        var payload = after ? edit.Mutations.SingleOrDefault(row => row.Target.Id == owner.Id)?.Replacement ?? owner.Payload! : owner.Payload!;
+                        if (payload.Item?.ExternalBase is { } external && IsExternalCall(external, frames[index + 1], body))
+                        {
+                            return ExternalFramesMatch(external, frames, index + 1) &&
+                                (external.Ranges.Any(range => InsideProposedScalar(segment.Origin, range)) ||
+                                 InsideProposedScalar(segment.Origin, frames[index + 1].InvocationOrigins[0]) ||
+                                 syntaxRoot.Arguments.Any(arg => InsideProposedScalar(segment.Origin,
+                                     new(placement.Source, placement.StartOffset + arg.Span.StartOffset, arg.Span.Length))));
+                        }
+                        var next = ItemDependency(payload, frames[index + 1].MacroName);
+                        if (next is null || !IsReferenceInside(frames[index + 1].InvocationOrigins, body, next)) break;
+                        owner = next;
+                    }
+                }
+            }
+            if (frames is [var frame] && selected.Any(row => row.Role == WccCampaignLocalPresetRole.Item && row.Name == frame.MacroName &&
+                    SameRange(frame.Definition, row.Definition) && frame.RequiredParameters is ["X", "Y"] && frame.OptionalParameters is { Count: 0 } &&
+                    frame.InvocationOrigins is [var call] && call.Source.IsAuthored &&
+                    WmlMacroInvocationSyntaxScanner.TryParseSingle(call.Text, out var syntax) && syntax!.Name == row.Name && syntax.Arguments.Count == 2 &&
+                    (InsideProposedScalar(segment.Origin, row.Body) || syntax.Arguments.Any(arg => InsideProposedScalar(segment.Origin,
+                        new WmlStaticSourceRange(call.Source, call.StartOffset + arg.Span.StartOffset, arg.Span.Length)))))) return true;
             if (frames.Count is < 1 or > 2 || frames.Any(frame => frame.RequiredParameters is not { Count: 0 }
                     || frame.OptionalParameters is not { Count: 0 } || frame.InvocationOrigins.Count != 1
                     || !frame.InvocationOrigins[0].Source.IsAuthored || frame.InvocationOrigins[0].Text != "{" + frame.MacroName + "}")) return false;

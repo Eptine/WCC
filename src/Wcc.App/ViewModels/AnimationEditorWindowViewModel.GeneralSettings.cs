@@ -7,7 +7,7 @@ public sealed partial class AnimationEditorWindowViewModel
 {
     internal bool IsNewAnimation { get; init; }
     internal IReadOnlyList<string> AvailableAttackNames { get; init; } = [];
-    public string AnimationTypeIconUri => $"avares://Wcc.App/Assets/Wcc/Icons/AnimationEditor/{AnimationTypeIconKey}.png";
+    public string AnimationTypeIconUri => $"avares://Wcc.App/Assets/Wcc/Icons/AnimationEditor/Type/{AnimationTypeIconKey}.png";
     public string AnimationDisplayName =>
         UnitAnimationDisplayLabelBuilder.BuildParts(UnitTypeImporter.ImportSingleAnimationFromRawText(Text)).Name;
     public string AnimationTypeIconKey

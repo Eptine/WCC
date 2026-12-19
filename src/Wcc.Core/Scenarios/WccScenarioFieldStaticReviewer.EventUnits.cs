@@ -31,8 +31,8 @@ internal static partial class WccScenarioFieldStaticReviewer
         var projected = WccScenarioEventGraphEditor.ProjectUnitPresets(active,
             preset => BindProposedPreset(preset, change).Payload.UnitTemplate
                 ?? throw new InvalidOperationException("The selected Spawn preset lost its exact Unit template."));
-        var actions = owner.DirectChildren.Where(child => child.TagName != "filter").ToArray();
-        if (actions.Length != active.Actions.Count)
+        var actions = WccEventLocalExit.ActionSlots(owner, evaluation.Text, first, last + closing.Length);
+        if (actions.Count != active.Actions.Count)
             throw new InvalidOperationException("The structured event has a different ordered action footprint.");
         for (var index = 0; index < active.Actions.Count; index++)
         {

@@ -29,12 +29,13 @@ public sealed record ScenarioMapOverlayVm(
     ScenarioSpatialEntry? SpatialEntry = null,
     ScenarioEventProjectionEntry? Event = null);
 
-public sealed class ScenarioMapPreviewVm : ViewModelBase
+public sealed partial class ScenarioMapPreviewVm : ViewModelBase
 {
     private readonly Dictionary<string, WesnothTerrainVisual> _visuals =
         new(StringComparer.Ordinal);
     private Dictionary<(int X, int Y), IReadOnlyList<ScenarioMapOverlayVm>> _overlays;
     private WesnothMapCell? _selectedCell;
+    private WesnothMapCell? _hoveredCell;
     private bool _showSideLeaders = true;
     private bool _showUnits = true;
     private bool _showItems = true;
@@ -85,6 +86,7 @@ public sealed class ScenarioMapPreviewVm : ViewModelBase
             .Count(cell => cell.LocationId is not null && cell.StartingPosition is null);
 
         _overlays = BuildOverlayIndex(map);
+        RebuildMapItems();
         RebuildFilteredEvents();
     }
 
@@ -107,7 +109,7 @@ public sealed class ScenarioMapPreviewVm : ViewModelBase
                     "•",
                     $"Named location '{cell.LocationId}'"))
             .ToList();
-        foreach (var entry in SpatialProjection.Entries)
+        foreach (var entry in DisplaySpatialEntries)
         {
             if (entry.Kind == ScenarioSpatialKind.EventTrigger)
                 continue;
@@ -143,6 +145,10 @@ public sealed class ScenarioMapPreviewVm : ViewModelBase
 
         overlays.AddRange(_initialUnitDraftOverlays);
         overlays.AddRange(_authoredEventSelectionOverlays);
+        _itemOperations = overlays.Where(overlay => overlay.SpatialEntry is { } entry && IsItemOperation(entry)).ToArray();
+        _itemOverlays = _itemOperations.Where(overlay => overlay.Kind == ScenarioMapOverlayKind.Item)
+            .OrderBy(overlay => overlay.SpatialEntry?.ItemZOrder ?? 0).ToArray();
+        _visibleItemScene = null;
         return overlays
             .GroupBy(x => (x.X, x.Y))
             .ToDictionary(x => x.Key, x => (IReadOnlyList<ScenarioMapOverlayVm>)x.ToArray());
@@ -162,7 +168,7 @@ public sealed class ScenarioMapPreviewVm : ViewModelBase
         _overlays = BuildOverlayIndex(Map);
         _overlayRevision++;
         OnPropertyChanged(nameof(OverlayRevision));
-        OnPropertyChanged(nameof(SelectedOverlaySummary));
+        OnPropertyChanged(nameof(InspectedOverlaySummary));
     }
 
     internal void RequestFocusCell(WesnothMapCell cell)
@@ -184,7 +190,7 @@ public sealed class ScenarioMapPreviewVm : ViewModelBase
         _overlays = BuildOverlayIndex(Map);
         _overlayRevision++;
         OnPropertyChanged(nameof(OverlayRevision));
-        OnPropertyChanged(nameof(SelectedOverlaySummary));
+        OnPropertyChanged(nameof(InspectedOverlaySummary));
     }
 
     // Display-only draft projection. The captured map, scalar owners and coordinate
@@ -198,12 +204,13 @@ public sealed class ScenarioMapPreviewVm : ViewModelBase
         SpatialProjection = spatial;
         EventProjection = events;
         _overlays = BuildOverlayIndex(Map);
+        RebuildMapItems();
         RebuildFilteredEvents();
         SelectedEvent = FilteredEvents.FirstOrDefault(entry => entry.Id == selectedId);
         foreach (var property in new[] { nameof(SpatialProjection), nameof(EventProjection), nameof(EventSourceFilterOptions),
                      nameof(EventCount), nameof(SideLeaderCount), nameof(UnitCount), nameof(ItemCount), nameof(LabelCount),
                      nameof(MapChangeCount), nameof(SpatialProjectionSummary), nameof(UnplacedSpatialSummary),
-                     nameof(SelectedOverlaySummary), nameof(SelectedEventSummary), nameof(SelectedEventActionSummary) })
+                     nameof(InspectedOverlaySummary), nameof(SelectedEventSummary), nameof(SelectedEventActionSummary) })
             OnPropertyChanged(property);
     }
     public int UnknownTerrainCellCount { get; }
@@ -211,10 +218,10 @@ public sealed class ScenarioMapPreviewVm : ViewModelBase
     public int NamedLocationCount { get; }
     public int SideLeaderCount => SpatialProjection.Entries.Count(x => x.Kind == ScenarioSpatialKind.SideLeader);
     public int UnitCount => SpatialProjection.Entries.Count(x => x.Kind == ScenarioSpatialKind.Unit);
-    public int ItemCount => SpatialProjection.Entries.Count(x => x.Kind == ScenarioSpatialKind.Item);
+    public int ItemCount => (ActiveItemPreview?.Spatial ?? SpatialProjection).Entries.Count(x => x.Kind == ScenarioSpatialKind.Item);
     public int LabelCount => SpatialProjection.Entries.Count(x => x.Kind == ScenarioSpatialKind.Label);
     public int EventCount => EventProjection.Events.Count;
-    public int MapChangeCount => SpatialProjection.Entries.Count(x => x.Kind == ScenarioSpatialKind.MapChange);
+    public int MapChangeCount => DisplaySpatialEntries.Count(x => x.Kind == ScenarioSpatialKind.MapChange);
 
     public IReadOnlyList<string> EventTriggerFilterOptions { get; } =
     [
@@ -303,14 +310,24 @@ public sealed class ScenarioMapPreviewVm : ViewModelBase
             if (!SetField(ref _selectedEvent, value))
                 return;
 
+            _visibleItemScene = null;
+            if (_selectedItem?.Entries[0] is { } item &&
+                (item.IsInitialItem ? value is not null : item.OwningEventId != ItemEventId(value)))
+            {
+                _selectedItem = null;
+                OnPropertyChanged(nameof(SelectedItem));
+                OnPropertyChanged(nameof(SelectedPlacedItem));
+                OnPropertyChanged(nameof(SelectedRuntimeItem));
+            }
             _overlayRevision++;
             OnPropertyChanged(nameof(OverlayRevision));
             OnPropertyChanged(nameof(HasSelectedEvent));
+            OnPropertyChanged(nameof(CanReturnToInitialItems));
             OnPropertyChanged(nameof(SelectedEventSummary));
             OnPropertyChanged(nameof(SelectedEventActionSummary));
             OnPropertyChanged(nameof(UnplacedSpatialSummary));
             OnPropertyChanged(nameof(SpatialProjectionSummary));
-            OnPropertyChanged(nameof(SelectedOverlaySummary));
+            OnPropertyChanged(nameof(InspectedOverlaySummary));
             RequestFocusForSelectedEvent();
         }
     }
@@ -407,7 +424,7 @@ public sealed class ScenarioMapPreviewVm : ViewModelBase
                 ScenarioSpatialPositionState.Exact or ScenarioSpatialPositionState.StartingPosition);
             var unresolved = entries.Count(x => x.PositionState == ScenarioSpatialPositionState.Unresolved);
             var unplaced = entries.Count(x => x.PositionState == ScenarioSpatialPositionState.NotApplicable);
-            var context = SelectedEvent is null
+            var context = IsItemInspectionActive && SelectedItem is { } card ? $"Map with selected item '{card.Title}'" : SelectedEvent is null
                 ? "Authored initial-state projection"
                 : $"Initial state + selected '{SelectedEvent.TriggerDisplay}' possible effects";
             return $"{context}: {placed} placed, {unresolved} unresolved, {unplaced} whole-map/unplaced action(s).";
@@ -442,44 +459,65 @@ public sealed class ScenarioMapPreviewVm : ViewModelBase
         {
             if (!SetField(ref _selectedCell, value))
                 return;
-            OnPropertyChanged(nameof(SelectedCellSummary));
-            OnPropertyChanged(nameof(SelectedOverlaySummary));
+            OnPropertyChanged(nameof(InspectedCellSummary));
+            OnPropertyChanged(nameof(InspectedOverlaySummary));
+            OnPropertyChanged(nameof(InspectedCell));
+            OnPropertyChanged(nameof(InspectionLabel));
         }
     }
 
-    public string SelectedCellSummary
+    public WesnothMapCell? HoveredCell => _hoveredCell;
+    public WesnothMapCell? InspectedCell => HoveredCell ?? SelectedCell;
+    public string InspectionLabel => HoveredCell is not null && !ReferenceEquals(HoveredCell, SelectedCell)
+        ? "Hovered tile" : "Selected tile";
+
+    public void HoverCell(WesnothMapCell? cell)
+    {
+        if (cell is not null && !ReferenceEquals(Map.GetCellByStorageIndex(cell.ColumnIndex, cell.RowIndex), cell) ||
+            ReferenceEquals(_hoveredCell, cell)) return;
+        _hoveredCell = cell;
+        OnPropertyChanged(nameof(HoveredCell));
+        OnPropertyChanged(nameof(InspectedCell));
+        OnPropertyChanged(nameof(InspectionLabel));
+        OnPropertyChanged(nameof(InspectedCellSummary));
+        OnPropertyChanged(nameof(InspectedOverlaySummary));
+    }
+
+    internal void SelectContextCell(WesnothMapCell cell) => SelectedCell = cell;
+
+    public string InspectedCellSummary
     {
         get
         {
-            if (SelectedCell is null)
+            if (InspectedCell is not { } cell)
                 return IsCoordinateSelectionActive
                     ? "Click a playable hex to choose its scenario coordinate."
                     : "Click a hex to inspect its scenario coordinate and terrain code.";
 
-            var coordinate = SelectedCell.IsBorder
-                ? $"border cell ({SelectedCell.X},{SelectedCell.Y})"
-                : $"hex ({SelectedCell.X},{SelectedCell.Y})";
+            var coordinate = cell.IsBorder
+                ? $"border cell ({cell.X},{cell.Y})"
+                : $"hex ({cell.X},{cell.Y})";
             var markers = new List<string>();
-            if (SelectedCell.StartingPosition is { } start)
+            if (cell.StartingPosition is { } start)
                 markers.Add($"starting position {start}");
-            else if (!string.IsNullOrWhiteSpace(SelectedCell.LocationId))
-                markers.Add($"location '{SelectedCell.LocationId}'");
+            else if (!string.IsNullOrWhiteSpace(cell.LocationId))
+                markers.Add($"location '{cell.LocationId}'");
 
-            var visual = GetVisual(SelectedCell.TerrainCode);
+            var visual = GetVisual(cell.TerrainCode);
             if (visual.UnresolvedCodes.Count > 0)
                 markers.Add($"missing texture: {string.Join(", ", visual.UnresolvedCodes)}");
             var suffix = markers.Count == 0 ? string.Empty : $" · {string.Join(" · ", markers)}";
-            return $"{coordinate} · terrain {SelectedCell.TerrainCode}{suffix}";
+            return $"{coordinate} · terrain {cell.TerrainCode}{suffix}";
         }
     }
 
-    public string? SelectedOverlaySummary
+    public string? InspectedOverlaySummary
     {
         get
         {
-            if (SelectedCell is null)
+            if (InspectedCell is not { } cell)
                 return null;
-            var overlays = GetOverlays(SelectedCell.X, SelectedCell.Y)
+            var overlays = GetOverlays(cell.X, cell.Y)
                 .Where(x => x.SpatialEntry is not null || x.Event is not null)
                 .Select(x => x.Description)
                 .ToArray();
@@ -512,7 +550,10 @@ public sealed class ScenarioMapPreviewVm : ViewModelBase
             return;
         }
 
-        SelectLinkedEventAtCell(cell);
+        if (IsItemInspectionActive)
+            SelectItemAtCell(cell);
+        else
+            SelectLinkedEventAtCell(cell);
     }
 
     public Task<ScenarioMapCoordinateSelectionResult> BeginCoordinateSelectionAsync(
@@ -587,7 +628,7 @@ public sealed class ScenarioMapPreviewVm : ViewModelBase
         OnPropertyChanged(nameof(EventListSummary));
         _overlayRevision++;
         OnPropertyChanged(nameof(OverlayRevision));
-        OnPropertyChanged(nameof(SelectedOverlaySummary));
+        OnPropertyChanged(nameof(InspectedOverlaySummary));
         if (SelectedEvent is not null && !FilteredEvents.Contains(SelectedEvent))
             SelectedEvent = null;
     }
@@ -676,7 +717,14 @@ public sealed class ScenarioMapPreviewVm : ViewModelBase
     }
 
     private IEnumerable<ScenarioSpatialEntry> SpatialEntriesForCurrentContext()
-        => SpatialProjection.EntriesForEventContext(SelectedEvent?.Id);
+    {
+        var entries = SpatialProjection.EntriesForEventContext(SelectedEvent?.Id);
+        var captured = ActiveItemPreview;
+        var itemEvent = DisplayedItemEventId;
+        if (captured is null && itemEvent == SelectedEvent?.Id) return entries;
+        return entries.Where(entry => !IsItemOperation(entry)).Concat(
+            (captured?.Spatial ?? SpatialProjection).EntriesForEventContext(itemEvent).Where(IsItemOperation));
+    }
 
     private void SetLayer(
         ref bool field,
@@ -687,7 +735,7 @@ public sealed class ScenarioMapPreviewVm : ViewModelBase
             return;
         _overlayRevision++;
         OnPropertyChanged(nameof(OverlayRevision));
-        OnPropertyChanged(nameof(SelectedOverlaySummary));
+        OnPropertyChanged(nameof(InspectedOverlaySummary));
     }
 
     private void CompleteCoordinateSelection(ScenarioMapCoordinateSelectionResult? result)
@@ -709,13 +757,18 @@ public sealed class ScenarioMapPreviewVm : ViewModelBase
         OnPropertyChanged(nameof(CoordinateSelectionCandidateCell));
         OnPropertyChanged(nameof(CanConfirmCoordinateSelection));
         OnPropertyChanged(nameof(CoordinateSelectionStatus));
-        OnPropertyChanged(nameof(SelectedCellSummary));
+        OnPropertyChanged(nameof(InspectedCellSummary));
     }
 
     private bool IsLayerVisible(ScenarioMapOverlayVm overlay)
     {
         if (overlay.Event is not null && !FilteredEvents.Contains(overlay.Event))
             return false;
+        if (overlay.Kind == ScenarioMapOverlayKind.Item)
+            return ShowItems && (overlay.SpatialEntry is null ||
+                !_hiddenItemEntries.Contains(overlay.SpatialEntry) && ItemScene().Contains(overlay));
+        if (overlay.SpatialEntry is { TagName: "remove_item", OwningEventId: { } removalOwner })
+            return ShowMapChanges && removalOwner == DisplayedItemEventId;
         if (overlay.SpatialEntry?.OwningEventId is { } ownerId &&
             !string.Equals(ownerId, SelectedEvent?.Id, StringComparison.Ordinal))
         {
@@ -740,6 +793,13 @@ public sealed class ScenarioMapPreviewVm : ViewModelBase
     {
         if (entry.PositionState == ScenarioSpatialPositionState.Exact)
             return entry.Coordinates;
+        if (entry.ItemLocationId is { } location)
+        {
+            var named = location.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .ToHashSet(StringComparer.Ordinal);
+            return map.Rows.SelectMany(row => row).Where(cell => cell.LocationId is { } id && named.Contains(id))
+                .Select(cell => new ScenarioMapCoordinate(cell.X, cell.Y));
+        }
         if (entry.PositionState != ScenarioSpatialPositionState.StartingPosition ||
             entry.StartingPosition is not { } start)
         {

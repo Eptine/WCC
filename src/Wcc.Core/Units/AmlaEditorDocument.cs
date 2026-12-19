@@ -79,12 +79,18 @@ public sealed partial class AmlaEditorDocument
     {
         if (!WmlMacroInvocationSyntaxScanner.TryParseSingle(raw.Trim(), out _)) throw new InvalidOperationException("Enter one complete macro invocation.");
         var span = _effectCalls[index];
-        return Read(Source[..span.StartOffset] + raw.Trim() + Source[span.EndOffsetExclusive..]);
+        return Reparse(Source[..span.StartOffset] + raw.Trim() + Source[span.EndOffsetExclusive..]);
     }
 
-    public static AmlaEditorDocument Read(string source)
+    public static AmlaEditorDocument Read(string source) => ReadRoot(source, "advancement");
+    public string RootTag => _root.TagName;
+    public static AmlaEditorDocument ReadModifyUnit(string source) => ReadRoot(source, "modify_unit");
+    public static AmlaEditorDocument ReadObject(string source) => ReadRoot(source, "object");
+    private AmlaEditorDocument Reparse(string source) => ReadRoot(source, _root.TagName);
+
+    private static AmlaEditorDocument ReadRoot(string source, string tag)
     {
-        if (Validate(source, "advancement") is { } problem) throw new InvalidOperationException(problem);
+        if (Validate(source, tag) is { } problem) throw new InvalidOperationException(problem);
         return new(source);
     }
 
@@ -172,8 +178,9 @@ public sealed partial class AmlaEditorDocument
     {
         var node = Node(effect);
         var target = effect is { } i ? Effects[i].ApplyTo : "";
-        var keys = effect.HasValue ? new[] { "apply_to", "times" }.Concat(AmlaEffectFields.ForEffect(target)).ToArray() : AmlaEffectFields.Advancement;
-        return ReadFields(node, keys, target);
+        var keys = effect.HasValue ? new[] { "apply_to", "times" }.Concat(AmlaEffectFields.ForEffect(target)).ToArray() :
+            node.TagName == "object" ? ["id", "name", "description", "image", "duration"] : AmlaEffectFields.Advancement;
+        return node.TagName == "modify_unit" ? [] : ReadFields(node, keys, target);
     }
 
     private IReadOnlyList<AmlaField> ReadFields(WmlProjectionNode node, IReadOnlyList<string> keys, string target, bool table = false)
@@ -184,7 +191,8 @@ public sealed partial class AmlaEditorDocument
         return keys.Select(key =>
         {
             var state = states[key];
-            var kind = table ? AmlaFieldKind.Number : AmlaEffectFields.Kind(key, target);
+            var kind = table ? AmlaFieldKind.Number : node.TagName == "object" && key == "name"
+                ? AmlaFieldKind.Translated : AmlaEffectFields.Kind(key, target);
             var value = state.PlainValue ?? "";
             var canEdit = node.HasLiteralOpening && state.IsEditable && !compoundKeys.Contains(key) &&
                 (state.Kind != WmlFieldSafetyKind.MissingEditable || node.HasStandaloneClosingLine);
@@ -203,6 +211,11 @@ public sealed partial class AmlaEditorDocument
             return new AmlaField(key, table ? key : AmlaEffectFields.Label(key, target), kind, value, canEdit,
                 canEdit ? key switch
                 {
+                    "id" when node.TagName == "object" => "Identify the object for later removal. A named object is normally available once per scenario.",
+                    "name" when node.TagName == "object" => "Display name shown when the unit receives this object.",
+                    "description" when node.TagName == "object" => "Message shown when the unit receives this object.",
+                    "image" when node.TagName == "object" => "Artwork shown in the object’s pickup dialog.",
+                    "duration" when node.TagName == "object" => "Choose when the unit loses the object’s effects. An omitted duration lasts forever.",
                     "id" when node.TagName == "advancement" => "Advancement ID used by prerequisites and exclusions. Spaces are allowed.",
                     "max_times" => "Defaults to 1. Use -1 for unlimited uses.",
                     "require_amla" or "exclude_amla" => "Comma-separated IDs. Repeat an ID for multiple uses.",
@@ -239,7 +252,7 @@ public sealed partial class AmlaEditorDocument
             if (entry is null) return this;
             var first = _syntax.Lines[node.StartLine + entry.LineIndex];
             var last = _syntax.Lines[node.StartLine + (previous?.EndLineIndexExclusive ?? entry.LineIndex + 1) - 1];
-            return Read(Source.Remove(first.StartOffset, last.EndOffsetExclusive - first.StartOffset));
+            return Reparse(Source.Remove(first.StartOffset, last.EndOffsetExclusive - first.StartOffset));
         }
         var value = input;
         if (field.Kind == AmlaFieldKind.Translated)
@@ -274,7 +287,7 @@ public sealed partial class AmlaEditorDocument
             NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out _);
 
     private AmlaEditorDocument Replace(WmlProjectionNode node, string raw)
-        => Read(Source[..Start(node)] + raw + Source[End(node)..]);
+        => Reparse(Source[..Start(node)] + raw + Source[End(node)..]);
 
     public AmlaEditorDocument ReplaceEffect(int index, string raw)
     {
@@ -293,14 +306,14 @@ public sealed partial class AmlaEditorDocument
     private AmlaEditorDocument InsertChild(WmlProjectionNode parent, string raw)
     {
         if (!parent.HasStandaloneClosingLine) throw new InvalidOperationException("Use WML to insert at this shared closing line.");
-        return Read(Source.Insert(_syntax.Lines[parent.EndLineExclusive - 1].StartOffset, raw + NewLine(parent)));
+        return Reparse(Source.Insert(_syntax.Lines[parent.EndLineExclusive - 1].StartOffset, raw + NewLine(parent)));
     }
 
     public AmlaEditorDocument RemoveEffect(int index)
     {
         var node = _effects[index];
         var end = node.HasStandaloneClosingLine ? _syntax.Lines[node.EndLineExclusive - 1].EndOffsetExclusive : End(node);
-        return Read(Source.Remove(Start(node), end - Start(node)));
+        return Reparse(Source.Remove(Start(node), end - Start(node)));
     }
 
     public bool CanMove(int index, int delta)
@@ -319,7 +332,7 @@ public sealed partial class AmlaEditorDocument
         if (!CanMove(index, delta)) throw new InvalidOperationException("Use WML to move effects across other source or condition branches.");
         var first = _effects[Math.Min(index, index + delta)];
         var second = _effects[Math.Max(index, index + delta)];
-        return Read(Source[..Start(first)] + Text(second) + Source[End(first)..Start(second)] + Text(first) + Source[End(second)..]);
+        return Reparse(Source[..Start(first)] + Text(second) + Source[End(first)..Start(second)] + Text(first) + Source[End(second)..]);
     }
 
     public static bool IsKey(string value) => value.Length > 0 && (char.IsAsciiLetter(value[0]) || value[0] == '_') &&

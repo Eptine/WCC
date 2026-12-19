@@ -8,6 +8,11 @@ public static class WccEditorIconConverters
     public static readonly FuncValueConverter<bool, WccActionIcon> CodeAction = new(canEdit =>
         canEdit ? WccActionIcon.EditCode : WccActionIcon.ViewCode);
 
+    public static readonly FuncValueConverter<bool, WccActionIcon> EditItemAction = new(shared =>
+        shared ? WccActionIcon.EditPreset : WccActionIcon.Edit);
+    public static readonly FuncValueConverter<bool, WccActionIcon> EventSourceAction = new(editable =>
+        editable ? WccActionIcon.EditEventRaw : WccActionIcon.ViewCode);
+
     // C and S both mean a direct authored value. Their exact campaign/scenario
     // provenance stays in the view model, tooltip and checked source route.
     public static readonly FuncValueConverter<string?, WccFieldStatusIcon> FieldStatus = new(value =>

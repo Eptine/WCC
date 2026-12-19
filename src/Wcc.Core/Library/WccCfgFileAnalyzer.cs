@@ -292,6 +292,9 @@ public sealed class WccCfgFileAnalyzer
             if (fingerprint.DirectInvokedMacroNames.Count > 0)
                 summary["direct_macro_invocations"] = string.Join(",", fingerprint.DirectInvokedMacroNames);
 
+            if (ItemMacroPresetCatalog.Summarize(definition, fingerprint) is { } itemStructure)
+                summary[ItemMacroPresetCatalog.SummaryKey] = itemStructure;
+
             var span = context.FindRawTextSpan(
                            WccEntityTypes.MacroDefinition,
                            definition.RawText)

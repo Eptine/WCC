@@ -99,8 +99,15 @@ public static partial class WccCampaignLocalPresetCatalog
     internal static IReadOnlyList<WccCampaignLocalPresetEntry> ReadPackageDefinitions(
         IReadOnlyList<WmlStaticSource> sources, WmlCampaignEvaluationPlan? selectedPlan,
         IReadOnlyList<WccPackagePresetReceipt> receipts, string root, IReadOnlyList<WmlCampaignEvaluationPlan> plans,
-        IReadOnlyList<WccCampaignPresetScope>? verifiedScopes = null)
+        IReadOnlyList<WccCampaignPresetScope>? verifiedScopes = null) =>
+        ReadPackageDefinitions(sources, selectedPlan, receipts, root, plans, verifiedScopes, out _);
+
+    internal static IReadOnlyList<WccCampaignLocalPresetEntry> ReadPackageDefinitions(
+        IReadOnlyList<WmlStaticSource> sources, WmlCampaignEvaluationPlan? selectedPlan,
+        IReadOnlyList<WccPackagePresetReceipt> receipts, string root, IReadOnlyList<WmlCampaignEvaluationPlan> plans,
+        IReadOnlyList<WccCampaignPresetScope>? verifiedScopes, out CampaignExternalItemSources? external)
     {
+        external = null;
         var paths = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
         var groups = sources.Where(source => source.IsAuthored).GroupBy(source => source.Path, paths)
             .Where(group => IsPackageSource(group.Key)).ToArray();
@@ -127,7 +134,8 @@ public static partial class WccCampaignLocalPresetCatalog
                 if (entries[index].Role == WccCampaignLocalPresetRole.Event && ReferenceEquals(entries[index].DefinitionRange.Source, source))
                     entries[index] = rebound.Single(entry => entry.DefinitionRange.StartOffset == entries[index].DefinitionRange.StartOffset);
         }
-        return Array.AsReadOnly(entries.ToArray());
+        external = new(sources, selectedPlan?.Contexts.FirstOrDefault(), entries.Select(entry => entry.Name));
+        return BindItemDefinitions(entries, external);
 
         bool IsPackageSource(string path)
         {

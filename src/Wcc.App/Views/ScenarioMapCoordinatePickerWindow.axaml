@@ -10,7 +10,10 @@
     <TextBlock Text="{Binding Purpose}" FontSize="17" TextWrapping="Wrap"/>
     <Grid Grid.Row="1" ColumnDefinitions="*,230" ColumnSpacing="12">
       <Border Background="#111923" BorderBrush="#8E7955" BorderThickness="1" ClipToBounds="True">
-        <local:ScenarioHexMapControl x:Name="MainMap" Preview="{Binding Preview}" Zoom="{Binding Zoom, Mode=TwoWay}"/>
+        <Grid>
+          <local:ScenarioHexMapControl x:Name="MainMap" Preview="{Binding Preview}" Zoom="{Binding Zoom, Mode=TwoWay}"/>
+          <local:MapControlsHelp/>
+        </Grid>
       </Border>
       <StackPanel Grid.Column="1" Spacing="10">
         <Border Height="180" Background="#111923" BorderBrush="#71634B" BorderThickness="1">
@@ -23,7 +26,6 @@
           </StackPanel>
         </Border>
         <TextBlock Text="{Binding Status}" TextWrapping="Wrap"/>
-        <TextBlock Text="Click a playable hex to fix the selection. Click another hex to change it. Drag to pan; Ctrl + mouse wheel zooms." TextWrapping="Wrap" Opacity="0.75"/>
         <TextBlock Text="Zoom"/>
         <Slider Minimum="0.25" Maximum="2" Value="{Binding Zoom, Mode=TwoWay}"/>
       </StackPanel>

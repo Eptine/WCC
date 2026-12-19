@@ -96,6 +96,7 @@ public sealed class WmlEffectiveDocumentProjector(
             context.CacheKey,
             expansionOptions.MaxExpansionDepth,
             expansionOptions.MaxExpandedLines,
+            expansionOptions.CaptureLiteralSourceLines,
             includeMacroSourceGraph,
             fallbackResolver is null ? 0 : RuntimeHelpers.GetHashCode(fallbackResolver));
         lock (_cacheLock)
@@ -235,6 +236,7 @@ public sealed class WmlEffectiveDocumentProjector(
         string ContextKey,
         int MaxExpansionDepth,
         int MaxExpandedLines,
+        bool CaptureLiteralSourceLines,
         bool IncludesMacroSourceGraph,
         int ResolverIdentity);
 }

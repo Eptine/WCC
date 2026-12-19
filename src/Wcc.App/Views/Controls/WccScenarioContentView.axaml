@@ -15,7 +15,7 @@
         <Button Content="File RAW..." Click="FileRawClicked" Margin="0,0,6,6"
                 icons:WccButtonIcon.Action="{Binding CanEditWccScenarioContent, Converter={x:Static icons:WccEditorIconConverters.CodeAction}}" icons:WccButtonIcon.ShowLabel="True"
                 IsEnabled="{Binding HasWccScenarioSource}"/>
-        <Button Content="Add RAW block / macro..." icons:WccButtonIcon.Action="Add" icons:WccButtonIcon.ShowLabel="True" Click="AddRawClicked" Margin="0,0,6,6"
+        <Button Content="Add RAW block / macro..." icons:WccButtonIcon.Action="AddCode" icons:WccButtonIcon.ShowLabel="True" Click="AddRawClicked" Margin="0,0,6,6"
                 IsEnabled="{Binding CanEditWccScenarioContent}"/>
       </WrapPanel>
       <ListBox ItemsSource="{Binding WccScenarioContentEntries}"

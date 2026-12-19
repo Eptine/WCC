@@ -28,7 +28,7 @@
       <Grid ColumnDefinitions="Auto,Auto,*,Auto,Auto" ColumnSpacing="5">
         <Button x:Name="Preset" Content="Add trait preset" local:WccButtonIcon.Action="Add" local:WccButtonIcon.IsCompact="True" ToolTip.Tip="Add a trait from the preset picker"/>
         <Button Grid.Column="1" x:Name="Remove" Content="Remove" local:WccButtonIcon.Action="Remove" local:WccButtonIcon.IsCompact="True"/>
-        <Button Grid.Column="3" x:Name="Add" Content="Add inline" local:WccButtonIcon.Action="EditCode" local:WccButtonIcon.IsCompact="True" ToolTip.Tip="Add an inline trait in WML"/>
+        <Button Grid.Column="3" x:Name="Add" Content="Add inline" local:WccButtonIcon.Action="AddCode" local:WccButtonIcon.IsCompact="True" ToolTip.Tip="Add an inline trait in WML"/>
         <Button Grid.Column="4" x:Name="Edit" Content="Edit WML" local:WccButtonIcon.Action="Edit" local:WccButtonIcon.IsCompact="True" ToolTip.Tip="Edit the selected unit trait in WML"/>
       </Grid>
       <TextBlock x:Name="Message" TextWrapping="Wrap"/>

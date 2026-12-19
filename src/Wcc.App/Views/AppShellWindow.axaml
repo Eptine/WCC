@@ -493,7 +493,7 @@
               <WrapPanel Grid.Row="4">
                 <Button Content="Open in editor" IsEnabled="{Binding Problems.CanOpenEditor}" Click="OpenProblemInEditorClicked" Margin="0,0,8,0"/>
                 <Button Content="{Binding Problems.RawSourceAction}" IsEnabled="{Binding Problems.CanViewSource}" Click="ViewProblemSourceClicked"/>
-                <Button Content="Add macro" IsVisible="{Binding Problems.CanAddMacro}" Click="AddMissingMacroClicked" Margin="8,0,0,0"/>
+                <Button Content="Add macro" icons:WccButtonIcon.Action="AddCode" icons:WccButtonIcon.ShowLabel="True" IsVisible="{Binding Problems.CanAddMacro}" Click="AddMissingMacroClicked" Margin="8,0,0,0"/>
                 <Button Content="Stage line formatting" IsVisible="{Binding Problems.CanFormatScenarioLine}" Click="StageProblemFormattingClicked" Margin="8,0,0,0"/>
               </WrapPanel>
               <Grid Grid.Row="5" ColumnDefinitions="*,Auto" ColumnSpacing="8" IsVisible="{Binding Problems.CanCorrectMacroName}">

@@ -4,6 +4,8 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Wcc.App.ViewModels.Wcc;
+using Wcc.Core.Projects;
+using Wcc.Core.References;
 using Wcc.Core.Scenarios;
 
 namespace Wcc.App.ViewModels;
@@ -39,20 +41,44 @@ public partial class AppShellViewModel
                 ? ReferenceEquals(editorSession, UnitSession) && ReferenceEquals(imageOwner, UnitEditor.CurrentUnitAsset) &&
                     unitVersion == Interlocked.Read(ref _unitSourceSaveDraftVersion)
                 : ReferenceEquals(editorSession, ScenarioSession) && ReferenceEquals(musicOwner, ScenarioEditor.CurrentScenarioAsset));
-        void Publish(WccCommittedSourceChangeSet? changes)
+        return new(_projectMediaCoordinator, Current, changes => PublishProjectMedia(opening, changes));
+    }
+
+    private ItemArtworkImport? CaptureProjectItemImageImport(string root)
+    {
+        var session = ProjectSession;
+        var project = CampaignEditor.CurrentProject;
+        var opening = _openPackageBaseline;
+        if (project is null || !session.CanWrite || session.Scope != WccEditorSessionScope.Project ||
+            !PathsEqual(root, session.RootPath)) return null;
+        bool Current() => ReferenceEquals(session, ProjectSession) && ReferenceEquals(project, CampaignEditor.CurrentProject) &&
+            ReferenceEquals(opening, _openPackageBaseline) && !IsGlobalSaveBusy && !_flushingProjectSource && ProjectSourceRecovery is null;
+        return async (sourcePath, token) =>
         {
-            if (_projectMediaCoordinator.Recovery is not null && ReferenceEquals(opening, _openPackageBaseline))
-            {
-                CampaignEditor.BlockCollectedSaveForRecovery();
-                ScenarioEditor.BlockCollectedSaveForRecovery();
-            }
-            if (changes is not { ChangedPaths.Count: > 0 }) return;
-            if (opening.IsCompletedSuccessfully) opening.Result?.RecordCommitted(changes);
-            if (!ReferenceEquals(opening, _openPackageBaseline)) return;
-            lock (_libraryRefreshRequestGate) _mediaAwaitingRefresh.Add(changes);
-            SavedCampaignProblemsChanged();
+            using var lease = await EnterOpenPackageAssetTransferAsync(root);
+            if (lease is null || !Current()) return new(WccPackageImageImportStatus.InvalidPackageRoot,
+                ErrorMessage: "The active campaign changed. Reopen its image picker.");
+            if (await CheckOpenPackageBaselineAsync(opening, token) is { } problem)
+                return new(WccPackageImageImportStatus.DestinationConflict, ErrorMessage: problem);
+            var result = await _projectMediaCoordinator.ImportProjectImageAsync(root, sourcePath,
+                WccPackageImageTarget.ItemIcon, null, Current, cancellationToken: token);
+            PublishProjectMedia(opening, result.CommittedChanges);
+            return result;
+        };
+    }
+
+    private void PublishProjectMedia(Task<WccOpenPackageFreshness?> opening, WccCommittedSourceChangeSet? changes)
+    {
+        if (_projectMediaCoordinator.Recovery is not null && ReferenceEquals(opening, _openPackageBaseline))
+        {
+            CampaignEditor.BlockCollectedSaveForRecovery();
+            ScenarioEditor.BlockCollectedSaveForRecovery();
         }
-        return new(_projectMediaCoordinator, Current, Publish);
+        if (changes is not { ChangedPaths.Count: > 0 }) return;
+        if (opening.IsCompletedSuccessfully) opening.Result?.RecordCommitted(changes);
+        if (!ReferenceEquals(opening, _openPackageBaseline)) return;
+        lock (_libraryRefreshRequestGate) _mediaAwaitingRefresh.Add(changes);
+        SavedCampaignProblemsChanged();
     }
 
     private WccCommittedSourceChangeSet? IncludeImportedMedia(WccCommittedSourceChangeSet? changes)

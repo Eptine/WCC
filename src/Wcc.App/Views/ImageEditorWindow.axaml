@@ -93,7 +93,7 @@
             <ListBox.ItemTemplate><DataTemplate>
               <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="5" Margin="0,3">
                 <Button Click="VisibilityClicked" Tag="{Binding}" Padding="2" Width="28" Height="28" ToolTip.Tip="Show or hide this layer">
-                  <Image Source="{Binding VisibilityIcon, Converter={StaticResource EditorIcon}}" Width="23" Height="23"/>
+                  <controls:WccToolbarImage Artwork="{Binding VisibilityIcon, Converter={StaticResource EditorIcon}}" Width="23" Height="23"/>
                 </Button>
                 <StackPanel Grid.Column="1" VerticalAlignment="Center" ToolTip.Tip="{Binding LayerHint}" Opacity="{Binding LayerOpacity}">
                   <TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis"/>

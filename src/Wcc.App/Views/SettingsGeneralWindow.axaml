@@ -82,7 +82,7 @@
                     icons:WccButtonIcon.Action="Browse" icons:WccButtonIcon.ShowLabel="True"
                     Click="SetWesnothInstallClicked"
                     IsEnabled="{Binding CanSwitchWesnothInstallationProfile}"/>
-            <Button Content="Refresh Package Index"
+            <Button Content="Refresh Package Index" icons:WccButtonIcon.Action="Refresh" icons:WccButtonIcon.ShowLabel="True"
                     Click="RefreshPackageIndexClicked"
                     IsEnabled="{Binding HasDetectedWesnothInstallation}"/>
           </StackPanel>

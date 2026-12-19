@@ -155,7 +155,7 @@ public sealed partial class AmlaEditorDocument
                 comments.Append(comment.TrimStart());
                 comments.Append(Source.AsSpan(line.ContentEndOffset, line.EndOffsetExclusive - line.ContentEndOffset));
             }
-            return Read(Source[..start] + comments + Source[end..]);
+            return Reparse(Source[..start] + comments + Source[end..]);
         }
         return WriteField(filter, field, ids);
     }

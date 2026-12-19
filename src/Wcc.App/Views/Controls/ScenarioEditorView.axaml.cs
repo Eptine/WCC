@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Avalonia;
@@ -16,6 +17,14 @@ namespace Wcc.App.Views.Controls;
 
 public partial class ScenarioEditorView : UserControl
 {
+    internal void RevealMapItemEvent(ScenarioMapItemRowVm item, ScenarioEventProjectionEntry entry)
+    {
+        if (DataContext is not ScenarioWindowViewModel { MapPreview: { } preview } ||
+            !preview.MapItems.Contains(item) || !item.Events.Contains(entry)) return;
+        MapEventsExpander.IsExpanded = true;
+        ItemEventWorkspace.RevealMapItemEvent(item, entry);
+    }
+
     // Standalone views keep local progress; the shell supplies one shared overlay.
     public static readonly StyledProperty<bool> ShowLoadingIndicatorsProperty =
         AvaloniaProperty.Register<ScenarioEditorView, bool>(nameof(ShowLoadingIndicators), true);

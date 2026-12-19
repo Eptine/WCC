@@ -34,7 +34,7 @@ public partial class ImageEditorWindow
             using var stream = AssetLoader.Open(new Uri("avares://Wcc.App/Assets/Wcc/Icons/ImageEditor/" + filename));
             WorkspaceIcons.Add(filename, bitmap = new Bitmap(stream));
         }
-        return new Image { Source = bitmap, Width = 29, Height = 29, Stretch = Stretch.Uniform };
+        return new WccToolbarImage { Artwork = bitmap, Width = 29, Height = 29, Stretch = Stretch.Uniform };
     }
     private static Button WorkspaceButton(string label, string icon, Action action)
     {
@@ -46,10 +46,10 @@ public partial class ImageEditorWindow
     {
         var tools = this.FindControl<StackPanel>("ToolStrip")!;
         foreach (var tool in new[] {
-            ("Rotate left", "rotate_left.png", "ROTATE", "270"), ("Rotate right", "rotate_right.png", "ROTATE", "90"),
+            ("Rotate left", "rotateLeft.png", "ROTATE", "270"), ("Rotate right", "rotateRight.png", "ROTATE", "90"),
             ("Flip horizontally", "flip_horizontal.png", "FL", "horiz"), ("Flip vertically", "flip_vertical.png", "FL", "vert"),
             ("Crop", "crop.png", "CROP", (string?)null), ("Resize", "resize.png", "SCALE", (string?)null),
-            ("Fit inside", "fit_into.png", "SCALE_INTO", (string?)null) })
+            ("Fit inside", "fitInto.png", "SCALE_INTO", (string?)null) })
             tools.Children.Add(WorkspaceButton(tool.Item1, tool.Item2, () => _model.AddFunction(tool.Item3, tool.Item4)));
         var effects = this.FindControl<WrapPanel>("EffectRack")!;
         foreach (var effect in ImageEditorEffectCatalog.CommonEffects)

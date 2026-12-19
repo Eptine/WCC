@@ -57,6 +57,8 @@ public sealed record AnimationEditorTimelineLane(string Label, IReadOnlyList<Ani
     public string VariationTakeLabel { get; init; } = "";
     public string ActiveVariationSummary { get; init; } = "";
     public bool IsAnimationConditionGroup { get; init; }
+    public bool IsItemHalo { get; init; }
+    public bool ShowTrackToggle => !IsItemHalo && !IsAnimationConditionGroup;
     public string SourceDetails { get; init; } = "";
     public IReadOnlyList<AnimationTimelinePropertyCase> VariationProperties { get; init; } = [];
     public string RowLabel => IsVariationChild ? ConditionName(VariationLabel) : Preset is null ? Label :
@@ -99,9 +101,11 @@ public sealed partial class AnimationEditorWindowViewModel : ViewModelBase, IDis
     private MainWindowViewModel? _enginePreview;
 
     public AnimationEditorWindowViewModel(string title, string sourceText, MainWindowViewModel preview,
-        Action<string> updatePreview, Func<string, string?>? apply, bool isReadOnly = false, string? notice = null)
+        Action<string> updatePreview, Func<string, string?>? apply, bool isReadOnly = false, string? notice = null,
+        bool isItemHaloTimeline = false)
     {
         Title = title;
+        IsItemHaloTimeline = isItemHaloTimeline;
         _initialText = sourceText;
         _document = UnitAnimationEditorDocument.Create(sourceText);
         Preview = preview;
@@ -115,6 +119,7 @@ public sealed partial class AnimationEditorWindowViewModel : ViewModelBase, IDis
     }
 
     public string Title { get; }
+    public bool IsItemHaloTimeline { get; }
     public string Notice { get; }
     public MainWindowViewModel Preview { get; }
     public UnitAnimationEditorDocument Document => _document;
@@ -880,7 +885,7 @@ public sealed partial class AnimationEditorWindowViewModel : ViewModelBase, IDis
                     images.Add(new(frame.Ordinal, label,
                         clock, _document.GetFrameDurationMs(frame.Ordinal) ?? 1, !_readOnly && frame.CanEdit)
                     { IsPlaceholder = true, Component = imageComponent, IsDurationDerived = frame.Duration.Length == 0, ParticleStartTimeMs = particleStart,
-                        CanMoveStart = first && clock.HasValue && !_readOnly && frame.CanEdit });
+                        CanMoveStart = !IsItemHaloTimeline && first && clock.HasValue && !_readOnly && frame.CanEdit });
                 }
                 clock += _document.GetFrameDurationMs(frame.Ordinal);
                 first = false;
@@ -897,13 +902,14 @@ public sealed partial class AnimationEditorWindowViewModel : ViewModelBase, IDis
                             AuthoredDurationMs = occurrence.AuthoredDurationMs,
                             IsDurationDerived = occurrence.IsDurationDerived,
                             IsHeld = occurrence.IsHeld, IsClipped = occurrence.IsClipped, Reason = occurrence.Reason,
-                            CanMoveStart = first && occurrence.SequenceOrdinal == 0 && clock.HasValue && !_readOnly && frame.CanEdit &&
+                            CanMoveStart = !IsItemHaloTimeline && first && occurrence.SequenceOrdinal == 0 && clock.HasValue && !_readOnly && frame.CanEdit &&
                                 (component != "halo" || string.IsNullOrWhiteSpace(frame.GetValue(imageComponent)))
                         });
                 }
             }
             var name = trackName;
-            if (images.Count > 0) lanes.Add(TrackLane(name, name, images, false, false, null));
+            if (images.Count > 0) lanes.Add(IsItemHaloTimeline ? new("Item halo", images) { IsItemHalo = true } :
+                TrackLane(name, name, images, false, false, null));
             if (halos.Count > 0) lanes.Add(TrackLane("Halo · " + name, name, halos, false, true, null));
         }
         AddPresetLanes(lanes, presets);

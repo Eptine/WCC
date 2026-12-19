@@ -135,11 +135,12 @@ internal static partial class WccScenarioFieldStaticReviewer
             // Bind this exact captured action slot, rather than every call to the
             // selected name somewhere in an authorized event. The later common
             // graph review proves the active wrapper and every contribution.
-            var calls = WmlEditorAnalysis.Build(seed.OriginalText[node.Start..node.End]).Tokens
+            var start = seed.PhysicalOffset(node.Start);
+            var calls = WmlEditorAnalysis.Build(seed.OriginalText[start..seed.PhysicalOffset(node.End, exclusiveEnd: true)]).Tokens
                 .Where(token => token.Kind == WmlEditorTokenKind.MacroInvocation).ToArray();
             if (calls.Length != 1) continue;
             var expected = new WmlStaticSourceRange(region.After.Source,
-                region.After.StartOffset + node.Start + calls[0].StartOffset, calls[0].Length);
+                region.After.StartOffset + start + calls[0].StartOffset, calls[0].Length);
             if (SameRange(invocation, expected) && SameRange(frame.Definition, MappedPresetDefinition(preset, change)))
                 return true;
         }

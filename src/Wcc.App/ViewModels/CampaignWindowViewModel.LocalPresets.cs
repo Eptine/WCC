@@ -43,7 +43,13 @@ public sealed partial class CampaignPresetCreationForm : ViewModelBase, IDisposa
     public string Name
     {
         get => _name;
-        set { if (IsNameReadOnly && _name.Length != 0) return; _nameExplicit = true; SetField(ref _name, value); }
+        set
+        {
+            if (IsNameReadOnly && _name.Length != 0) return;
+            _nameExplicit = true;
+            var previous = _name;
+            if (SetField(ref _name, value)) UpdateWmlHeader(previous);
+        }
     }
     public bool IsNameReadOnly { get; internal init; }
     public string WindowTitle => IsNameReadOnly ? "Edit campaign preset" : "Create campaign preset";
@@ -95,7 +101,7 @@ public partial class CampaignWindowViewModel
     public bool CanOpenCampaignPresets => (_project?.Campaign is not null || HasSelectedCampaignEntryBinding) && !IsCampaignFieldSaveBusy && !IsCampaignUiLoading;
     public IReadOnlyList<WccCampaignLocalPresetEntry> CampaignLocalPresets => _campaignPresetCatalog?.Entries ?? [];
     internal IReadOnlyList<WccCampaignLocalPresetCreationSpec> CampaignPresetDrafts => _campaignPresetDrafts.ToArray();
-    public string CampaignPresetGuidance => "Create reusable Side, Leader, Unit and Event presets for the whole package or this campaign. Save them before selecting them in a scenario.";
+    public string CampaignPresetGuidance => "Create reusable Side, Leader, Unit, Event, Item and WML presets for the whole package or this campaign. Save them before selecting them in a scenario.";
     public string? CampaignPresetCreationProblem
     {
         get
@@ -148,7 +154,7 @@ public partial class CampaignWindowViewModel
             var root = binding.Configuration.RootRevision!.Value;
             var visible = WccLibraryRevisionVisibility.GetVisibleRevisionIds(snapshot, root);
             var units = PresetUnitChoices(snapshot, visible, install);
-            if (role is WccCampaignLocalPresetRole.Unit or WccCampaignLocalPresetRole.Event)
+            if (role is WccCampaignLocalPresetRole.Unit or WccCampaignLocalPresetRole.Event or WccCampaignLocalPresetRole.Item or WccCampaignLocalPresetRole.WML)
                 return CreateContentPresetForm(role, id, storage, units, binding, Current);
             var previews = new WccPresetFieldImagePreviews(snapshot, root, source.Path, install, Current);
             var fields = new CampaignPresetFieldSession(role, plan, units, Current, previews.Get);

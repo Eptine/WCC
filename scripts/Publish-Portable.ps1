@@ -3,7 +3,7 @@ param(
     [ValidateSet('win-x64', 'linux-x64')]
     [string[]] $RuntimeIdentifiers = @('win-x64', 'linux-x64'),
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9.+-]{0,63}$')]
-    [string] $Version = '0.3',
+    [string] $Version = '0.4',
     [string] $OutputRoot,
     [string] $NuGetConfig,
     [ValidatePattern('^10\.0\.[0-9]+$')]
@@ -236,10 +236,10 @@ old Library/ folder and settings.json beside the new executable, including the h
 Library/.wcc-location.json file, owned content, resources and notices. Cache/ can be
 omitted. Keep the old installation until you have checked the copied data.
 Keep campaign folders, their assets and their complete .wcc/ directories together.
-WCC locates your copied v0.2 Library on startup and upgrades its analysis as it loads.
-WCC 0.3 upgrades a campaign's existing .wcc metadata when you open the campaign
-and keeps a backup of the original metadata. To keep using that campaign in v0.2,
-open a separate copy of the complete campaign folder in v0.3.
+WCC locates your copied Library on startup and refreshes available analysis from
+source. Version 0.4 preserves campaign metadata from 0.3 and upgrades older
+metadata on open, keeping a backup. To continue editing in an earlier WCC version,
+use a separate copy of the complete campaign folder for each version.
 External Wesnoth, add-on and campaign paths stay unchanged; reconfigure paths if those
 folders also moved. Updating WCC does not change a campaign's exact Core pin.
 

@@ -5,6 +5,7 @@ using System.Globalization;
 using System.Linq;
 using System.Threading.Tasks;
 using Wcc.Core.Scenarios;
+using Wcc.App.ViewModels.Wcc;
 
 namespace Wcc.App.ViewModels;
 
@@ -13,11 +14,21 @@ public sealed record EventDialogueTriggerChoice(WccScenarioEventTrigger Value, s
 /// <summary>A detached ordered event draft. Geometry never grants WML or Save authority.</summary>
 public sealed partial class EventNodeGraphWindowViewModel : ViewModelBase, IDisposable
 {
+    private ScenarioMapItemArtwork? _itemArtwork;
+    internal ScenarioMapItemArtwork? ItemArtwork
+    {
+        get => _itemArtwork;
+        set { if (SetField(ref _itemArtwork, value)) OnPropertyChanged(nameof(CanPickItemArtwork)); }
+    }
+    internal bool HasEventUnit => ShowsFilterCoordinates || _trigger == WccScenarioEventTrigger.Die;
+    internal string? PickupRemovalMatch { get; set; }
+    public bool CanPickItemArtwork => CanEdit && ItemArtwork is not null;
     private readonly ObservableCollection<EventDialogueNodeVm> _nodes = [];
     private readonly List<EventDialogueNodeVm> _chain = [];
     private readonly Func<bool> _isCurrent;
     private readonly Func<string, string?>? _validate;
     private readonly WccScenarioEventGraphSeed? _seed;
+    private readonly IReadOnlyList<string>? _coordinateParameters;
     private bool _disposed;
     private long _semanticVersion;
     private long _selectionVersion;
@@ -43,10 +54,12 @@ public sealed partial class EventNodeGraphWindowViewModel : ViewModelBase, IDisp
 
     public EventNodeGraphWindowViewModel(WccScenarioEventGraph graph, IReadOnlyList<string> speakerIds,
         Func<bool>? isCurrent = null, Func<string, string?>? validate = null, WccScenarioEventGraphSeed? seed = null,
-        IReadOnlyList<string>? declaredDifficultyDefines = null, IReadOnlyList<WccCampaignLocalPresetEntry>? knownUnitPresets = null)
+        IReadOnlyList<string>? declaredDifficultyDefines = null, IReadOnlyList<WccCampaignLocalPresetEntry>? knownUnitPresets = null,
+        IReadOnlyList<string>? coordinateParameters = null)
     {
         ArgumentNullException.ThrowIfNull(graph); ArgumentNullException.ThrowIfNull(speakerIds);
         _isCurrent = isCurrent ?? (() => true); _validate = validate; _seed = seed;
+        _coordinateParameters = coordinateParameters;
         _knownUnitPresets = Array.AsReadOnly((knownUnitPresets ?? []).ToArray());
         _trigger = graph.Trigger; _firstTimeOnly = graph.FirstTimeOnly; _eventId = graph.EventId;
         _turnNumber = graph.TurnNumber?.ToString(CultureInfo.InvariantCulture);
@@ -65,11 +78,16 @@ public sealed partial class EventNodeGraphWindowViewModel : ViewModelBase, IDisp
             new EventDialogueTriggerChoice(WccScenarioEventTrigger.Die, "Unit dies"),
             new EventDialogueTriggerChoice(WccScenarioEventTrigger.MoveTo, "Unit enters location")
         });
+        RememberActionSources(seed);
         TriggerNode = new(this, null); _nodes.Add(TriggerNode);
         foreach (var action in graph.Actions)
         { var node = new EventDialogueNodeVm(this, action); _nodes.Add(node); _chain.Add(node); }
         Nodes = new(_nodes); _selectedNode = TriggerNode; RefreshUnitChoices();
-        InitializeDifficultyRegions(graph, declaredDifficultyDefines); ArrangeNodes(); RefreshTargets();
+        InitializeDifficultyRegions(graph, declaredDifficultyDefines);
+        foreach (var node in _chain.ToArray()) RefreshFlowPaths(node);
+        if (seed is not null) ImportDifficultyBranches();
+        RestoreSharedChoiceCards(graph);
+        ArrangeNodes(); RefreshTargets();
     }
     public ReadOnlyObservableCollection<EventDialogueNodeVm> Nodes { get; }
     public EventDialogueNodeVm TriggerNode { get; }
@@ -82,26 +100,26 @@ public sealed partial class EventNodeGraphWindowViewModel : ViewModelBase, IDisp
     public bool CanApply => LocalProblem is null;
     public bool CanRemoveSelected => CanEdit && (SelectedRegion is not null || !SelectedNode.IsTrigger);
     public bool CanConnectSelected => CanEdit && SelectedRegion is null && !SelectedNode.IsTrigger && SelectedAfter is { } from && _connectionTargets.Contains(from);
-    public bool CanDisconnectSelected => CanEdit && SelectedRegion is null && !SelectedNode.IsTrigger && _chain.Contains(SelectedNode);
+    public bool CanDisconnectSelected => CanEdit && SelectedRegion is null && !SelectedNode.IsTrigger && FindSequence(SelectedNode) is not null && !SelectedNode.IsRawPath;
     public bool HasPendingConnection => _connectionSource is not null;
     public EventDialogueNodeVm? ConnectionSource => _connectionSource;
-    public double CanvasWidth => Math.Max(1100, Math.Max(_nodes.Max(node => node.X) + 220, _regions.Select(region => region.X + region.Width + 40).DefaultIfEmpty(0).Max()));
-    public double CanvasHeight => Math.Max(650, Math.Max(_nodes.Max(node => node.Y) + 160, _regions.Select(region => region.Y + region.Height + 40).DefaultIfEmpty(0).Max()));
+    public double CanvasWidth => Math.Max(Math.Max(1100, _expandedRight), Math.Max(_nodes.Max(node => node.HasFlowPaths ? JoinX(node) + 110 : node.X + 220), _regions.Select(region => region.X + region.Width + 40).DefaultIfEmpty(0).Max())) - CanvasLeft;
+    public double CanvasHeight => Math.Max(Math.Max(650, _expandedBottom), Math.Max(_nodes.Max(node => node.Y + node.CardHeight) + 90, _regions.Select(region => region.Y + region.Height + 40).DefaultIfEmpty(0).Max())) - CanvasTop;
     public double Zoom
     {
         get => _zoom;
         set
         {
-            if (!double.IsFinite(value) || !SetField(ref _zoom, Math.Clamp(value, 0.5, 2))) return;
+            if (!double.IsFinite(value) || !SetField(ref _zoom, Math.Clamp(value, _flowPaths.Count == 0 ? 0.5 : 0.2, 2))) return;
             OnPropertyChanged(nameof(ZoomLabel)); GeometryChanged?.Invoke(this, EventArgs.Empty);
         }
     }
     public string ZoomLabel => _zoom.ToString("0%", CultureInfo.InvariantCulture);
     public bool ShowPalette { get => _showPalette; set => SetField(ref _showPalette, value); }
-    public string Status => _status ?? LocalProblem ?? "Connected actions run in numbered order. Apply queues this event; Save writes the scenario.";
+    public string Status => _status ?? LocalProblem ?? "Ready to apply.";
     public string ConnectionHint => _connectionSource is { } from
-        ? "Choose the input dot of the action that should follow “" + from.Label + "”."
-        : "Connect an output arrow to an action input dot. Drag cards to arrange; Ctrl+wheel zooms.";
+        ? "Choose an input or add an action after “" + (PendingPort?.Label ?? from.Label) + "”."
+        : "Click an output to wire it. Click an input to disconnect its incoming paths.";
     public EventDialogueTriggerChoice SelectedTrigger
     {
         get => TriggerChoices.FirstOrDefault(choice => choice.Value == _trigger) ?? TriggerChoices[0];
@@ -110,8 +128,19 @@ public sealed partial class EventNodeGraphWindowViewModel : ViewModelBase, IDisp
     public bool FirstTimeOnly { get => _firstTimeOnly; set { if (CanEdit && SetField(ref _firstTimeOnly, value)) Changed(); } }
     public bool CanEditEventId => CanEdit && _seed is null;
     public string? EventId { get => _eventId; set { if (CanEditEventId && SetField(ref _eventId, value)) Changed(); } }
-    public string EventIdHint => _seed is null ? "Optional native event ID. Internal spaces are allowed; IDs are matched exactly. Leave blank for an unnamed event."
-        : "The captured event ID is preserved. Use RAW source to change it.";
+    public string EventIdHint
+    {
+        get
+        {
+            if (_coordinateParameters is { Count: > 0 })
+            {
+                const string placementHint = "Leave the ID blank to give each placement its own trigger. A fixed ID registers only the first handler with that ID in the scenario.";
+                return _seed is null ? placementHint : placementHint + " Use RAW WML to change the saved ID.";
+            }
+            return _seed is null ? "Optional native event ID. Internal spaces are allowed; IDs are matched exactly. Leave blank for an unnamed event."
+                : "The captured event ID is preserved. Use RAW source to change it.";
+        }
+    }
     public bool ShowsTurnNumber => _trigger == WccScenarioEventTrigger.Turn;
     public bool ShowsFilterUnit => _trigger is WccScenarioEventTrigger.Die or WccScenarioEventTrigger.MoveTo;
     public bool ShowsFilterCoordinates => _trigger == WccScenarioEventTrigger.MoveTo;
@@ -203,54 +232,62 @@ public sealed partial class EventNodeGraphWindowViewModel : ViewModelBase, IDisp
     {
         if (!CanEdit || !Enum.IsDefined(kind)) return null;
         if (_nodes.Count > WccScenarioEventGraphEditor.MaximumMessages) { _status = "This event view supports up to 128 action nodes."; RaiseState(); return null; }
-        var action = kind == WccScenarioEventActionKind.Message ? new WccScenarioEventAction(kind) { Speaker = "narrator", Text = "" } : new(kind);
+        var action = kind switch
+        {
+            WccScenarioEventActionKind.Message => new WccScenarioEventAction(kind) { Speaker = "narrator", Text = "" },
+            WccScenarioEventActionKind.DisableEvent => new(kind) { TargetEventId = EventId },
+            _ => new(kind)
+        };
         var node = new EventDialogueNodeVm(this, action);
-        node.SetPosition(ClampGeometry(x ?? 340), ClampGeometry(y ?? 200)); _nodes.Add(node); _selectedRegion = null; _selectedNode = node; _selectionVersion++;
+        node.SetPosition(ClampX(x ?? 340), ClampY(y ?? 200)); _nodes.Add(node); RefreshFlowPaths(node); _selectedRegion = null; _selectedNode = node; _selectionVersion++;
+        if (_connectionSource is { } pending && ConnectFlow(pending, _pendingPath, node)) return node;
         RefreshTargets(); ReconcileDifficultyRegions(); Changed(); return node;
     }
-    public bool BeginConnection(EventDialogueNodeVm from)
-    {
-        if (!CanEdit || !_nodes.Contains(from) || !from.IsTrigger && !_chain.Contains(from)) return false;
-        _selectedRegion = null; _selectedNode = from; _selectionVersion++; _connectionSource = from; _status = null; RaiseState(); GraphChanged?.Invoke(this, EventArgs.Empty); return true;
-    }
-    public void CancelConnection() { _connectionSource = null; _status = null; RaiseState(); GraphChanged?.Invoke(this, EventArgs.Empty); }
-    public bool Connect(EventDialogueNodeVm from, EventDialogueNodeVm to)
-    {
-        if (!CanEdit || !_nodes.Contains(from) || !_nodes.Contains(to) || to.IsTrigger || ReferenceEquals(from, to) || !from.IsTrigger && !_chain.Contains(from)) return false;
-        _chain.Remove(to); _chain.Insert(from.IsTrigger ? 0 : _chain.IndexOf(from) + 1, to);
-        _connectionSource = null; _selectedRegion = null; _selectedNode = to; _selectionVersion++; RefreshTargets(); ReconcileDifficultyRegions(); Changed(); return true;
-    }
+    public bool BeginConnection(EventDialogueNodeVm from) => BeginFlowConnection(from, null);
+    public void CancelConnection() { _connectionSource = null; _pendingPath = null; _status = null; RaiseState(); GraphChanged?.Invoke(this, EventArgs.Empty); }
+    public bool Connect(EventDialogueNodeVm from, EventDialogueNodeVm to) => ConnectFlow(from, null, to);
     public bool ConnectSelectedAfter() => SelectedAfter is { } from && Connect(from, SelectedNode);
-    public bool ConnectPendingTo(EventDialogueNodeVm to) => _connectionSource is { } from && Connect(from, to);
+    public bool ConnectPendingTo(EventDialogueNodeVm to) => _connectionSource is { } from
+        ? ConnectFlow(from, _pendingPath, to) : CutIncoming(to);
     public bool DisconnectSelected()
     {
         if (!CanDisconnectSelected) return false;
-        _chain.Remove(SelectedNode); _connectionSource = null; RefreshTargets(); ReconcileDifficultyRegions(); Changed(); return true;
+        FindSequence(SelectedNode)!.Remove(SelectedNode); SetParent(SelectedNode, null); _pendingPath = null; _connectionSource = null; RefreshTargets(); ReconcileDifficultyRegions(); Changed(); return true;
     }
 
     public bool RemoveSelected()
     {
         if (!CanRemoveSelected) return false;
         if (SelectedRegion is not null) return RemoveSelectedRegion();
-        var selected = SelectedNode; _chain.Remove(selected); _nodes.Remove(selected); _selectedNode = TriggerNode; _selectionVersion++;
+        if (_wires is not null) return RemoveWiredNode(SelectedNode);
+        var selected = SelectedNode; FindSequence(selected)?.Remove(selected); RemoveFlowTree(selected); _selectedNode = TriggerNode; _selectionVersion++;
         _connectionSource = null; RefreshTargets(); ReconcileDifficultyRegions(); Changed(); return true;
     }
     public bool MoveNode(EventDialogueNodeVm node, double x, double y)
     {
         if (!CanEdit || !_nodes.Contains(node) || !double.IsFinite(x) || !double.IsFinite(y)) return false;
-        node.SetPosition(ClampGeometry(x), ClampGeometry(y));
+        node.SetPosition(ClampX(x), ClampY(y));
         if (_regions.Count != 0) { ReconcileDifficultyRegions(); Changed(); }
         OnPropertyChanged(nameof(CanvasWidth)); OnPropertyChanged(nameof(CanvasHeight));
         GeometryChanged?.Invoke(this, EventArgs.Empty); return true;
     }
     public void ArrangeNodes()
     {
+        ResetCanvasViewport();
+        if (_wires is not null || _flowPaths.Count != 0 && _regions.Count == 0) { ArrangeWires(); return; }
+        if (_flowPaths.Count != 0) { ArrangeFlowTree(); return; }
         if (_regions.Count != 0) { ArrangeDifficultyRegions(); return; }
         var ordered = new[] { TriggerNode }.Concat(_chain).Concat(_nodes.Where(node => !node.IsTrigger && !_chain.Contains(node))).ToArray();
         for (var index = 0; index < ordered.Length; index++) ordered[index].SetPosition(40 + index * 230, 40);
         OnPropertyChanged(nameof(CanvasWidth)); OnPropertyChanged(nameof(CanvasHeight)); GeometryChanged?.Invoke(this, EventArgs.Empty);
     }
-    public WccScenarioEventGraph ToGraph() => new(_trigger, _chain.Select(node => node.ToAction()), _firstTimeOnly, _regions.Select(region => region.ToRegion()))
+    public WccScenarioEventGraph ToGraph()
+    {
+        if (_semanticVersion == 0 && _sharedCardOriginal is not null) return _sharedCardOriginal;
+        if (_wires is not null && !_sourceTopologyIntact) return CompileWires();
+        return MakeGraph(_chain.Select(node => node.ToAction()), _importedRegions ?? _regions.Select(region => region.ToRegion()));
+    }
+    private WccScenarioEventGraph MakeGraph(IEnumerable<WccScenarioEventAction> actions, IEnumerable<WccScenarioEventDifficultyRegion> regions) => new(_trigger, actions, _firstTimeOnly, regions)
     {
         EventId = EmptyToNull(EventId), TurnNumber = ShowsTurnNumber ? PositiveInteger(TurnNumber) : null,
         FilterUnitId = ShowsFilterUnit ? EmptyToNull(FilterUnitId) : null,
@@ -261,7 +298,7 @@ public sealed partial class EventNodeGraphWindowViewModel : ViewModelBase, IDisp
         text = null; problem = LocalProblem;
         if (problem is not null) return Refuse(problem);
         var version = _semanticVersion;
-        var rendered = WccScenarioEventGraphEditor.Render(ToGraph(), _seed, declaredDifficultyDefines: DeclaredDifficultyDefines, unitPresets: _knownUnitPresets);
+        var rendered = WccScenarioEventGraphEditor.RenderWithSources(ToGraph(), _actionSources, _seed, declaredDifficultyDefines: DeclaredDifficultyDefines, unitPresets: _knownUnitPresets, coordinateParameters: _coordinateParameters);
         if (!rendered.IsSuccess || rendered.Text is null) { problem = rendered.Diagnostic ?? "The event could not be rendered."; return Refuse(problem); }
         problem = _validate?.Invoke(rendered.Text);
         if (problem is null && (!CanEdit || version != _semanticVersion)) problem = "The event or scenario changed while checking it. Review the nodes and apply again.";
@@ -269,34 +306,43 @@ public sealed partial class EventNodeGraphWindowViewModel : ViewModelBase, IDisp
         text = rendered.Text; _status = "Event is ready to queue."; RaiseState(); return true;
     }
     public void RefreshAvailability() { RaiseState(); GraphChanged?.Invoke(this, EventArgs.Empty); }
-    internal int OrderOf(EventDialogueNodeVm node) => _chain.IndexOf(node) + 1;
+    internal int OrderOf(EventDialogueNodeVm node) => _wires is null ? (FindSequence(node)?.IndexOf(node) ?? -1) + 1 : 0;
     internal void ActionChanged() => Changed();
     private string? LocalProblem
     {
         get
         {
             if (!CanEdit) return "The scenario context changed. Reopen the event editor.";
-            if (_connectionSource is not null) return "Finish or cancel the current connection before applying.";
-            if (_nodes.FirstOrDefault(node => !node.IsTrigger && !_chain.Contains(node)) is { } disconnected)
+            if (_connectionSource is not null && _wires is null) return "Finish or cancel the current connection before applying.";
+            if (_nodes.FirstOrDefault(node => !node.IsTrigger && !FlowConnected(node)) is { } disconnected)
                 return "Connect action “" + disconnected.Label + "” before applying.";
-            if (_chain.Count == 0) return "Add an action and connect it to the trigger.";
+            if (GetSuccessor(TriggerNode) is null) return "Add an action and connect it to the trigger.";
+            if (_nodes.Select(node => node.ValidationProblem).FirstOrDefault(problem => problem is not null) is { } fieldProblem) return fieldProblem;
             if (_regionGeometryProblem is not null) return _regionGeometryProblem;
             if (_localValidationVersion != _semanticVersion)
             {
                 _localValidationVersion = _semanticVersion;
                 // This bounded, detached renderer is validation only. The supplied
                 // source reviewer remains mandatory at Apply and at scenario Save.
-                _localValidationProblem = WccScenarioEventGraphEditor.Render(ToGraph(), _seed, declaredDifficultyDefines: DeclaredDifficultyDefines, unitPresets: _knownUnitPresets).Diagnostic;
+                try
+                {
+                    _localValidationProblem = WccScenarioEventGraphEditor.RenderWithSources(ToGraph(), _actionSources, _seed, declaredDifficultyDefines: DeclaredDifficultyDefines, unitPresets: _knownUnitPresets, coordinateParameters: _coordinateParameters).Diagnostic;
+                }
+                catch (InvalidOperationException failure) when (_wires is not null)
+                {
+                    _localValidationProblem = failure.Message;
+                }
             }
             return _localValidationProblem;
         }
     }
-    private bool Refuse(string problem) { _status = problem; RaiseState(); return false; }
+    internal bool Refuse(string problem) { _status = problem; RaiseState(); return false; }
     private void RefreshTargets()
     {
-        _connectionTargets = Array.AsReadOnly(new[] { TriggerNode }.Concat(_chain).Where(node => !ReferenceEquals(node, SelectedNode)).ToArray());
-        var index = _chain.IndexOf(SelectedNode);
-        _selectedAfter = index > 0 ? _chain[index - 1] : index == 0 ? TriggerNode : _chain.LastOrDefault(node => !ReferenceEquals(node, SelectedNode)) ?? TriggerNode;
+        _connectionTargets = Array.AsReadOnly(_nodes.Where(node => !ReferenceEquals(node, SelectedNode) && !node.IsRawPath && FlowConnected(node) && !IsDescendant(node, SelectedNode)).ToArray());
+        var sequence = FindSequence(SelectedNode) ?? _chain;
+        var index = sequence.IndexOf(SelectedNode);
+        _selectedAfter = index > 0 ? sequence[index - 1] : index == 0 ? ParentPort(SelectedNode)?.Owner ?? TriggerNode : _chain.LastOrDefault(node => !ReferenceEquals(node, SelectedNode)) ?? TriggerNode;
     }
     private void Changed() { _semanticVersion++; _status = null; RaiseState(); GraphChanged?.Invoke(this, EventArgs.Empty); }
     private void RaiseState()
@@ -313,11 +359,10 @@ public sealed partial class EventNodeGraphWindowViewModel : ViewModelBase, IDisp
     }
     internal static int? PositiveInteger(string? text) => int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var value) && value > 0 ? value : null;
     private static string? EmptyToNull(string? value) => string.IsNullOrEmpty(value) ? null : value;
-    private static double Clamp(double value) => double.IsFinite(value) ? Math.Clamp(value, 0, 6000) : 0;
     public void Dispose() { if (_disposed) return; _disposed = true; _connectionSource = null; RaiseState(); }
 }
 
-public sealed class EventDialogueNodeVm : ViewModelBase
+public sealed partial class EventDialogueNodeVm : ViewModelBase
 {
     private readonly EventNodeGraphWindowViewModel _owner;
     private string _speaker;
@@ -329,6 +374,11 @@ public sealed class EventDialogueNodeVm : ViewModelBase
     private string? _toX;
     private string? _toY;
     private WccScenarioUnitInstanceSpec? _unit;
+    private string? _itemImage;
+    private string? _itemHalo;
+    private string? _itemName;
+    private string? _objectWml;
+    private string? _modifyUnitWml;
     private WccScenarioEventResult _result;
     private string? _delayMilliseconds;
     private string? _side;
@@ -338,18 +388,34 @@ public sealed class EventDialogueNodeVm : ViewModelBase
     internal EventDialogueNodeVm(EventNodeGraphWindowViewModel owner, WccScenarioEventAction? action)
     {
         _owner = owner; IsTrigger = action is null; Key = action?.Key ?? Guid.NewGuid(); Kind = action?.Kind ?? WccScenarioEventActionKind.Message;
+        if (IsChoice) _choiceSource = action!.ChoiceWml ?? WccEventChoice.New();
+        if (IsCondition) ReadCondition(action!.ConditionWml ?? WccEventConditional.New(WccEventConditional.Melee));
+        _targetEventId = action?.TargetEventId;
         _speaker = action?.Speaker ?? "narrator"; _text = action?.Text ?? ""; _caption = action?.Caption;
         _translateText = action?.TranslateText ?? true; _translateCaption = action?.TranslateCaption ?? true;
         _unitId = action?.UnitId; _toX = action?.ToX?.ToString(CultureInfo.InvariantCulture); _toY = action?.ToY?.ToString(CultureInfo.InvariantCulture);
         _unit = action?.Unit;
+        if (IsApplyEffects) _modifyUnitWml = action?.ModifyUnitWml ?? (owner.HasEventUnit
+            ? "[modify_unit]\n    [filter]\n        x,y=$x1,$y1\n    [/filter]\n[/modify_unit]"
+            : "[modify_unit]\n[/modify_unit]");
+        if (IsGiveObject) _objectWml = action?.ObjectWml ?? "[object]\n    duration=scenario\n[/object]";
+        if (IsItemAction)
+        {
+            _toX = action?.Item?.X ?? (owner.HasEventUnit ? "$x1" : null);
+            _toY = action?.Item?.Y ?? (owner.HasEventUnit ? "$y1" : null);
+            _itemImage = action?.Item is { } stored ? stored.Image : IsRemoveItem ? owner.PickupRemovalMatch : null;
+            _itemHalo = action?.Item?.Halo;
+            _itemName = action?.Item?.Name;
+        }
         _result = action?.Result ?? WccScenarioEventResult.Victory;
         _delayMilliseconds = action?.DelayMilliseconds?.ToString(CultureInfo.InvariantCulture);
         _side = action?.Side?.ToString(CultureInfo.InvariantCulture); _amount = action?.Amount?.ToString(CultureInfo.InvariantCulture);
+        InitTargets(action);
     }
     public Guid Key { get; }
     public WccScenarioEventActionKind Kind { get; }
     public bool IsTrigger { get; }
-    public bool IsMessage => !IsTrigger && Kind == WccScenarioEventActionKind.Message;
+    public bool IsMessage => !IsTrigger && !IsRawPath && !IsDifficultyBranch && Kind == WccScenarioEventActionKind.Message;
     public bool IsMoveUnit => !IsTrigger && Kind == WccScenarioEventActionKind.MoveUnit;
     public bool IsEndLevel => !IsTrigger && Kind == WccScenarioEventActionKind.EndLevel;
     public bool IsSpawnUnit => !IsTrigger && Kind == WccScenarioEventActionKind.SpawnUnit;
@@ -359,25 +425,66 @@ public sealed class EventDialogueNodeVm : ViewModelBase
     public bool IsWait => !IsTrigger && Kind == WccScenarioEventActionKind.Wait;
     public bool IsScrollCamera => !IsTrigger && Kind == WccScenarioEventActionKind.ScrollCamera;
     public bool IsAdjustGold => !IsTrigger && Kind == WccScenarioEventActionKind.AdjustGold;
-    public bool HasCoordinates => IsMoveUnit || IsScrollCamera;
+    public bool IsCreateItem => !IsTrigger && Kind == WccScenarioEventActionKind.CreateItem;
+    private string? _targetEventId;
+    public bool IsDisableEvent => !IsTrigger && Kind == WccScenarioEventActionKind.DisableEvent;
+    public string? TargetEventId { get => _targetEventId; set { if (CanEdit && IsDisableEvent && SetField(ref _targetEventId, value)) _owner.ActionChanged(); } }
+    public bool IsRemoveItem => !IsTrigger && Kind == WccScenarioEventActionKind.RemoveItem;
+    public bool IsItemAction => IsCreateItem || IsRemoveItem;
+    public bool IsApplyEffects => !IsTrigger && Kind == WccScenarioEventActionKind.ApplyEffects;
+    public string? ModifyUnitWml { get => _modifyUnitWml; set => SetEffectsWml(value); }
+    public bool IsGiveObject => !IsTrigger && Kind == WccScenarioEventActionKind.GiveObject;
+    public string? ObjectWml { get => _objectWml; set { if (CanEdit && IsGiveObject && SetField(ref _objectWml, value)) _owner.ActionChanged(); } }
+    public bool CanUseTriggerLocation => IsItemAction && _owner.HasEventUnit;
+    public string TriggerLocationLabel => IsRemoveItem && _owner.PickupRemovalMatch is not null ? "This item" : "Trigger hex";
+    public string? ItemXText { get => DisplayCoordinate(ToX, "$x1"); set => ToX = DefaultCoordinate(value, "$x1"); }
+    public string? ItemYText { get => DisplayCoordinate(ToY, "$y1"); set => ToY = DefaultCoordinate(value, "$y1"); }
+    public string ItemXHint => CanUseTriggerLocation ? TriggerLocationLabel : "X";
+    public string ItemYHint => CanUseTriggerLocation ? TriggerLocationLabel : "Y";
+    private string? DisplayCoordinate(string? value, string variable) => CanUseTriggerLocation && value == variable ? null : value;
+    private string? DefaultCoordinate(string? value, string variable) => CanUseTriggerLocation && string.IsNullOrEmpty(value) ? variable : value;
+    internal void UseTriggerLocation()
+    {
+        if (!CanEdit || !CanUseTriggerLocation) return;
+        _toX = "$x1";
+        _toY = "$y1";
+        if (IsRemoveItem && _owner.PickupRemovalMatch is { } selector) _itemImage = selector;
+        OnPropertyChanged(nameof(ItemImage));
+        _owner.ActionChanged();
+    }
+    public bool HasCoordinates => IsMoveUnit || IsScrollCamera || IsItemAction;
+    public string? ItemImage { get => _itemImage; set { if (CanEdit && IsItemAction && SetField(ref _itemImage, EmptyToNull(value))) _owner.ActionChanged(); } }
+    public string? ItemHalo { get => _itemHalo; set { if (CanEdit && IsCreateItem && SetField(ref _itemHalo, EmptyToNull(value))) _owner.ActionChanged(); } }
+    public string? ItemName { get => _itemName; set { if (CanEdit && IsCreateItem && SetField(ref _itemName, EmptyToNull(value))) _owner.ActionChanged(); } }
+    private static string? EmptyToNull(string? value) => string.IsNullOrEmpty(value) ? null : value;
     public bool CanEdit => _owner.CanEdit && !IsTrigger;
     public bool IsSelected => _owner.SelectedRegion is null && ReferenceEquals(_owner.SelectedNode, this);
-    public bool IsConnected => IsTrigger || _owner.OrderOf(this) > 0;
+    public bool IsConnected => _owner.FlowConnected(this);
     public bool IsConnectionSource => ReferenceEquals(_owner.ConnectionSource, this);
-    public bool CanStartConnection => _owner.CanEdit && IsConnected;
-    public bool CanAcceptConnection => _owner.CanEdit && !IsTrigger && _owner.ConnectionSource is { } from && !ReferenceEquals(from, this);
+    public bool CanStartConnection => _owner.CanEdit;
+    public bool CanAcceptConnection => _owner.CanEdit && !IsTrigger && (_owner.ConnectionSource != this || IsChoice);
     public int Order => _owner.OrderOf(this);
     public double X => _x;
     public double Y => _y;
-    public string KindLabel => IsTrigger ? _owner.SelectedTrigger.Label : Kind switch
-    { WccScenarioEventActionKind.Message => "Message", WccScenarioEventActionKind.MoveUnit => "Move unit",
+    public string KindLabel => IsDifficultyBranch ? "Difficulty" : IsRawPath ? "WML actions" : IsChoice ? "Player choice" : IsTrigger ? _owner.SelectedTrigger.Label : Kind switch
+    { WccScenarioEventActionKind.DisableEvent => "Disable event", WccScenarioEventActionKind.Condition => "Filter",
+        WccScenarioEventActionKind.Message => "Message", WccScenarioEventActionKind.MoveUnit => "Move unit",
         WccScenarioEventActionKind.SpawnUnit => "Spawn unit", WccScenarioEventActionKind.Wait => "Wait", WccScenarioEventActionKind.ScrollCamera => "Scroll camera",
+        WccScenarioEventActionKind.CreateItem => "Create item", WccScenarioEventActionKind.RemoveItem => "Remove item",
+        WccScenarioEventActionKind.GiveObject => "Apply object to unit",
+        WccScenarioEventActionKind.ApplyEffects => "Apply effects to unit",
+        WccScenarioEventActionKind.HarmUnit => "Damage unit", WccScenarioEventActionKind.KillUnit => "Kill unit",
+        WccScenarioEventActionKind.AttackUnit => "Unit attacks unit",
         WccScenarioEventActionKind.AdjustGold => "Adjust gold", _ => "End scenario" };
-    public string Title => IsTrigger ? KindLabel : (IsConnected ? Order + ". " : "") + KindLabel;
+    public string Title => IsTrigger ? KindLabel : (IsConnected && Order > 0 ? Order + ". " : "") + KindLabel;
     public string Label => Title + (IsMessage ? " — " + Speaker : IsMoveUnit ? " — " + UnitId : IsEndLevel ? " — " + Result : IsWait ? " — " + DelayMilliseconds + " ms" : IsAdjustGold ? " — side " + Side : "");
-    public string ConnectionLabel => IsTrigger ? "Trigger" : IsConnected ? "Connected · " + Order : "Not connected";
-    public string PreviewText => IsTrigger ? _owner.TriggerHint : IsSpawnUnit ? UnitSummary : IsMoveUnit ? (UnitId ?? "Choose a unit ID") + " → " + (ToX ?? "?") + ", " + (ToY ?? "?")
+    public string ConnectionLabel => IsTrigger ? "Trigger" : !IsConnected ? "Not connected" : Order == 0 ? "Connected" : (_owner.ParentPort(this)?.Label ?? "Connected") + " · " + Order;
+    public string PreviewText => IsDifficultyBranch ? "Follow the selected campaign difficulty." : IsRawPath ? RawPathBody!.Trim() : IsChoice ? ChoicePrompt : IsDisableEvent ? TargetEventId ?? "Enter event ID" : IsCondition ? ConditionSummary : IsTrigger ? _owner.TriggerHint : IsSpawnUnit ? UnitSummary : IsMoveUnit ? (UnitId ?? "Choose a unit ID") + " → " + (ToX ?? "?") + ", " + (ToY ?? "?")
         : IsEndLevel ? Result + " · ends scenario" : IsWait ? (DelayMilliseconds ?? "?") + " ms"
+        : IsItemAction ? (ItemImage ?? ItemHalo ?? (IsRemoveItem ? "All items" : "Choose artwork")) + " · " + (CanUseTriggerLocation && ToX == "$x1" && ToY == "$y1" ? TriggerLocationLabel : (ToX ?? "?") + ", " + (ToY ?? "?"))
+        : IsHarm ? Damage + " damage" : IsKill ? "Remove matching units" : IsAttack ? "Attack an enemy in weapon range"
+        : IsApplyEffects ? "Change the matching unit directly"
+        : IsGiveObject ? "Apply the object's effects"
         : IsScrollCamera ? "Camera → " + (ToX ?? "?") + ", " + (ToY ?? "?")
         : IsAdjustGold ? "Side " + (Side ?? "?") + " · " + (Amount ?? "?") + " gold" : Speaker + ": " + (Text.Length <= 70 ? Text : Text[..70] + "…");
     public IReadOnlyList<string> SpeakerChoices => _owner.SpeakerChoices;
@@ -429,9 +536,20 @@ public sealed class EventDialogueNodeVm : ViewModelBase
         if (!CanEdit || !IsSpawnUnit) return;
         _unit = unit; _side = side.ToString(CultureInfo.InvariantCulture); _owner.ActionChanged();
     }
-    internal WccScenarioEventAction ToAction() => Kind switch
+    internal WccScenarioEventAction ToAction() => _owner.RenderFlowAction(this, ShallowAction());
+    internal WccScenarioEventAction ShallowAction() => Kind switch
     {
-        WccScenarioEventActionKind.Message => new(Kind) { Key = Key, Speaker = Speaker, Text = Text, Caption = Caption, TranslateText = TranslateText, TranslateCaption = TranslateCaption },
+        WccScenarioEventActionKind.ApplyEffects => new(Kind) { Key = Key, ModifyUnitWml = UnitTarget?.Invalid == true ? null : ModifyUnitWml },
+        WccScenarioEventActionKind.HarmUnit or WccScenarioEventActionKind.KillUnit or WccScenarioEventActionKind.AttackUnit
+            => new(Kind) { Key = Key, Combat = CombatAction() },
+        WccScenarioEventActionKind.GiveObject => new(Kind) { Key = Key, ObjectWml = ObjectWml },
+        WccScenarioEventActionKind.CreateItem or WccScenarioEventActionKind.RemoveItem => new(Kind)
+            { Key = Key, Item = new(ToX, ToY, ItemImage, ItemHalo, ItemName) },
+        WccScenarioEventActionKind.DisableEvent => new(Kind) { Key = Key, TargetEventId = TargetEventId },
+        WccScenarioEventActionKind.DialogueChoice => new(Kind) { Key = Key, ChoiceWml = speakerIncomplete ? null : _choiceSource, RandomSpeakerType = randomSpeakerType },
+        WccScenarioEventActionKind.Condition => new(Kind) { Key = Key, ConditionWml = _incompleteCondition ? null : _conditionSource },
+        WccScenarioEventActionKind.Message => new(Kind) { Key = Key, Speaker = speakerIncomplete ? "" : string.IsNullOrEmpty(Speaker) ? null : Speaker,
+            SpeakerType = speakerType, RandomSpeakerType = randomSpeakerType, Text = Text, Caption = Caption, TranslateText = TranslateText, TranslateCaption = TranslateCaption },
         WccScenarioEventActionKind.MoveUnit => new(Kind) { Key = Key, UnitId = UnitId, ToX = EventNodeGraphWindowViewModel.PositiveInteger(ToX), ToY = EventNodeGraphWindowViewModel.PositiveInteger(ToY) },
         WccScenarioEventActionKind.SpawnUnit => new(Kind) { Key = Key, Unit = _unit, Side = EventNodeGraphWindowViewModel.PositiveInteger(Side) },
         WccScenarioEventActionKind.Wait => new(Kind) { Key = Key, DelayMilliseconds = EventNodeGraphWindowViewModel.PositiveInteger(DelayMilliseconds) },
@@ -442,8 +560,9 @@ public sealed class EventDialogueNodeVm : ViewModelBase
     };
     internal void Refresh()
     {
+        OnPropertyChanged(nameof(Fields)); OnPropertyChanged(nameof(ValidationProblem)); OnPropertyChanged(nameof(NeedsAttention));
         foreach (var property in new[] { nameof(Title), nameof(Label), nameof(ConnectionLabel), nameof(PreviewText), nameof(Order), nameof(IsConnected), nameof(IsSelected),
             nameof(IsConnectionSource), nameof(CanEdit), nameof(CanStartConnection), nameof(CanAcceptConnection), nameof(Speaker), nameof(Text), nameof(Caption),
-            nameof(SpeakerChoices), nameof(UnitChoices), nameof(Unit), nameof(UnitSummary), nameof(DelayMilliseconds), nameof(Side), nameof(Amount), nameof(TranslateText), nameof(TranslateCaption), nameof(UnitId), nameof(ToX), nameof(ToY), nameof(Result) }) OnPropertyChanged(property);
+            nameof(SpeakerChoices), nameof(UnitChoices), nameof(Unit), nameof(UnitSummary), nameof(DelayMilliseconds), nameof(Side), nameof(Amount), nameof(TranslateText), nameof(TranslateCaption), nameof(UnitId), nameof(ToX), nameof(ToY), nameof(ItemXText), nameof(ItemYText), nameof(ItemXHint), nameof(ItemYHint), nameof(CanUseTriggerLocation), nameof(TriggerLocationLabel), nameof(Result) }) OnPropertyChanged(property);
     }
 }

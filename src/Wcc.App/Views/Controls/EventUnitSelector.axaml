@@ -1,0 +1,17 @@
+<UserControl xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:vm="using:Wcc.App.ViewModels" x:Class="Wcc.App.Views.Controls.EventUnitSelector" x:DataType="vm:EventUnitSelectorVm">
+  <StackPanel Spacing="3">
+    <WrapPanel>
+      <TextBlock Text="{Binding Label}" VerticalAlignment="Center" MinWidth="62" Margin="0,0,6,0"/>
+      <ComboBox ItemsSource="{Binding Modes}" SelectedItem="{Binding Mode,Mode=TwoWay}" Classes.eventInvalid="{Binding Invalid}" MinWidth="135"/>
+      <Grid ColumnDefinitions="*,Auto" IsVisible="{Binding HasValue}" Margin="5,0,0,0">
+        <AutoCompleteBox Name="UnitValue" MinWidth="145" Text="{Binding Value,Mode=TwoWay}" ItemsSource="{Binding Suggestions}"
+            Classes.eventInvalid="{Binding Invalid}" FilterMode="ContainsOrdinal" MinimumPrefixLength="0" Watermark="Choose or enter ID"/>
+        <Button Grid.Column="1" Content="▾" Click="OpenSuggestions" ToolTip.Tip="Show known IDs"/>
+      </Grid>
+    </WrapPanel>
+    <TextBox IsVisible="{Binding HasRaw}" Text="{Binding Value,Mode=TwoWay}" Classes.eventInvalid="{Binding Invalid}"
+        Watermark="WML inside [filter]" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="64"/>
+    <TextBlock IsVisible="{Binding HasHint}" Text="{Binding Hint}" TextWrapping="Wrap" FontSize="11" Opacity="0.7"/>
+  </StackPanel>
+</UserControl>

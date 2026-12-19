@@ -17,19 +17,20 @@ internal static class EventGraphUnitPicker
         Func<Wcc.Core.Scenarios.WccScenarioEventAction, UnitPlacementWindowViewModel?> create, Func<bool> current,
         Func<ScenarioMapPreviewVm?> currentMap)
     {
-        model.SpawnUnitEditor = async action =>
+        window.SetSpawnUnitFactory(action =>
         {
             if (!current() || !ReferenceEquals(window.DataContext, model)) return null;
-            using var unit = create(action);
-            if (unit is null || !unit.CanEdit) return null;
-            var picker = new UnitPlacementWindow(unit);
+            var unit = create(action);
+            if (unit is null) return null;
+            if (!unit.CanEdit) { unit.Dispose(); return null; }
+            var spawnNode = model.SelectedNode;
             var sourceMap = currentMap();
             var graphCoordinatePicker = model.CoordinatePicker;
             if (sourceMap is { Map: { HasErrors: false, PlayableWidth: > 0, PlayableHeight: > 0 } })
             {
                 bool MapCurrent() => current() && ReferenceEquals(currentMap(), sourceMap) &&
                     ReferenceEquals(model.CoordinatePicker, graphCoordinatePicker) &&
-                    ReferenceEquals(window.DataContext, model) && ReferenceEquals(picker.DataContext, unit);
+                    ReferenceEquals(window.DataContext, model) && ReferenceEquals(model.SelectedNode, spawnNode) && model.SelectedRegion is null;
                 unit.CoordinatePicker = async (x, y) =>
                 {
                     if (!MapCurrent()) return null;
@@ -38,18 +39,14 @@ internal static class EventGraphUnitPicker
                     using var coordinate = new ScenarioMapCoordinatePickerViewModel(sourceMap,
                         new("Choose a playable hex for the spawned unit.", initial));
                     var coordinateWindow = new ScenarioMapCoordinatePickerWindow(coordinate);
-                    await coordinateWindow.ShowDialog(picker);
+                    await coordinateWindow.ShowDialog(window);
                     var selected = await coordinate.Completion;
                     if (!selected.IsConfirmed || !MapCurrent()) return null;
                     var point = selected.Selection!.Coordinate;
                     return (point.X, point.Y);
                 };
             }
-            await picker.ShowDialog(window);
-            if (!current() || !unit.HasCurrentContext || !ReferenceEquals(window.DataContext, model) || picker.ResultPlacement is not { } result ||
-                !int.TryParse(result.Side.Key, NumberStyles.None, CultureInfo.InvariantCulture, out var side) || side < 1 ||
-                result.Spec.DifficultyDefine is not null) return null;
-            return action with { Side = side, Unit = result.Spec };
-        };
+            return unit;
+        });
     }
 }

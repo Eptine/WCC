@@ -31,7 +31,10 @@ public partial class ScenarioWindowViewModel
         lock (_wccInitialFieldRefreshGate)
         {
             problem = null;
-            if (!HasWccInlineDrafts && !HasWccMusicScheduleDrafts && !HasWccSideFlagDrafts && !HasWccEventDrafts && !HasWccSideTopologyDrafts && !HasWccLeaderAdditionDrafts && !HasWccInitialUnitDrafts && !HasWccStoryDraft) return null;
+            if (!HasWccInlineDrafts && !HasWccMusicScheduleDrafts && !HasWccSideFlagDrafts && !HasMapOrEventDrafts && !HasWccSideTopologyDrafts && !HasWccLeaderAdditionDrafts && !HasWccInitialUnitDrafts && !HasWccStoryDraft) return null;
+            var items = _mapItemEdits;
+            if (items is not null && EventBindingProblem(items.Binding) is { } itemProblem)
+            { problem = itemProblem; return null; }
             if (_changingWccDifficultyDrafts)
             { problem = "The pending difficulty fields are changing; finish the current input before saving."; return null; }
             if (IsWccInlineSaveBusy || WccFieldEditSession.IsBusy)
@@ -82,7 +85,7 @@ public partial class ScenarioWindowViewModel
             if (HasWccStoryDraft && !TryCaptureWccStoryContribution(source, out story, out problem)) return null;
             if (!TryCaptureWccDifficultyFields(source, out var difficultyFields, out problem)) return null;
             var state = _wccInlineDraftState;
-            if (state is null || settings is not null || difficultyFields.Count != 0 || topology is not null || leaders is not null || units is not null || story is not null)
+            if (state is null || items is not null || settings is not null || difficultyFields.Count != 0 || topology is not null || leaders is not null || units is not null || story is not null)
             {
                 if (!HasCurrentStaticScalarProjection || _staticScenarioOwner is not { } owner)
                 { problem = "The scenario has no unique captured initial owner for combined Save. Reload its source."; return null; }
@@ -113,7 +116,7 @@ public partial class ScenarioWindowViewModel
                         ReferenceEquals(host, _sourceHostSession) && ReferenceEquals(snapshot, _macroLibrarySnapshot) &&
                         ReferenceEquals(plan, _sourceEvaluationPlan) && _staticRootRevisionSelection?.RootRevisionId == root.RootRevisionId &&
                         (!IsReadOnly || CanUseSelectedScenarioDrafts) && _sourceHostSession.CanWrite && !_hasAuthoredSourceChanges && !_externalSourceChangesPending &&
-                        profile == _wesnothSourceProfileIdentity && drafts.SequenceEqual(_wccInlineDrafts) &&
+                        profile == _wesnothSourceProfileIdentity && drafts.SequenceEqual(_wccInlineDrafts) && ReferenceEquals(items, _mapItemEdits) &&
                         source.Text == _pristineLoadedSourceText && source.Text == asset.RawTextSnapshot &&
                         (drafts.Length == 0 || GetWccInlineBindingProblem() is null) &&
                         (units is null || (unitsCompleted ? !HasWccInitialUnitDrafts : IsCurrentInitialUnitContribution(units)));
@@ -187,6 +190,7 @@ public partial class ScenarioWindowViewModel
                         (flags is not null && HasWccSideFlagDrafts) || (events is not null && HasWccEventDrafts) ||
                         (topology is not null && HasWccSideTopologyDrafts) || (leaders is not null && HasWccLeaderAdditionDrafts) ||
                         (story is not null && HasWccStoryDraft)) return false;
+                    _mapItemEdits = null;
                     _wccInlineDrafts.Clear();
                     _wccInlineDraftState = null;
                     _wccInlineDraftAsset = null;
@@ -270,7 +274,9 @@ public partial class ScenarioWindowViewModel
                     WccFieldEditSession.Invalidate();
                 }
             }
-            var request = new WccProjectSourceEditRequest(source, fields, settings, difficultyFields: difficultyFields,
+            var mapPatches = items?.Edits.Patches.Select(p => new WccAuthoredSourcePatch(
+                new(source, items.Binding.Range.StartOffset + p.Start, p.Length), p.ReplacementText) { IsMapItemEdit = true }).ToArray();
+            var request = new WccProjectSourceEditRequest(source, fields, settings, mapPatches, difficultyFields: difficultyFields,
                 sideTopology: topology?.Edit, leaderAdditions: leaders?.Edits)
             {
                 StoryEdit = story?.Edit,

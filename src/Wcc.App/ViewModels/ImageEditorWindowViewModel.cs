@@ -501,7 +501,7 @@ public sealed class ImageEditorModifierVm : ViewModelBase
     public double LayerOpacity => IsOverridden || !IsEnabled ? 0.48 : 1;
     public bool CanEditArguments => Name.Length > 0;
     public string Arguments { get => _arguments; set { if (CanEditArguments && SetField(ref _arguments, value ?? "")) OnPropertyChanged(nameof(Label)); } }
-    public string VisibilityIcon => "avares://Wcc.App/Assets/Wcc/Icons/ImageEditor/visibility_" + (IsEnabled ? "visible" : "hidden") + ".png";
+    public string VisibilityIcon => "avares://Wcc.App/Assets/Wcc/Icons/Buttons/visibility_" + (IsEnabled ? "show" : "hide") + ".png";
     public bool IsEnabled { get => _enabled; set { if (SetField(ref _enabled, value)) { OnPropertyChanged(nameof(LayerOpacity)); OnPropertyChanged(nameof(VisibilityIcon)); } } }
     public string Label => Name + "(" + Arguments + ")";
     public WccImageFunctionStep ToStep() => (_name == _original.Name && _arguments == _original.Arguments ? _original : WccImageFunctionStep.Create(Name, _arguments)) with { IsEnabled = _enabled };

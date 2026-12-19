@@ -59,7 +59,7 @@ public sealed class UnitAnimationVm
         : $"{Label.TypePrefix} {VariantMarker}";
 
     public string AnimationName => IsUnitAppearance ? "Unit appearance (image + halo)" : Label.Name;
-    public string AnimationTypeIconUri => $"avares://Wcc.App/Assets/Wcc/Icons/AnimationEditor/{AnimationEditorWindowViewModel.IconForAnimation(PreviewDocument)}.png";
+    public string AnimationTypeIconUri => $"avares://Wcc.App/Assets/Wcc/Icons/AnimationEditor/Type/{AnimationEditorWindowViewModel.IconForAnimation(PreviewDocument)}.png";
     public string DirectionSuffix => Label.DirectionSuffix;
 
     public string MacroOrigin => MacroProvenance is null

@@ -15,12 +15,16 @@ public partial class ScenarioWindowViewModel
     private string? _initialMapConditionalAdvisory;
     private ScenarioMapPreviewVm? _capturedScenarioOverlayPreview;
     private WccCapturedScenarioPreview? _capturedEventSourcePreview;
+    private ScenarioMapPreviewVm? _ordinaryItemMap;
 
     private void RevokeCapturedScenarioOverlays()
     {
+        var itemMap = _ordinaryItemMap;
         var captured = _capturedScenarioOverlayPreview;
+        _ordinaryItemMap = null;
         _capturedScenarioOverlayPreview = null;
         _capturedEventSourcePreview = null;
+        itemMap?.ClearCapturedItemPreview();
         if (captured is not null && ReferenceEquals(MapPreview, captured)) MapPreview = null;
     }
 
@@ -74,8 +78,37 @@ public partial class ScenarioWindowViewModel
         // Complete current WCC evaluation has already selected these initial
         // branches. This is diagnostic cleanup, never event/spatial authority.
         if (!ClearEvaluatedInitialMapAdvisory(IsCurrent, preview)) return;
-        if (captured is null && HasMapPreview && CanRetainDirectRawMapData(owner, document, source)) return;
-        if (captured is null && mapSource.IsResolved && SameCapturedMap(preview, mapSource)) return;
+        var ordinaryItems = captured is null && !_campaignEntryInspectionOnly && !owner.IsAmended &&
+            _sourceHostSession.Scope == WccEditorSessionScope.Project && _sourceEvaluationPlan is not null &&
+            _staticScenarioTopologyProjection is { } ordinaryProjection
+            ? WccCapturedScenarioPreview.CreateItems(range, ordinaryProjection, owner, preview.ItemCount > 0) : null;
+        if (!IsCurrent()) return;
+        void PublishItems(ScenarioMapPreviewVm target)
+        {
+            if (ordinaryItems is null || !ReferenceEquals(target, MapPreview) || !IsCurrent()) return;
+            var showingDraft = ReferenceEquals(target, _eventOverlayPreview) && HasMapOrEventDrafts;
+            var originalEvents = showingDraft ? _eventOverlayBaseline : target.EventProjection;
+            var originalSpatial = showingDraft ? _eventOverlaySpatialBaseline : target.SpatialProjection;
+            if (originalEvents is null || originalSpatial is null) return;
+            var matches = MatchAuthoredItemEvents(originalEvents, ordinaryItems, range);
+            _ordinaryItemMap = target;
+            target.ReplaceCapturedItemPreview(ordinaryItems.Spatial, ordinaryItems.Events, matches, originalSpatial, originalEvents);
+            if (showingDraft)
+            {
+                _eventItemBaseline = (ordinaryItems.Spatial, ordinaryItems.Events, matches);
+                if (!PublishPendingItemScene(target) && (_eventSourceBinding ?? _mapItemEdits?.Binding) is { } binding &&
+                    TryBuildEventDraftSource(binding, out _, out var patches, out _))
+                    RetainCapturedMapPresets(target, new(binding.Range.Text, patches.Select(p =>
+                        new WccScenarioFieldSourcePatch(p.Start - binding.Range.StartOffset, p.Length, p.Text)).ToArray()),
+                        ordinaryItems.Spatial, ordinaryItems.Events);
+            }
+        }
+        if (captured is null && (HasMapPreview && CanRetainDirectRawMapData(owner, document, source)
+            || mapSource.IsResolved && SameCapturedMap(preview, mapSource)))
+        {
+            PublishItems(preview);
+            return;
+        }
 
         preview.EndCoordinateSelectionForMapChange();
         if (!IsCurrent()) return;
@@ -98,6 +131,7 @@ public partial class ScenarioWindowViewModel
             captured?.Events ?? preview.EventProjection, _initialMapOverlayDiagnostics, IsCurrent, preview);
         if (retainAuthoredEvents) PublishMapPreviewRetainingAuthoredEvents(Publish, IsCurrent);
         else Publish();
+        if (ordinaryItems is not null && MapPreview is { } ordinary) PublishItems(ordinary);
         if (captured is not null && MapPreview is { } published && ReferenceEquals(published.EventProjection, captured.Events))
         {
             if (IsCurrent())
@@ -110,6 +144,63 @@ public partial class ScenarioWindowViewModel
             }
             else MapPreview = null;
         }
+    }
+
+    private static IReadOnlyDictionary<string, string> MatchAuthoredItemEvents(ScenarioEventProjection authored,
+        WccCapturedScenarioPreview captured, WmlStaticSourceRange scenario)
+    {
+        var source = scenario.Source;
+        var byLine = authored.Events.Where(entry => entry.CanEditRaw && entry.AuthoritativeLine.HasValue &&
+            entry.SourceKind == ScenarioEventSourceKind.Literal).ToLookup(entry => entry.AuthoritativeLine!.Value);
+        var matches = new Dictionary<string, string>(StringComparer.Ordinal);
+        var ranges = captured.Events.Events.Select(entry =>
+            (entry, range: captured.TryGetAuthoredEventSource(entry, out var range) ? range : null))
+            .Where(item => item.range is not null).OrderBy(item => item.range!.StartOffset);
+        var offset = 0;
+        var line = 1;
+        foreach (var item in ranges)
+        {
+            var range = item.range!;
+            line += source.Text.AsSpan(offset, range.StartOffset - offset).Count('\n');
+            offset = range.StartOffset;
+            var rows = byLine[line].Take(2).ToArray();
+            if (rows.Length == 1 && string.Equals(rows[0].EffectiveRawWml.ReplaceLineEndings("\n").Trim(),
+                    range.Text.ReplaceLineEndings("\n").Trim(), StringComparison.Ordinal))
+                matches.Add(rows[0].Id, item.entry.Id);
+        }
+        // Generated handlers can share an ID, a trigger, and even identical artwork.
+        // Match across projections only inside the same physical scenario call.
+        var authoredGroups = authored.Events.Where(entry => entry.ItemInvocationId is not null)
+            .GroupBy(entry => entry.ItemInvocationId!)
+            .Select(group => (call: authored.MacroExpansion?.FindProvenance(group.Key), events: group))
+            .Where(item => item.call is not null)
+            .ToLookup(item => (item.call!.InvocationLineIndex, item.call.RawInvocation.Trim()));
+        var calls = captured.Spatial.Entries.Where(entry => entry.ItemSource is not null && entry.ItemInvocation is not null)
+            .Select(entry => (entry.ItemInvocationId, Source: entry.ItemSource!)).Distinct()
+            .OrderBy(item => item.Source.ScenarioOffset);
+        var capturedGroups = captured.Events.Events.Where(entry => entry.ItemInvocationId is not null)
+            .ToLookup(entry => entry.ItemInvocationId!);
+        var scenarioText = scenario.Text;
+        int previousOffset = 0, invocationLine = 0;
+        foreach (var group in calls)
+        {
+            var start = group.Source.ScenarioOffset;
+            if (start < previousOffset || start > scenarioText.Length - group.Source.Text.Length ||
+                !scenarioText.AsSpan(start, group.Source.Text.Length).SequenceEqual(group.Source.Text)) continue;
+            invocationLine += scenarioText.AsSpan(previousOffset, start - previousOffset).Count('\n');
+            previousOffset = start;
+            var lineStart = start == 0 ? 0 : scenarioText.LastIndexOf('\n', start - 1) + 1;
+            var end = start + group.Source.Text.Length;
+            var nextLine = scenarioText.IndexOf('\n', end);
+            var suffix = scenarioText.AsSpan(end, (nextLine < 0 ? scenarioText.Length : nextLine) - end).Trim();
+            if (!scenarioText.AsSpan(lineStart, start - lineStart).Trim().IsEmpty || (!suffix.IsEmpty && suffix[0] != '#') ||
+                group.ItemInvocationId is null || authoredGroups[(invocationLine, group.Source.Text.Trim())].Take(2).ToArray() is not [var counterpart]) continue;
+            var incoming = capturedGroups[group.ItemInvocationId].ToLookup(entry => (entry.WmlId, entry.TriggerDisplay, entry.IsNested));
+            foreach (var handlers in counterpart.events.GroupBy(entry => (entry.WmlId, entry.TriggerDisplay, entry.IsNested)))
+                if (handlers.Take(2).ToArray() is [var from] && incoming[handlers.Key].Take(2).ToArray() is [var to])
+                    matches.TryAdd(from.Id, to.Id);
+        }
+        return matches;
     }
 
     // Some detached previews report unresolved controls elsewhere in the scenario.
@@ -235,6 +326,7 @@ public partial class ScenarioWindowViewModel
         candidate.ShowSideLeaders = previous.ShowSideLeaders;
         candidate.ShowUnits = previous.ShowUnits;
         candidate.ShowItems = previous.ShowItems;
+        candidate.RestoreItemVisibilityFrom(previous);
         candidate.ShowLabels = previous.ShowLabels;
         candidate.ShowEvents = previous.ShowEvents;
         candidate.ShowMapChanges = previous.ShowMapChanges;

@@ -16,9 +16,11 @@ public sealed class CampaignPresetCreationWizardViewModel : ViewModelBase
     private bool _opened;
     private string? _problem;
     internal CampaignPresetCreationWizardViewModel(Func<WccCampaignLocalPresetRole, CampaignPresetCreationForm?> beginFields,
-        Func<string?> currentProblem, WccCampaignLocalPresetRole? preselectedRole = null)
+        Func<string?> currentProblem, WccCampaignLocalPresetRole? preselectedRole = null,
+        IReadOnlyList<WccCampaignLocalPresetRole>? allowedRoles = null)
     {
         _beginFields = beginFields; _currentProblem = currentProblem;
+        if (allowedRoles is not null) Types = Types.Where(choice => allowedRoles.Contains(choice.Role)).ToArray();
         RequiresTypeSelection = preselectedRole is null;
         if (preselectedRole is { } role)
             _selectedType = Types.SingleOrDefault(choice => choice.Role == role)
@@ -29,7 +31,9 @@ public sealed class CampaignPresetCreationWizardViewModel : ViewModelBase
         new(WccCampaignLocalPresetRole.Side, "Side", "Reusable side settings, with optional nested leaders."),
         new(WccCampaignLocalPresetRole.Leader, "Leader", "Reusable recruiting leader settings for a side."),
         new(WccCampaignLocalPresetRole.Unit, "Unit", "Reusable named unit settings; the scenario supplies placement."),
-        new(WccCampaignLocalPresetRole.Event, "Event", "Reusable trigger and actions configured with the event editor.")
+        new(WccCampaignLocalPresetRole.Event, "Event", "Reusable trigger and actions configured with the event editor."),
+        new(WccCampaignLocalPresetRole.Item, "Item", "Reusable decoration or pickup, with optional linked events."),
+        new(WccCampaignLocalPresetRole.WML, "WML", "Write a reusable WML macro with the RAW editor.")
     ];
     public CampaignPresetTypeChoice? SelectedType
     {

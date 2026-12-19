@@ -53,6 +53,8 @@ public partial class AppShellViewModel
                 new PendingEditorChange("Scenario", draft.Label, draft.Summary)));
             changes.AddRange(ScenarioEditor.WccEventDrafts.Select(draft =>
                 new PendingEditorChange("Scenario", draft.Label, draft.Summary)));
+            if (ScenarioEditor.HasMapItemEdits)
+                changes.Add(new PendingEditorChange("Scenario", "Map items", "Placement, artwork and linked handlers"));
             changes.AddRange(ScenarioEditor.WccSideTopologyDrafts.Select(draft =>
                 new PendingEditorChange("Scenario", draft.Label, draft.Summary)));
             changes.AddRange(ScenarioEditor.WccLeaderAdditionDrafts.Select(draft =>

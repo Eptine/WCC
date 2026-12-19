@@ -20,6 +20,23 @@ under `<prefix>/share/...` while the executable lives under `<prefix>/bin` or
 or data folder. Arbitrary uninstalled build-tree layouts are not automatically
 discovered. WCC verifies the Linux executable's reported data path and exact version.
 
+WCC reads the installed game version from the selected executable's
+`--simple-version` output on Windows and Linux. If the command fails or returns
+an invalid version, General Settings reports the detection error.
+To see the reply in PowerShell, run this from the game folder:
+
+```powershell
+.\wesnoth.exe --wnoconsole --no-log-to-file --simple-version | Out-String
+```
+
+The Windows switch `--wnoconsole` keeps output in the calling terminal. On Linux,
+use `wesnoth --simple-version` for a game installed on your PATH. Both platforms
+also accept `--version` for a longer report.
+
+If an older WCC build already saved this installation under the wrong compatibility
+target, open **General Settings → Add Profile** and use **Set Active Profile Install...**
+to select the game folder for the new profile. Existing profiles keep their assigned target.
+
 On Linux, WCC also uses the selected executable's adjacent `lib/` directory when
 present. Steam installations can use their installed
 `SteamLinuxRuntime_4`: WCC checks the game's Steam library first, then conventional
@@ -37,7 +54,7 @@ portable data on first use.
 Close WCC before moving its folder. Move the whole folder to retain its Library;
 configure local Wesnoth/campaign paths again when moving between computers.
 
-To update an existing portable installation:
+## Updating a portable installation
 
 1. Close WCC and extract the new version into a fresh writable folder.
 2. Copy the complete old `Library/` folder and `settings.json` beside the new
@@ -46,11 +63,12 @@ To update an existing portable installation:
 3. You can leave `Cache/` behind. WCC finds the copied Library at its new location
    and refreshes older analysis from the available sources.
 4. Keep campaign folders, their assets and their complete `.wcc/` directories
-   together. If you also use v0.2, open a separate copy of each campaign in 0.3.
-   On first open, 0.3 upgrades an existing `.wcc/project.json` and places a
-   backup beside it. This applies to campaigns created in WCC and to previously
-   opened imported campaigns. Opening a campaign without WCC metadata creates
-   the current version directly.
+   together. Open each campaign's `_main.cfg` as usual. Version 0.4 reads 0.3
+   project metadata directly. If a campaign still has 0.2 metadata, opening it
+   upgrades its `.wcc/project.json` and places a backup beside it. This applies to
+   WCC-created and previously opened imported campaigns. A campaign without WCC
+   metadata starts with the current version. If you also use an older WCC,
+   keep a separate copy of the complete campaign for that version.
 
 External Wesnoth, add-on and campaign paths stay unchanged. Reconfigure those paths
 if the external folders also moved; changing the WCC application folder alone does
@@ -114,7 +132,7 @@ Extended POSIX access ACLs are refused until exact preservation is supported.
 From PowerShell at the repository root:
 
 ```powershell
-./scripts/Publish-Portable.ps1 -Version 0.3
+./scripts/Publish-Portable.ps1 -Version 0.4
 ```
 
 The script publishes sequentially into fresh staging folders under
@@ -150,8 +168,8 @@ download the existing project dependencies and required runtime/apphost packs.
 Select one runtime or a different fresh destination when needed:
 
 ```powershell
-./scripts/Publish-Portable.ps1 -RuntimeIdentifiers win-x64 -Version 0.3 -OutputRoot artifacts/release-review
-./scripts/Publish-Portable.ps1 -RuntimeIdentifiers linux-x64 -Version 0.3 -OutputRoot artifacts/linux-review -NoArchive
+./scripts/Publish-Portable.ps1 -RuntimeIdentifiers win-x64 -Version 0.4 -OutputRoot artifacts/release-review
+./scripts/Publish-Portable.ps1 -RuntimeIdentifiers linux-x64 -Version 0.4 -OutputRoot artifacts/linux-review -NoArchive
 ```
 
 Windows output becomes a ZIP. Linux output becomes a tar.gz when the script runs
@@ -160,12 +178,12 @@ because ZIP/Windows file modes do not establish the apphost's Unix executable bi
 On Linux, from the directory containing the completed Linux folder:
 
 ```sh
-chmod 755 WCC-0.3-linux-x64/WCC
-if [ -f WCC-0.3-linux-x64/bin/createdump ]; then
-  chmod 755 WCC-0.3-linux-x64/bin/createdump
+chmod 755 WCC-0.4-linux-x64/WCC
+if [ -f WCC-0.4-linux-x64/bin/createdump ]; then
+  chmod 755 WCC-0.4-linux-x64/bin/createdump
 fi
 tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
-  -czf WCC-0.3-linux-x64.tar.gz WCC-0.3-linux-x64
+  -czf WCC-0.4-linux-x64.tar.gz WCC-0.4-linux-x64
 ```
 
 The resulting archive retains executable mode without requiring .NET on the test

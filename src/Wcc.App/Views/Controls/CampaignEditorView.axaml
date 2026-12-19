@@ -18,7 +18,7 @@
           <StackPanel Orientation="Horizontal" Spacing="8">
             <Button Content="Open _main.cfg…" icons:WccButtonIcon.Action="Browse" icons:WccButtonIcon.ShowLabel="True" Click="OpenClicked"/>
             <Button x:Name="CampaignMetadataButton" Content="Metadata" icons:WccButtonIcon.Action="Info" icons:WccButtonIcon.ShowLabel="True" Click="MetadataClicked"/>
-            <Button Content="Presets" icons:WccButtonIcon.Action="Preset" icons:WccButtonIcon.ShowLabel="True" Click="CampaignPresetsClicked" IsEnabled="{Binding CanOpenCampaignPresets}"/>
+            <Button Content="Presets" icons:WccButtonIcon.Action="PresetManager" icons:WccButtonIcon.ShowLabel="True" Click="CampaignPresetsClicked" IsEnabled="{Binding CanOpenCampaignPresets}"/>
             <Button Content="Save Main As…" Click="SaveAsClicked" IsVisible="{Binding ShowSaveAsButton, ElementName=root}"/>
           </StackPanel>
           <TextBlock Grid.Column="1" Text="{Binding LoadedPath}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Opacity="0.6" FontSize="11" ToolTip.Tip="{Binding LoadedPath}"/>

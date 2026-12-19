@@ -3,7 +3,7 @@
              x:DataType="vm:CampaignPresetCreationForm">
   <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10">
     <TextBlock Text="Available to" VerticalAlignment="Center"/>
-    <ComboBox Name="PresetScopeSelector" Grid.Column="1" ItemsSource="{Binding ScopeChoices}"
+    <ComboBox Name="PresetScopeSelector" ToolTip.Tip="Make this macro available to every campaign in the package or only the selected campaign." Grid.Column="1" ItemsSource="{Binding ScopeChoices}"
               SelectedItem="{Binding SelectedScope, Mode=TwoWay}" IsEnabled="{Binding CanChooseScope}">
       <ComboBox.ItemTemplate><DataTemplate DataType="vm:CampaignPresetScopeChoice"><TextBlock Text="{Binding Label}"/></DataTemplate></ComboBox.ItemTemplate>
     </ComboBox>

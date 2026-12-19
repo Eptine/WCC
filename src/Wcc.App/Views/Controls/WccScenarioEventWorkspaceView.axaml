@@ -5,7 +5,7 @@
              x:Class="Wcc.App.Views.Controls.WccScenarioEventWorkspaceView">
   <Grid x:Name="WorkspaceContent" x:DataType="vm:WccScenarioEventWorkspaceVm"
         ColumnDefinitions="*,220" RowDefinitions="Auto,Auto" ColumnSpacing="12" RowSpacing="6">
-    <StackPanel Grid.ColumnSpan="2" Orientation="Horizontal" Spacing="10">
+    <StackPanel Grid.ColumnSpan="2" Orientation="Horizontal" Spacing="10" IsVisible="{Binding IsScenarioTable}">
       <TextBlock Text="{Binding Summary}" Opacity="0.7" TextWrapping="Wrap"/>
     </StackPanel>
     <Grid Grid.Row="1" RowDefinitions="Auto,Auto" RowSpacing="3">
@@ -35,12 +35,17 @@
           <DataTemplate DataType="vm:WccScenarioEventRowVm">
             <Grid RowDefinitions="Auto,Auto" Margin="2,2">
               <Grid ColumnDefinitions="2*,2*,3*,30" ColumnSpacing="7" MinHeight="26">
-                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="5">
+                <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="5">
                   <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
                              ToolTip.Tip="{Binding SourceTooltip}"/>
                   <Border Grid.Column="1" IsVisible="{Binding IsMacroGroup}" BorderBrush="#80735D" BorderThickness="1"
                           CornerRadius="8" Width="18" Height="18" VerticalAlignment="Center" ToolTip.Tip="{Binding MacroTooltip}">
                     <TextBlock Text="M" Foreground="#D9BF85" FontSize="10" FontWeight="SemiBold"
+                               VerticalAlignment="Center" HorizontalAlignment="Center"/>
+                  </Border>
+                  <Border Grid.Column="2" IsVisible="{Binding IsLinkedItemEvent}" BorderBrush="#87AC95" BorderThickness="1"
+                          CornerRadius="8" Width="18" Height="18" VerticalAlignment="Center" ToolTip.Tip="Linked to a map item">
+                    <TextBlock Text="I" Foreground="#A7D9B6" FontSize="10" FontWeight="SemiBold"
                                VerticalAlignment="Center" HorizontalAlignment="Center"/>
                   </Border>
                 </Grid>
@@ -66,28 +71,29 @@
           </DataTemplate>
         </ListBox.ItemTemplate>
       </ListBox>
-      <TextBlock Grid.Row="1" Text="No events match the current filters." IsVisible="{Binding !HasRows}"
+      <TextBlock Name="EmptyTable" Grid.Row="1" Text="No events match the current filters." IsVisible="{Binding !HasRows}"
                  HorizontalAlignment="Center" VerticalAlignment="Center" Opacity="0.7" Margin="15"/>
     </Grid>
-    <StackPanel Grid.Row="1" Grid.Column="1" Spacing="7">
+    <StackPanel Name="EventActions" Grid.Row="1" Grid.Column="1" Spacing="7">
       <Grid ColumnDefinitions="*,*" RowDefinitions="Auto,Auto" ColumnSpacing="6" RowSpacing="7">
-        <Button x:Name="AddDialogueGraphButton" Content="Add Event" controls:WccButtonIcon.Action="Add" controls:WccButtonIcon.ShowLabel="True" Click="AddDialogueGraphClicked"
+        <Button x:Name="AddDialogueGraphButton" Content="Add Event" IsVisible="{Binding IsScenarioTable}" controls:WccButtonIcon.Action="Add" controls:WccButtonIcon.ShowLabel="True" Click="AddDialogueGraphClicked"
                 IsEnabled="{Binding CanAddDialogue}" HorizontalAlignment="Stretch"
                 ToolTip.Tip="Create an event with supported triggers and connected actions"/>
-        <Button x:Name="AddEventWmlButton" Grid.Column="1" Content="Add WML" controls:WccButtonIcon.Action="EditCode" controls:WccButtonIcon.ShowLabel="True" Click="AddEventClicked"
+        <Button x:Name="AddEventWmlButton" Grid.Column="1" Content="Add WML" IsVisible="{Binding IsScenarioTable}" controls:WccButtonIcon.Action="AddCode" controls:WccButtonIcon.ShowLabel="True" Click="AddEventClicked"
                 IsEnabled="{Binding CanAdd}" HorizontalAlignment="Stretch" ToolTip.Tip="Write one new [event] block; Apply queues it for the shared Save"/>
-        <Button x:Name="EditDialogueGraphButton" Grid.Row="1" Content="Edit Event" controls:WccButtonIcon.Action="Edit" controls:WccButtonIcon.ShowLabel="True" Click="EditDialogueGraphClicked"
+        <Button x:Name="EditDialogueGraphButton" Grid.Row="1" Content="Edit Event" controls:WccButtonIcon.Action="EditEvent" controls:WccButtonIcon.ShowLabel="True" Click="EditDialogueGraphClicked"
                 IsEnabled="{Binding CanEditDialogue}" HorizontalAlignment="Stretch" ToolTip.Tip="{Binding DialogueEditTooltip}"/>
         <Button x:Name="EditEventWmlButton" Grid.Row="1" Grid.Column="1" Content="{Binding EditActionLabel}"
-                controls:WccButtonIcon.Action="{Binding SelectedRow.CanEdit, Converter={x:Static controls:WccEditorIconConverters.CodeAction}}" controls:WccButtonIcon.ShowLabel="True"
+                controls:WccButtonIcon.Action="{Binding SelectedRow.CanEdit, Converter={x:Static controls:WccEditorIconConverters.EventSourceAction}}" controls:WccButtonIcon.ShowLabel="True"
                 Click="EditEventClicked" IsEnabled="{Binding HasSelection}" HorizontalAlignment="Stretch"
                 ToolTip.Tip="Edit the exact authored event block. Macro-generated groups retain their original invocation and source safeguards."/>
       </Grid>
+      <StackPanel Spacing="7" IsVisible="{Binding IsScenarioTable}">
       <Grid ColumnDefinitions="*,*" ColumnSpacing="6">
-        <Button x:Name="ApplyEventPresetButton" Content="Apply Preset" controls:WccButtonIcon.Action="Preset" controls:WccButtonIcon.ShowLabel="True"
+        <Button x:Name="ApplyEventPresetButton" Content="Apply Preset" controls:WccButtonIcon.Action="PickPreset" controls:WccButtonIcon.ShowLabel="True"
                 Click="ApplyEventPresetClicked" IsEnabled="{Binding CanApplyEventPreset}" HorizontalAlignment="Stretch"
                 ToolTip.Tip="Add a saved shared Event preset invocation to this scenario"/>
-        <Button x:Name="ManageEventPresetsButton" Grid.Column="1" Content="Presets" controls:WccButtonIcon.Action="Manage" controls:WccButtonIcon.ShowLabel="True"
+        <Button x:Name="ManageEventPresetsButton" Grid.Column="1" Content="Presets" controls:WccButtonIcon.Action="PresetManager" controls:WccButtonIcon.ShowLabel="True"
                 Click="ManageEventPresetsClicked" IsEnabled="{Binding CanManageEventPresets}" HorizontalAlignment="Stretch"
                 ToolTip.Tip="Create or edit shared Event presets for this campaign"/>
       </Grid>
@@ -100,6 +106,7 @@
       <ComboBox ItemsSource="{Binding Map.EventEffectFilterOptions}" SelectedItem="{Binding Map.SelectedEventEffectFilter, Mode=TwoWay}"
                 HorizontalAlignment="Stretch" ToolTip.Tip="Effect filter"/>
       <CheckBox Content="Spatial triggers only" IsChecked="{Binding Map.ShowOnlySpatialEvents, Mode=TwoWay}"/>
+      </StackPanel>
     </StackPanel>
   </Grid>
 </UserControl>

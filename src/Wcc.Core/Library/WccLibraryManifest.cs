@@ -3,9 +3,8 @@ namespace Wcc.Core.Library;
 public static class WccLibraryFormat
 {
     public const int CurrentManifestVersion = 1;
-    // Both public 0.2 (10) and development (11) predate current source ownership,
-    // including the distinction between new WML children and amendments.
-    public const int CurrentFileAnalysisVersion = 12;
+    // Public 0.3 used 12. Version 15 includes artwork and required WML arguments for item presets.
+    public const int CurrentFileAnalysisVersion = 15;
 }
 
 /// <summary>

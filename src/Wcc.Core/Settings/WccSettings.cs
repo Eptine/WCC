@@ -19,6 +19,7 @@ public sealed class WccSettings
     public bool AnimationInspectorPositioningExpanded { get; set; }
     public bool AnimationInspectorEffectsExpanded { get; set; }
     public bool AnimationInspectorAdvancedExpanded { get; set; }
+    public bool MapControlsExpanded { get; set; } = true;
 
     /// <summary>
     /// Retained for round-tripping settings from earlier releases.

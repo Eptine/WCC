@@ -11,7 +11,7 @@ public partial class ScenarioWindowViewModel
     public bool CanManageWccEventPresets => _campaignPresetHost?.CanOpenCampaignPresets == true;
 
     public CampaignLocalPresetManagerViewModel? CreateWccEventPresetManager() => CanManageWccEventPresets
-        ? new(_campaignPresetHost!) { RoleFilter = "Event", ScopeFilter = "This campaign" } : null;
+        ? new(_campaignPresetHost!, WccCampaignLocalPresetRole.Event) { ScopeFilter = "This campaign" } : null;
 
     public async Task<bool> PickWccEventPresetAsync(Func<WccCampaignPresetPickerVm, Task<WccCampaignPresetSelection?>> pick)
     {

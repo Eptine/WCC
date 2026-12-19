@@ -4,6 +4,7 @@ using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Wcc.App.ViewModels;
 using Wcc.App.ViewModels.Wcc;
+using Wcc.Core.Presets;
 using Wcc.Core.Units;
 using Wcc.Core.Wml;
 
@@ -22,6 +23,18 @@ public partial class PresetManagerView : UserControl
     {
         if (DataContext is not PresetManagerWindowViewModel vm)
             return;
+
+        if (vm.IsItemManager && TopLevel.GetTopLevel(this) is Window itemOwner)
+        {
+            var template = vm.BuildNewTemplate();
+            if (ItemPresetArtworkEdit.TryCreateNew(template) is { } edit)
+            {
+                var epoch = _duplicateHostEpoch;
+                var document = vm.CreateNewItemDocument(template, () => epoch == _duplicateHostEpoch && ReferenceEquals(DataContext, vm));
+                await new MapItemEditorWindow(document, edit, vm.ItemArtwork(creating: true)).ShowDialog(itemOwner);
+                return;
+            }
+        }
 
         if (vm.IsAmlaManager && TopLevel.GetTopLevel(this) is Window owner)
         {
@@ -88,11 +101,20 @@ public partial class PresetManagerView : UserControl
         if (DataContext is not PresetManagerWindowViewModel vm) return;
         var host = _duplicateHostEpoch;
         bool Current() => host == _duplicateHostEpoch && ReferenceEquals(DataContext, vm);
-        if (await vm.CreateSourceDocumentForHostAsync(Current) is not { } document) return;
+        var graphicalItem = vm.IsItemManager && !ReferenceEquals(sender, PresetSourceButton);
+        if (await vm.CreateSourceDocumentForHostAsync(Current, graphicalItem ? WmlEditorClosePolicy.ExplicitApply :
+                WmlEditorClosePolicy.ApplyOnClose) is not { } document) return;
+        if (graphicalItem && ItemPresetArtworkEdit.TryCreate(document.Text) is { } item &&
+            TopLevel.GetTopLevel(this) is Window itemOwner)
+        {
+            await new MapItemEditorWindow(document, item, vm.ItemArtwork()).ShowDialog(itemOwner);
+            return;
+        }
         var blocks = vm.IsAmlaManager ? AmlaPresetMacro.LiteralBlocks(document.Text) : [];
         if (ReferenceEquals(sender, PresetSourceButton) || blocks.Count == 0 || TopLevel.GetTopLevel(this) is not Window owner)
         {
-            ShowEditor(new RawCodeEditorWindow(document));
+            ShowEditor(!document.IsReadOnly && document.ClosePolicy == WmlEditorClosePolicy.ExplicitApply
+                ? new ValidatedRawCodeEditorWindow(document) : new RawCodeEditorWindow(document));
             return;
         }
 

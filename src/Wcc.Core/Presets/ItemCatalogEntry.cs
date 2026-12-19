@@ -1,3 +1,4 @@
+using Wcc.Core.Library;
 using Wcc.Core.Projects;
 
 namespace Wcc.Core.Presets;
@@ -5,6 +6,7 @@ namespace Wcc.Core.Presets;
 public sealed class ItemCatalogEntry
 {
     public string InternalId { get; init; } = global::Wcc.Core.WccInternalId.New("item");
+    public WccEntityId? LibraryEntityId { get; init; }
 
     public string? Name { get; init; }
     public string? X { get; init; }

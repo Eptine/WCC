@@ -35,6 +35,7 @@ public partial class AppShellViewModel : ViewModelBase
     // Paths, settings, lazy rebuild flags, and cached view-model lists
     // ---------------------------------------------------------------------
     private readonly string _unitCatalogLibraryRoot;
+    internal string ManagedLibraryArtworkRoot => _unitCatalogLibraryRoot;
     private readonly string _libraryIndexRoot;
     // Raw analysis reuse belongs to this Library root; manifests and resolved snapshots stay fresh.
     private readonly JsonWccLibraryStore _libraryIndexStore;
@@ -161,6 +162,18 @@ public partial class AppShellViewModel : ViewModelBase
     public ScenarioWindowViewModel ScenarioEditor { get; } = new();
     public MainWindowViewModel UnitEditor { get; } = new();
     public AnimationCanvasSettingsViewModel AnimationCanvasSettings { get; }
+    public bool MapControlsExpanded
+    {
+        get => _settings.MapControlsExpanded;
+        set
+        {
+            if (_settings.MapControlsExpanded == value) return;
+            _settings.MapControlsExpanded = value;
+            try { SaveSettings(); }
+            catch { _settings.MapControlsExpanded = !value; throw; }
+            OnPropertyChanged();
+        }
+    }
     public MainWindowViewModel LibraryUnitEditor { get; } = new();
     public PresetManagerWindowViewModel LibraryMovementTypeManager { get; private set; } = null!;
     public PresetManagerWindowViewModel LibraryTraitManager { get; private set; } = null!;
@@ -329,7 +342,7 @@ public partial class AppShellViewModel : ViewModelBase
     }
 
     public string ActiveWesnothProfileRoleStatus =>
-        WccCompatibilityPolicy.ClassifyRuntime(TargetWesnothVersion) switch
+        WccCompatibilityPolicy.ClassifyRuntime(_activeWesnothInstallation?.CompatibilityTarget) switch
         {
             WccRuntimeProfileRole.CurrentAuthoring =>
                 $"Current authoring runtime. New projects created by this WCC release target Wesnoth {WccCompatibilityPolicy.CurrentAuthoringTarget}.",
@@ -382,11 +395,15 @@ public partial class AppShellViewModel : ViewModelBase
                 return "Open a writable campaign to establish its Wesnoth compatibility target.";
 
             var compatibility = _currentProjectMetadata.Compatibility;
+            var installation = _activeWesnothInstallation;
+            if (installation is null)
+                return compatibility is null
+                    ? "This project is unpinned. Select a working Wesnoth installation to establish its target."
+                    : $"Project target: Wesnoth {compatibility.TargetWesnothVersion}. No active build is detected.";
             if (compatibility is null)
             {
-                var selectedTarget = ActiveWesnothInstallationProfile?.CompatibilityTarget;
-                if (!string.IsNullOrWhiteSpace(selectedTarget) &&
-                    !WccCompatibilityPolicy.CanCreateFor(selectedTarget))
+                var selectedTarget = installation.CompatibilityTarget;
+                if (!WccCompatibilityPolicy.CanCreateFor(selectedTarget))
                 {
                     return
                         $"Unpinned project: the selected Wesnoth {selectedTarget} profile is a " +
@@ -398,16 +415,13 @@ public partial class AppShellViewModel : ViewModelBase
                        "Pin before relying on library links.";
             }
 
-            var activeTarget = ActiveWesnothInstallationProfile?.CompatibilityTarget;
-            if (string.IsNullOrWhiteSpace(activeTarget))
-                return $"Project target: Wesnoth {compatibility.TargetWesnothVersion}. No active target is detected.";
-
+            var activeTarget = installation.CompatibilityTarget;
             return string.Equals(
                     compatibility.TargetWesnothVersion,
                     activeTarget,
                     StringComparison.Ordinal)
                 ? $"Project target: Wesnoth {compatibility.TargetWesnothVersion}. " +
-                  $"Active build {DetectedWesnothVersion} matches this compatibility line."
+                  $"Active build {installation.ExactVersion} matches this compatibility line."
                 : $"Project target: Wesnoth {compatibility.TargetWesnothVersion}; active profile targets " +
                   $"{activeTarget}. The project pin will not be changed.";
         }
@@ -1652,6 +1666,7 @@ public partial class AppShellViewModel : ViewModelBase
         ScenarioEditor.EnterPackageMusicTransferAsync = EnterOpenPackageAssetTransferAsync;
         ScenarioEditor.CheckPackageBeforeMusicImportAsync = UnitEditor.CheckPackageBeforeImageImportAsync;
         ScenarioEditor.ProjectMusicTransfer = root => CaptureProjectMediaTransfer(root, unit: false);
+        ScenarioEditor.CaptureItemImageImport = CampaignEditor.CaptureItemImageImport = CaptureProjectItemImageImport;
         CampaignEditor.ExportDestinationAllowed = CanExportCampaignToFolder;
         ScenarioEditor.ScenarioSourceSaved += (_, _) => ClearCurrentScenarioDirty();
         ScenarioEditor.SourceLibraryRefreshAsync = RefreshAfterProjectSourceWriteAsync;
@@ -3127,7 +3142,7 @@ public partial class AppShellViewModel : ViewModelBase
         }
 
         WesnothInstallPath = path;
-        var detection = RefreshWesnothInstallationIdentity(persistChanges: false);
+        var detection = ApplyWesnothInstallationDetection(false, profile, proposedDetection);
         SaveSettings();
 
         ConfigureEditorsForActiveWesnothInstallation();
@@ -5383,6 +5398,8 @@ public partial class AppShellViewModel : ViewModelBase
         OnPropertyChanged(nameof(TargetWesnothVersion));
         OnPropertyChanged(nameof(WesnothReleaseLine));
         OnPropertyChanged(nameof(DetectedCoreFingerprint));
+        OnPropertyChanged(nameof(ActiveWesnothProfileRoleStatus));
+        RaiseProjectCompatibilityPropertiesChanged();
         if (persistChanges && (changed || installPathChanged || profileTargetChanged))
             SaveSettings();
 
@@ -5963,6 +5980,7 @@ public partial class AppShellViewModel : ViewModelBase
             var entry = new ItemCatalogEntry
             {
                 InternalId = ProjectedCatalogInternalId(item.EntityId),
+                LibraryEntityId = item.EntityId,
                 Name = GetSummary(item, "name"),
                 X = GetSummary(item, "x"),
                 Y = GetSummary(item, "y"),
@@ -5984,6 +6002,9 @@ public partial class AppShellViewModel : ViewModelBase
 
     private static string ProjectedCatalogInternalId(WccEntityId entityId)
         => "library-" + entityId;
+
+    internal IReadOnlyDictionary<WccEntityId, ItemMacroPresetKind> GetVisibleItemMacroPresets(WccLibrarySnapshot snapshot)
+        => ItemMacroPresetCatalog.Build(snapshot, _activeLibraryRevisionIds);
 
     private void RegisterProjectedCatalogEntry(string internalId, WccEntityId entityId)
         => _projectedCatalogEntityIds[internalId] = entityId;
@@ -7353,19 +7374,22 @@ public string CreateUniqueItemNameSuggestion(string? baseName)
         fallbackStem: "custom_item");
 
 public void UpsertWccItemFromRawText(string rawText, string? existingInternalId = null)
+    => TryUpsertWccItemFromRawText(rawText, existingInternalId);
+
+internal bool TryUpsertWccItemFromRawText(string rawText, string? existingInternalId)
 {
     var presets = ItemPresetImporter.ImportAllFromText(rawText);
     if (presets.Count != 1)
     {
         Status = "Provide exactly one identifiable [item] block for a managed item entry.";
-        return;
+        return false;
     }
 
     var label = presets[0].Name ?? presets[0].Image ?? presets[0].Halo ?? "item";
     if (string.IsNullOrWhiteSpace(existingInternalId))
-        CreateManagedPreset(WccManagedLibraryFileKind.Item, rawText, $"item {label}");
+        return CreateManagedPreset(WccManagedLibraryFileKind.Item, rawText, $"item {label}");
     else
-        UpdateManagedPreset(existingInternalId, WccManagedLibraryFileKind.Item, rawText, $"item {label}");
+        return UpdateManagedPreset(existingInternalId, WccManagedLibraryFileKind.Item, rawText, $"item {label}");
 }
 
 public void DeleteWccItemByInternalId(string internalId)
@@ -7385,7 +7409,11 @@ public WccMacroCatalogEntry? FindMacroCatalogEntry(string macroName)
         .Select(x => x.Entry)
         .FirstOrDefault(x => string.Equals(x.Name, macroName, StringComparison.Ordinal));
 
-public void UpsertWccMacroFromRawText(
+public void UpsertWccMacroFromRawText(string rawText, WccEntityId? existingEntityId = null,
+    WccManagedLibraryFileKind newKind = WccManagedLibraryFileKind.Macro)
+    => TryUpsertWccMacroFromRawText(rawText, existingEntityId, newKind);
+
+internal bool TryUpsertWccMacroFromRawText(
     string rawText,
     WccEntityId? existingEntityId = null,
     WccManagedLibraryFileKind newKind = WccManagedLibraryFileKind.Macro)
@@ -7394,14 +7422,14 @@ public void UpsertWccMacroFromRawText(
     if (definitions.Count != 1)
     {
         Status = "Provide exactly one #define ... #enddef block for a managed macro entry.";
-        return;
+        return false;
     }
 
     var label = $"macro {definitions[0].Name}";
     if (existingEntityId is null)
-        CreateManagedPreset(newKind, rawText, label);
+        return CreateManagedPreset(newKind, rawText, label);
     else
-        UpdateReusableDefinition(existingEntityId.Value, newKind, rawText, label);
+        return UpdateReusableDefinition(existingEntityId.Value, newKind, rawText, label);
 }
 
 public void DeleteWccMacroByEntityId(

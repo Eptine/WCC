@@ -56,6 +56,18 @@ public sealed class WmlStandaloneMacroPreviewExpansionService(IWmlMacroExpansion
         if (!changed) return _inner.Expand(sourceText, localDefinitions, fallbackResolver, options);
         var expanded = _inner.Expand(string.Join("\n", previewLines), localDefinitions, fallbackResolver, options);
         var result = expanded.Project(expanded.ExpandedText);
+        result.InputText = expanded.InputText is null ? null : sourceText;
+        foreach (var run in expanded.LiteralRuns)
+        {
+            for (var index = 0; index < run.Count;)
+            {
+                var input = sourceLineMap[run.Input + index];
+                var count = 1;
+                while (index + count < run.Count && sourceLineMap[run.Input + index + count] == input + count) count++;
+                result.LiteralRuns.Add((run.Output + index, input, count));
+                index += count;
+            }
+        }
         for (var index = 0; index < result.Expansions.Count; index++)
         {
             // The underlying service propagates the root invocation line

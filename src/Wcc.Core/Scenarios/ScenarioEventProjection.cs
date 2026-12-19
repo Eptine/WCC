@@ -62,7 +62,14 @@ public sealed class ScenarioEventProjectionEntry
     public required IReadOnlyList<ScenarioEventTrigger> Triggers { get; init; }
     public required ScenarioEventSourceKind SourceKind { get; init; }
     public required string SourceDisplay { get; init; }
-    public required string EffectiveRawWml { get; init; }
+    private readonly string _effectiveRawWml = string.Empty;
+    // Large item previews keep the original event range available on demand for inspection.
+    internal Lazy<string>? CapturedRawWml { get; init; }
+    public required string EffectiveRawWml
+    {
+        get => CapturedRawWml?.Value ?? _effectiveRawWml;
+        init => _effectiveRawWml = value;
+    }
     public string? WmlId { get; init; }
     public string? FirstTimeOnly { get; init; }
     public string? Priority { get; init; }
@@ -78,6 +85,16 @@ public sealed class ScenarioEventProjectionEntry
     public bool CanEditRaw { get; init; }
     public string? EditabilityReason { get; init; }
     public WmlMacroExpansionProvenance? MacroProvenance { get; init; }
+    /// <summary>Shared outer scenario invocation for map navigation when the call also places artwork.</summary>
+    public string? ItemInvocationId { get; init; }
+    public ScenarioMapItemSource? PlacementSource { get; internal set; }
+    internal ScenarioEventProjectionEntry WithPlacementSource(ScenarioMapItemSource source)
+    {
+        var copy = (ScenarioEventProjectionEntry)MemberwiseClone();
+        copy.PlacementSource = source;
+        return copy;
+    }
+    public string? ItemActionScope { get; init; }
     public IReadOnlyList<ScenarioEventTriggerLocation> TriggerLocations { get; init; } = [];
     public IReadOnlyList<string> FilterSummaries { get; init; } = [];
     public IReadOnlyList<ScenarioEventEffectKind> EffectKinds { get; init; } = [];
@@ -150,12 +167,22 @@ public sealed class ScenarioEventProjectionEntry
 
 public sealed class ScenarioEventProjection
 {
+    public string? PlacementSourceText { get; init; }
     public IReadOnlyList<ScenarioEventProjectionEntry> Events { get; init; } = [];
     public WmlMacroExpansionResult? MacroExpansion { get; init; }
     public IReadOnlyList<string> Diagnostics { get; init; } = [];
 
     public static string CreateProjectedId(int zeroBasedStartLine)
         => $"event-{zeroBasedStartLine + 1}";
+
+    internal static WmlMacroExpansionProvenance? OutermostInvocation(
+        WmlMacroExpansionResult expansion, WmlMacroExpansionProvenance? invocation)
+    {
+        while (invocation?.ParentExpansionId is { } parentId && expansion.FindProvenance(parentId) is { } parent
+               && parent.Depth < invocation.Depth)
+            invocation = parent;
+        return invocation;
+    }
 }
 
 /// <summary>
@@ -198,7 +225,7 @@ public sealed class ScenarioEventProjectionBuilder(
             document.EditableBlock.ToRawText(),
             localDefinitions,
             fallbackResolver,
-            new WmlMacroExpansionOptions(MaxExpansionDepth: 24, MaxExpandedLines: 65536));
+            new WmlMacroExpansionOptions(MaxExpansionDepth: 24, MaxExpandedLines: 65536, CaptureLiteralSourceLines: true));
         return Build(document, expansion);
     }
 
@@ -357,6 +384,8 @@ public sealed class ScenarioEventProjectionBuilder(
                 CanEditRaw = canEdit,
                 EditabilityReason = editabilityReason,
                 MacroProvenance = provenance,
+                ItemInvocationId = ScenarioEventProjection.OutermostInvocation(expansion, provenance)?.Id,
+                ItemActionScope = ScenarioSpatialProjectionBuilder.ItemScope(node),
                 TriggerLocations = locations,
                 FilterSummaries = ReadFilterSummaries(node),
                 EffectKinds = effects.OrderBy(x => x).ToArray(),
@@ -364,6 +393,7 @@ public sealed class ScenarioEventProjectionBuilder(
             });
         }
 
+        if (!isWesnothPreprocessed) ScenarioItemSourceIndex.Bind(document, expansion, scenario, result);
         var diagnostics = new List<string>();
         var expansionIssueCount = expansion.Issues
             .Select(x => x.Message)
@@ -396,6 +426,7 @@ public sealed class ScenarioEventProjectionBuilder(
         return new ScenarioEventProjection
         {
             Events = result,
+            PlacementSourceText = isWesnothPreprocessed ? null : document.BlockSpan.RawText,
             MacroExpansion = expansion,
             Diagnostics = diagnostics
         };

@@ -38,6 +38,7 @@ public static partial class WccCampaignLocalPresetStoragePlanner
         WccPackageAuthoringManifestSnapshot? manifest = null;
         var locations = new List<WccCampaignPresetStorageLocation>();
         var entries = new List<WccCampaignLocalPresetEntry>();
+        CampaignExternalItemSources? external = null;
         var moved = WccCampaignLocalPresetCatalog.ReadDefinitions(packageRoot, selectedPlan);
         var scopes = new List<WccCampaignPresetScope> { WccCampaignPresetScope.Package };
         WccCampaignChapterAuthoringSnapshot? chapters = null;
@@ -92,8 +93,7 @@ public static partial class WccCampaignLocalPresetStoragePlanner
             if (sharedIncludes.Any(row => row is null) && sharedIncludes.Any(row => row is not null))
                 throw new InvalidOperationException("Package-wide presets must be included in every campaign gate.");
             var packageDefinitions = WccCampaignLocalPresetCatalog.ReadPackageDefinitions(capturedSources, selectedPlan,
-                content.Presets, root, packagePlans, scopes);
-            var unitPresets = packageDefinitions.Where(entry => entry.Role == WccCampaignLocalPresetRole.Unit && entry.IsSupported).ToArray();
+                content.Presets, root, packagePlans, scopes, out external);
             moved = packageDefinitions.Where(entry => PathEquals(entry.SourcePath, packageRoot.Path)).ToArray();
             AddLocation(WccCampaignPresetScope.Package, SharedStorageRelativePath,
                 structures[selectedPlan.CampaignDefine!].Layout!.Paths.SingleOrDefault(row => row.Row.Kind == WccCampaignPathKind.CfgInclude
@@ -147,7 +147,7 @@ public static partial class WccCampaignLocalPresetStoragePlanner
                 locations.Add(location);
                 if (source is not null)
                 {
-                    var definitions = ReadScopedStorage(source, plan, content.Presets, root, packagePlans, unitPresets);
+                    var definitions = ReadScopedStorage(source, plan, content.Presets, root, packagePlans, packageDefinitions);
                     if (definitions.Any(entry => entry.Scope != scope)) throw new InvalidOperationException("A preset receipt scope does not match its physical utility.");
                     if (content.Presets.Where(receipt => receipt.SourcePath == relative && WccCampaignLocalPresetCatalog.TryRole(receipt.Kind, out _))
                         .Any(receipt => !definitions.Any(entry => entry.Id == receipt.Id)))
@@ -164,7 +164,7 @@ public static partial class WccCampaignLocalPresetStoragePlanner
         WccCampaignLocalPresetStorageSnapshot Result(bool canStore, string diagnostic) => new(canonical,
             locations.FirstOrDefault(location => location.Scope.IsPackage)?.Source, moved, entries, canStore, diagnostic)
         {
-            Locations = Array.AsReadOnly(locations.ToArray()), AvailableScopes = Array.AsReadOnly(scopes.ToArray()),
+            ExternalItems = external, Locations = Array.AsReadOnly(locations.ToArray()), AvailableScopes = Array.AsReadOnly(scopes.ToArray()),
             SelectedScope = scopes.SingleOrDefault(scope => !scope.IsPackage && scope.Targets(selectedPlan)) ?? WccCampaignPresetScope.Package,
             PackagePlans = Array.AsReadOnly(packagePlans.ToArray()), PackageAuthoring = authoring, Manifest = manifest, Chapters = chapters
         };
@@ -190,7 +190,7 @@ public static partial class WccCampaignLocalPresetStoragePlanner
                 throw new InvalidOperationException("Create chapter presets in the selected campaign context.");
             if (row.Scope.IsPackage && snapshot.PackagePlans.Count > 1 && HasDifficultyValues(row.Payload))
                 throw new InvalidOperationException("Package-wide presets currently use shared values. Select the current chapter for difficulty-specific values.");
-            ValidateEventUnitReferences(snapshot, row.Payload, row.Scope);
+            ValidatePresetReferences(snapshot, row.Payload, row.Scope, row.Id);
             _ = WccCampaignLocalPresetCatalog.RenderDefinition(row.Id, row.Name, row.Payload, snapshot.Main.Plan);
         }
         if (rows.Sum(row => (long)WccCampaignLocalPresetCatalog.RenderDefinition(row.Id, row.Name, row.Payload, snapshot.Main.Plan).Length)
@@ -198,17 +198,26 @@ public static partial class WccCampaignLocalPresetStoragePlanner
             throw new InvalidOperationException("The collected preset payload exceeds its bounded size.");
     }
 
-    internal static void ValidateEventUnitReferences(WccCampaignLocalPresetStorageSnapshot snapshot,
-        WccCampaignLocalPresetPayload payload, WccCampaignPresetScope scope)
+    internal static void ValidatePresetReferences(WccCampaignLocalPresetStorageSnapshot snapshot,
+        WccCampaignLocalPresetPayload payload, WccCampaignPresetScope scope, Guid owner)
     {
-        foreach (var unit in payload.EventUnitPresets)
+        if (payload.Item is { } item && (item.ReferenceNames.Count() != item.References.Count() ||
+            item.Closure().Any(entry => entry.Id == owner)))
+            throw new InvalidOperationException("Choose available Item and Event presets without a circular reference.");
+        foreach (var used in payload.Item?.ExternalBases() ?? [])
         {
-            var matches = snapshot.Entries.Where(entry => entry.Id == unit.Id && entry.Name == unit.Name && entry.Role == unit.Role &&
-                entry.Scope == unit.Scope && entry.IsSupported && entry.Role == WccCampaignLocalPresetRole.Unit &&
-                entry.Definition.TextDomain == unit.Definition.TextDomain && SameRange(entry.DefinitionRange, unit.DefinitionRange) &&
-                SameRange(entry.BodyRange, unit.BodyRange)).ToArray();
-            if (!unit.IsSupported || matches.Length != 1 || !(unit.Scope.IsPackage || !scope.IsPackage && unit.Scope == scope))
-                throw new InvalidOperationException("An Event must reference one exact captured saved Unit preset in its own scope or the package scope.");
+            var current = snapshot.ExternalItems?.Resolve(used.Invocation);
+            if (current is null || current.Ranges.Count != used.Ranges.Count || !used.Ranges.Zip(current.Ranges).All(pair => SameRange(pair.First, pair.Second)))
+                throw new InvalidOperationException("The selected external item or one of its helper definitions changed. Reopen Pick Item.");
+        }
+        foreach (var reference in payload.Item?.Closure() ?? payload.EventUnitPresets)
+        {
+            var matches = snapshot.Entries.Where(entry => entry.Id == reference.Id && entry.Name == reference.Name && entry.Role == reference.Role &&
+                entry.Scope == reference.Scope && entry.IsSupported &&
+                entry.Definition.TextDomain == reference.Definition.TextDomain && SameRange(entry.DefinitionRange, reference.DefinitionRange) &&
+                SameRange(entry.BodyRange, reference.BodyRange)).ToArray();
+            if (!reference.IsSupported || matches.Length != 1 || !(reference.Scope.IsPackage || !scope.IsPackage && reference.Scope == scope))
+                throw new InvalidOperationException("A referenced preset must have one exact saved definition in the same chapter or package scope.");
         }
         static bool SameRange(WmlStaticSourceRange left, WmlStaticSourceRange right) => PathEquals(left.Source.Path, right.Source.Path) &&
             left.Source.ContentHash == right.Source.ContentHash && left.Source.Text == right.Source.Text &&
@@ -301,7 +310,7 @@ public static partial class WccCampaignLocalPresetStoragePlanner
             else if (manifest.Source.Text != text) replacements.Add(new(manifest.Source, companionOutput, [], [new(0, manifest.Source.Text.Length, text)]));
         }
         if (snapshot.Manifest is null)
-            foreach (var (_, output) in outputs) _ = ReadStorage(output, snapshot.Main.Plan);
+            foreach (var (_, output) in outputs) _ = ReadStorage(output, snapshot.Main.Plan, snapshot.ExternalItems);
         return new(Array.AsReadOnly(replacements.ToArray()), Array.AsReadOnly(creates.ToArray()));
     }
 
@@ -319,15 +328,13 @@ public static partial class WccCampaignLocalPresetStoragePlanner
     }
     private static string Kind(WccCampaignLocalPresetRole role) => WccCampaignLocalPresetCatalog.Kind(role);
     private static string RenderNewDefinition(WccCampaignLocalPresetCreationSpec row, WmlCampaignEvaluationPlan? plan, bool receipt) =>
-        receipt ? WccCampaignLocalPresetCatalog.RenderDefinition(row.Id, row.Name, row.Payload, plan)
-            .Replace("    " + WccCampaignLocalPresetCatalog.Marker(row.Payload.Role, row.Id) + "\n", "", StringComparison.Ordinal)
-            : WccCampaignLocalPresetCatalog.RenderDefinition(row.Id, row.Name, row.Payload, plan);
+        WccCampaignLocalPresetCatalog.RenderDefinition(row.Id, row.Name, row.Payload, plan, includeMarker: !receipt);
 
     private static WmlStaticSourceRange FindDefinition(WmlStaticSource source, string symbol)
     {
         var scan = WmlAuthoredStructureScanner.Scan(source.Text);
         var matches = scan.Directives.Where(directive => directive.Name == "define" && directive.DefinitionDepth == 0)
-            .Where(directive => source.Text[scan.Lines[directive.Line].StartOffset..scan.Lines[directive.Line].ContentEndOffset].Trim() == "#define " + symbol).ToArray();
+            .Where(directive => source.Text[scan.Lines[directive.Line].StartOffset..scan.Lines[directive.Line].ContentEndOffset].Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries) is ["#define", var name, ..] && name == symbol).ToArray();
         if (matches.Length != 1) throw new InvalidOperationException("The prospective utility has no unique requested definition.");
         var first = scan.Lines[matches[0].Line];
         var close = scan.Directives.First(directive => directive.Name == "enddef" && directive.DefinitionDepth == 1 && directive.Line > matches[0].Line);
@@ -366,19 +373,18 @@ public static partial class WccCampaignLocalPresetStoragePlanner
     internal static IReadOnlyList<WccCampaignLocalPresetEntry> ReadScopedStorage(WmlStaticSource source,
         WmlCampaignEvaluationPlan? plan,
         IReadOnlyList<WccPackagePresetReceipt> receipts, string root, IReadOnlyList<WmlCampaignEvaluationPlan> plans,
-        IReadOnlyList<WccCampaignLocalPresetEntry>? unitPresets)
+        IReadOnlyList<WccCampaignLocalPresetEntry>? available)
     {
         if (!source.IsAuthored || source.Text.Length > 8 * 1024 * 1024
             || source.Text.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n').FirstOrDefault(line => !string.IsNullOrWhiteSpace(line)) != StorageHeader)
             throw new InvalidOperationException("The existing utility is not exact managed preset storage; preserve it and use RAW.");
         _ = ReadStorageEnvelope(source, ExpectedStorageGuard(source, root));
-        var definitions = WccCampaignLocalPresetCatalog.ReadDefinitions(source, plan, receipts, root, plans, unitPresets);
-        ValidateStorageCoverage(source, definitions);
-        // Keep the exact first-pass Unit objects used by Event graph capture.
-        return Array.AsReadOnly(definitions.Select(entry => entry.Role == WccCampaignLocalPresetRole.Unit
-            ? unitPresets?.SingleOrDefault(unit => unit.Id == entry.Id && unit.Name == entry.Name && unit.Scope == entry.Scope &&
-                SameSourceRange(unit.DefinitionRange, entry.DefinitionRange) && SameSourceRange(unit.BodyRange, entry.BodyRange)) ?? entry
-            : entry).ToArray());
+        var definitions = WccCampaignLocalPresetCatalog.ReadDefinitions(source, plan, receipts, root, plans, available);
+        var exact = definitions.Select(entry => available?.SingleOrDefault(candidate => candidate.Id == entry.Id &&
+            candidate.Name == entry.Name && candidate.Role == entry.Role && candidate.Scope == entry.Scope &&
+            SameSourceRange(candidate.DefinitionRange, entry.DefinitionRange) && SameSourceRange(candidate.BodyRange, entry.BodyRange)) ?? entry).ToArray();
+        ValidateStorageCoverage(source, exact);
+        return Array.AsReadOnly(exact);
     }
 
     private static void ValidateStorageCoverage(WmlStaticSource source, IReadOnlyList<WccCampaignLocalPresetEntry> definitions)

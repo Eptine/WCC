@@ -445,7 +445,8 @@ public partial class ScenarioWindowViewModel
         {
             Events = remaining,
             MacroExpansion = projection.MacroExpansion,
-            Diagnostics = projection.Diagnostics
+            Diagnostics = projection.Diagnostics,
+            PlacementSourceText = projection.PlacementSourceText
         };
     }
 

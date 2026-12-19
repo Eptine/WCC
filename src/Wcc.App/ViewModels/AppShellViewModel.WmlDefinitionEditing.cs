@@ -16,6 +16,10 @@ public partial class AppShellViewModel
     /// <summary>Navigation evidence is inspected independently from this physical write capability.</summary>
     public WmlEditorDocumentViewModel? CreateCampaignMacroSourceDocument(
         WmlEditorSourceTarget target, WmlEditorDocumentViewModel rootDocument)
+        => CreateCampaignMacroSourceDocument(target, rootDocument, WmlEditorClosePolicy.ApplyOnClose);
+
+    internal WmlEditorDocumentViewModel? CreateCampaignMacroSourceDocument(
+        WmlEditorSourceTarget target, WmlEditorDocumentViewModel rootDocument, WmlEditorClosePolicy closePolicy)
     {
         ArgumentNullException.ThrowIfNull(target);
         ArgumentNullException.ThrowIfNull(rootDocument);
@@ -177,9 +181,10 @@ public partial class AppShellViewModel
             finally { deferral?.Dispose(); publications = null; }
         }, descriptionText: target.Description + "\nCurrent physical declaration captured for manual editing. " +
             "Shared campaign definition: changes affect every use. " +
-            "Apply definition or close this tab to write its source file. The original draft uses its own Apply action. " +
+            (closePolicy == WmlEditorClosePolicy.ExplicitApply ? "Apply writes this definition to its source file. " :
+                "Apply definition or close this tab to write its source file. The original draft uses its own Apply action. ") +
             "Apply or discard other pending edits first.", validate: edit.Validate,
-            closePolicy: WmlEditorClosePolicy.ApplyOnClose);
+            closePolicy: closePolicy);
     }
 
     public Task WaitForWmlDefinitionRefreshAsync() => _wmlDefinitionRefreshTask ?? Task.CompletedTask;

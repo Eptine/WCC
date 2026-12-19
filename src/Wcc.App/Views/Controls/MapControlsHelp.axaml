@@ -1,0 +1,27 @@
+<UserControl xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:local="using:Wcc.App.Views.Controls" x:Class="Wcc.App.Views.Controls.MapControlsHelp"
+             x:Name="Help" x:DataType="local:MapControlsHelp" HorizontalAlignment="Right" VerticalAlignment="Bottom"
+             Margin="8" MaxWidth="300">
+  <UserControl.Styles>
+    <Style Selector="Border.mapControls">
+      <Setter Property="Background" Value="#30101820"/>
+    </Style>
+    <Style Selector="Border.mapControls:pointerover">
+      <Setter Property="Background" Value="#60101820"/>
+    </Style>
+    <Style Selector="Border.mapControls.open">
+      <Setter Property="Background" Value="#80101820"/>
+    </Style>
+  </UserControl.Styles>
+  <Border Classes="mapControls" Classes.open="{Binding #Disclosure.IsExpanded}" CornerRadius="5" Padding="6,2">
+    <Expander x:Name="Disclosure" Header="Controls" Classes="fieldCategory" MinHeight="0" IsExpanded="True"
+              AutomationProperties.Name="Map controls">
+      <StackPanel Margin="4,0,4,4">
+        <TextBlock Text="Click a hex to select it." FontSize="12"/>
+        <TextBlock Text="Middle-drag or use the arrow keys to pan." FontSize="12"/>
+        <TextBlock Text="Ctrl + mouse wheel to zoom." FontSize="12"/>
+        <TextBlock Text="Right-click a hex for placement options." FontSize="12" IsVisible="{Binding #Help.OffersPlacement}"/>
+      </StackPanel>
+    </Expander>
+  </Border>
+</UserControl>

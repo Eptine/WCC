@@ -320,8 +320,8 @@
             <Expander Header="Map" Classes="fieldCategory" IsExpanded="True">
               <local:WccScenarioMapWorkspaceView/>
             </Expander>
-            <Expander Header="Events" Classes="fieldCategory" IsExpanded="True">
-              <local:WccScenarioEventWorkspaceView/>
+            <Expander x:Name="MapEventsExpander" Header="Events" Classes="fieldCategory" IsExpanded="True">
+              <local:WccScenarioEventWorkspaceView x:Name="ItemEventWorkspace"/>
             </Expander>
           </StackPanel>
           </ScrollViewer>

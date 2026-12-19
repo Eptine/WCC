@@ -145,7 +145,7 @@ public sealed partial class AnimationEditorWindowViewModel
             var frames = Frames.Where(frame => frame.TrackTagName == tag && frame.BranchId == owner.Key.BranchId).ToArray();
             // Grabbing an authored sequence as a group retimes its particle, including linked siblings.
             // A manual subset of separate frames instead moves to the nearest insertion slot.
-            var shift = drag.Sequence || frames.All(frame => wholeFrames.Contains(frame.Ordinal));
+            var shift = !IsItemHaloTimeline && (drag.Sequence || frames.All(frame => wholeFrames.Contains(frame.Ordinal)));
             var slots = new List<TimelineMoveSlot>();
             double? start = null;
             long elapsed = 0;

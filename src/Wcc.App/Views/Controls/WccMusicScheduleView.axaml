@@ -47,7 +47,7 @@
             <TextBlock Text="Preset" VerticalAlignment="Center"/>
             <TextBox Grid.Column="1" Text="{Binding WccSchedulePresetValue, Mode=OneWay}" IsReadOnly="True"/>
             <Button Grid.Column="2" Content="Pick schedule" controls:WccButtonIcon.Action="Select" Classes="fieldIcon" IsEnabled="{Binding CanEditWccSchedule}" Click="PickScheduleClicked" ToolTip.Tip="Pick schedule"/>
-            <Button Grid.Column="3" Content="Custom" IsEnabled="{Binding CanMakeWccScheduleCustom}" Click="CustomScheduleClicked"/>
+            <Button Grid.Column="3" Content="Custom" controls:WccButtonIcon.Action="Custom" controls:WccButtonIcon.ShowLabel="True" IsEnabled="{Binding CanMakeWccScheduleCustom}" Click="CustomScheduleClicked"/>
           </Grid>
           <TextBlock Text="{Binding WccScheduleStartDescription}" TextWrapping="Wrap" Opacity="0.7"/>
           <Grid ColumnDefinitions="70,*" ColumnSpacing="8" IsVisible="{Binding HasWccSchedulePreview}">

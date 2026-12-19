@@ -95,6 +95,7 @@ public class CatalogPickerWindowViewModel : ViewModelBase, IDisposable
                 PreviewPathResolver = option.PreviewPathResolver,
                 PreviewPathResolverAsync = option.PreviewPathResolverAsync,
                 CapturedUnitPreview = option.CapturedUnitPreview,
+                ItemArtworkPreview = option.ItemArtworkPreview,
                 PreviewImageExpression = option.PreviewImageExpression,
                 PreviewImageExpressionResolver = option.PreviewImageExpressionResolver,
                 PreviewHint = option.PreviewHint,

@@ -42,14 +42,14 @@ public sealed partial class EventNodeGraphWindowViewModel
         if (!CanAddDifficultyRegion || x is { } requestedX && !double.IsFinite(requestedX) ||
             y is { } requestedY && !double.IsFinite(requestedY)) return null;
         var region = new EventDifficultyRegionVm(this, new(Guid.NewGuid(), DeclaredDifficultyDefines[0], []));
-        region.SetBounds(ClampGeometry(x ?? SelectedNode.X - 20), ClampGeometry(y ?? SelectedNode.Y - 38), 240, 160);
+        region.SetBounds(ClampX(x ?? SelectedNode.X - 20), ClampY(y ?? SelectedNode.Y - 38), 240, 160);
         _regions.Add(region); _selectedRegion = region; _selectionVersion++;
         ReconcileDifficultyRegions(); Changed(); GeometryChanged?.Invoke(this, EventArgs.Empty); return region;
     }
     public bool MoveDifficultyRegion(EventDifficultyRegionVm region, double x, double y)
     {
         if (!CanEdit || !_regions.Contains(region) || !double.IsFinite(x) || !double.IsFinite(y)) return false;
-        region.SetBounds(ClampGeometry(x), ClampGeometry(y), region.Width, region.Height);
+        region.SetBounds(ClampX(x), ClampY(y), region.Width, region.Height);
         ReconcileDifficultyRegions(); Changed(); GeometryChanged?.Invoke(this, EventArgs.Empty); return true;
     }
     public bool ResizeDifficultyRegion(EventDifficultyRegionVm region, double width, double height)
@@ -65,17 +65,15 @@ public sealed partial class EventNodeGraphWindowViewModel
         ReconcileDifficultyRegions(); Changed(); GeometryChanged?.Invoke(this, EventArgs.Empty); return true;
     }
     internal void DifficultyRegionChanged() => Changed();
-    public double GeometryCoordinateLimit => _regions.Count == 0
-        ? Math.Min(300000, Math.Max(6000, Math.Max(CanvasWidth, CanvasHeight))) : 300000;
-    private double ClampGeometry(double value) => GeometryCoordinateLimit == 6000 ? Clamp(value)
-        : double.IsFinite(value) ? Math.Clamp(value, 0, GeometryCoordinateLimit) : 0;
+    public double GeometryCoordinateLimit => Math.Max(Math.Max(_expandedRight, _expandedBottom),
+        _regions.Count == 0 ? Math.Max(6000, Math.Max(CanvasLeft + CanvasWidth, CanvasTop + CanvasHeight)) : 300000);
     private void ReconcileDifficultyRegions()
     {
         _regionGeometryProblem = null;
         foreach (var region in _regions)
         {
             var members = new List<Guid>();
-            foreach (var node in _chain.Concat(_nodes.Where(node => !node.IsTrigger && !_chain.Contains(node))))
+            foreach (var node in _chain.Concat(_nodes.Where(node => !node.IsTrigger && FindSequence(node) is null)))
             {
                 if (ContainsCard(region, node)) members.Add(node.Key);
                 else if (IntersectsCard(region, node)) _regionGeometryProblem ??= "Move or resize the difficulty region so it contains whole action cards; a card crosses its edge.";
@@ -126,9 +124,9 @@ public sealed partial class EventNodeGraphWindowViewModel
         GeometryChanged?.Invoke(this, EventArgs.Empty);
     }
     private static bool ContainsCard(EventDifficultyRegionVm region, EventDialogueNodeVm node) =>
-        node.X >= region.X + 8 && node.Y >= region.Y + 26 && node.X + ActionCardWidth <= region.X + region.Width - 8 && node.Y + ActionCardHeight <= region.Y + region.Height - 8;
+        node.X >= region.X + 8 && node.Y >= region.Y + 26 && node.X + ActionCardWidth <= region.X + region.Width - 8 && node.Y + node.CardHeight <= region.Y + region.Height - 8;
     private static bool IntersectsCard(EventDifficultyRegionVm region, EventDialogueNodeVm node) =>
-        Intersects(region.X, region.Y, region.Width, region.Height, node.X, node.Y, ActionCardWidth, ActionCardHeight);
+        Intersects(region.X, region.Y, region.Width, region.Height, node.X, node.Y, ActionCardWidth, node.CardHeight);
     private static bool ContainsRegion(EventDifficultyRegionVm outer, EventDifficultyRegionVm inner) =>
         inner.X > outer.X && inner.Y >= outer.Y + 26 && inner.X + inner.Width < outer.X + outer.Width && inner.Y + inner.Height < outer.Y + outer.Height;
     private static bool Intersects(double x, double y, double width, double height, double otherX, double otherY, double otherWidth, double otherHeight) =>

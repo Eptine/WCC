@@ -8,11 +8,11 @@
 
 ### [⬇ Download WCC for Windows or Linux](https://github.com/Eptine/WCC/releases)
 
-**WCC 0.3 · Windows & Linux x64 · Singleplayer**
+**WCC 0.4 · Windows & Linux x64 · Singleplayer**
 
 [Features](#features) · [Planned features](#planned-features) · [Getting started](#getting-started) · [Build from source](#build-from-source) · [Feedback](#feedback)
 
-WCC helps you create campaigns, scenarios, unit types, stories and basic events for
+WCC helps you create campaigns, scenarios, unit types, stories, map items and events for
 [The Battle for Wesnoth](https://www.wesnoth.org/). You can also work with existing
 campaigns and add-ons. Supported structures have visual controls; custom or
 unsupported WML remains accessible through the RAW editor.
@@ -26,8 +26,9 @@ important campaigns and Library content while testing.
 | --- | --- |
 | Campaigns | Create campaigns and chapters, manage dependencies and open existing campaign packages. |
 | Scenarios | Edit settings, difficulties, sides, leaders, placed units, music, schedules and story slides. |
-| Events | Build supported event graphs with dialogue, unit spawning/movement, gold, camera actions and victory/defeat behavior. |
-| Presets | Reuse Side, Leader, Unit and Event presets across a package or within a chapter. |
+| Map decorations & items | Right-click a hex to place a decoration or pickup, choose its difficulties and give it a linked event. Edit still images and animated halos, or reuse a preset on several hexes. |
+| Events | Build conversations with player choices, branch on a condition or difficulty, and connect answers to shared actions. Place or remove items, grant an object, change a unit, start an attack or end the scenario. |
+| Presets | Search Side, Leader, Unit, Event, Item and WML presets by category and scope. Build a pickup from an existing decoration and reuse artwork and events from supported Core or add-on items. |
 | Units & Library | Find units by name, ID or add-on. Choose a base unit, see where traits and movement values come from, and override stats, abilities or attacks for a selected difficulty. |
 | Animation Editor | Import a sequence, drag and resize poses on the timeline, and preview sprites, halos, missiles and sounds together. Expand a track to edit its conditional variations. |
 | Advancements (AMLA) | See which upgrades a unit can earn. Create inline advancements and reusable presets with prerequisites and ordered effects, such as improving an existing attack or adding an ability. |
@@ -39,14 +40,18 @@ Changes remain pending until you save. Structured editing depends on the source;
 complex imported content may need RAW editing. Map previews are available, while
 a full terrain/map editor is planned.
 
-See the [changelog](CHANGELOG.md#03) for the campaign, scenario and Library changes in 0.3.
+**Try a pickup.** Right-click a hex in the scenario map and choose **Place item**.
+Choose a preset or create an inline item. Open the item's card and choose
+**Create linked event**. The Event Editor fills in the movement trigger and hex
+so you can start with the player's choice or the effect of picking it up.
+See the [0.4 changelog](CHANGELOG.md#04) for more.
 
 ## Planned features
 
 - Project-wide Undo/Redo and more convenient editing workflows.
 - More event actions and conditions.
 - More animation tools and a personal Library for reusable AMLA effect combinations.
-- Decoration management and custom terrain/map authoring.
+- Custom terrain and terrain painting.
 - Faster validation, saving and refresh for large campaigns.
 - Share functionality for WCC library entrys
 - Automatic Upgrade Script for Wesnoth Campaigns (backporting possible)
@@ -80,13 +85,13 @@ before moving it, and keep its Library and settings with it. Wesnoth installatio
 and campaign folders remain separate. For Linux system requirements, installation
 routes and portable storage details, see [portable builds](docs/portable-builds.md).
 
-**Upgrading from 0.2?** Close WCC, extract 0.3 to a fresh writable folder and
-copy the entire old `Library/` and `settings.json` beside the new executable.
-WCC refreshes the index from available sources. Existing WCC-owned Library units
-remain available even if the configured Wesnoth installation is offline.
-Opening a campaign upgrades its project metadata and keeps a backup of the old
-metadata file. To keep using the campaign in 0.2 as well, open a separate copy
-of its whole folder in 0.3, including the hidden `.wcc/` directory.
+**Updating to 0.4.** Close WCC, extract 0.4 into a fresh writable folder and copy
+the entire old `Library/` folder and `settings.json` beside the new executable.
+WCC refreshes the index from available sources. Open campaigns from their usual
+folders, keeping the complete hidden `.wcc/` directory with each campaign.
+Version 0.4 reads 0.3 project metadata directly. Opening a campaign that still
+has 0.2 metadata upgrades it and keeps a backup. To continue editing a campaign
+in an older WCC, use a separate copy of the complete campaign folder.
 
 ## Build from source
 

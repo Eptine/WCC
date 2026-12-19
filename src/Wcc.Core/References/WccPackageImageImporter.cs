@@ -7,7 +7,8 @@ public enum WccPackageImageTarget
 {
     UnitImage,
     Portrait,
-    AttackIcon
+    AttackIcon,
+    ItemIcon
 }
 
 public enum WccPackageImageImportStatus
@@ -122,6 +123,7 @@ public static class WccPackageImageImporter
                 WccPackageImageTarget.UnitImage => "units",
                 WccPackageImageTarget.Portrait => "portraits",
                 WccPackageImageTarget.AttackIcon => "attacks",
+                WccPackageImageTarget.ItemIcon => "items",
                 _ => throw new ArgumentOutOfRangeException(nameof(target), target, null)
             };
             var unitStem = unitId is null ? null : WccUnitResourcePathPolicy.GetUnitStem(unitId);

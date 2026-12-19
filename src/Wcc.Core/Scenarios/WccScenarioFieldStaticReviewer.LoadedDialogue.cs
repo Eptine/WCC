@@ -11,6 +11,7 @@ internal static partial class WccScenarioFieldStaticReviewer
     private static bool IsStructuredDialogueReplacement(WccScenarioEventSourceEdit edit) =>
         edit is { Kind: WccScenarioEventSourceEditKind.ReplaceLiteral, IsRawText: false, Preset: null,
             Target: not null, EventText: not null, PreviousGraphSeed: { } before, GraphSeed: { } after } &&
+        before.LocalExitSource is null && after.LocalExitSource is null &&
         before.Graph.Actions.Count == after.Graph.Actions.Count &&
         before.Graph.Actions.Any(action => action.Kind == WccScenarioEventActionKind.Message) &&
         !before.Graph.Actions.Concat(after.Graph.Actions).Any(action => action.Kind == WccScenarioEventActionKind.SpawnUnit);

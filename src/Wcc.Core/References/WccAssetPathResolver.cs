@@ -49,7 +49,8 @@ public static partial class WccAssetPathResolver
         WccSourceOrigin origin,
         WccAssetReference reference,
         string? wesnothInstallPath = null,
-        bool preferTransparentPortrait = true)
+        bool preferTransparentPortrait = true,
+        string? owningPackageRoot = null)
     {
         if (reference is null) throw new ArgumentNullException(nameof(reference));
 
@@ -64,6 +65,10 @@ public static partial class WccAssetPathResolver
                 reference.LookupPath,
                 preferTransparentPortrait));
         }
+
+        if (!string.IsNullOrWhiteSpace(owningPackageRoot))
+            candidates.AddRange(BuildCandidatesFromRoot(owningPackageRoot, reference.Kind,
+                reference.LookupPath, preferTransparentPortrait));
 
         if (!string.IsNullOrWhiteSpace(ownerSourcePath))
         {

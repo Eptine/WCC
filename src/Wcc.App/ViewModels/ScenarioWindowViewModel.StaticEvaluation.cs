@@ -541,6 +541,7 @@ public partial class ScenarioWindowViewModel
 
     private void RaiseStaticInitialValuesChanged()
     {
+        RefreshMapItemArtwork();
         RefreshWccMusicScheduleEditors();
         OnPropertyChanged(nameof(StaticScenarioValuesSummary));
         OnPropertyChanged(nameof(StaticSelectedSideValuesSummary));

@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.4
+
+### Map decorations and pickup presets
+
+- Right-click a hex to place an inline item or a preset and choose which difficulties it appears on. The Items tab shows artwork and linked events. Select a card to find its hex, hide an overlay to work underneath it, or remove a placement and choose which separate events to remove with it.
+- Choose a base image, edit a still texture, or arrange a looping halo on the animation timeline. When a preset draws several layers at the same hex, its map card shows them together. The preset editor lets you inspect the individual layers.
+- Reuse a decoration across a campaign or chapter. To make a pickup, use the decoration as its base and add a movement event or an existing Event preset. Supported Core and add-on items can supply artwork and handlers too. Updating a shared campaign preset updates its placements.
+
+### Event Editor
+
+- Build a pickup or a conversation on one canvas. A filter has True and False exits, a player choice has an exit for each answer, and a Difficulty node gives each campaign difficulty its own path. Connect branches to a shared action, return an answer to its question, or leave a path open to end it.
+- Create or remove map items, give a unit an object with effects, change a unit directly, deal damage or start an attack. **Create linked event** fills in the item's movement trigger and hex. Use the triggering unit as a speaker or choose a random unit that matches a type.
+- The icon palette, highlighted missing fields and branch-aware **Arrange** command make larger graphs easier to follow. Click a port to disconnect or rewire it, and pan the canvas with the middle mouse button.
+
+### Other changes
+
+- The Preset Manager has searchable category tabs and artwork previews. Edit Unit and Item presets in the form or create a reusable WML macro with the RAW editor.
+- Place units and items and edit their events before a single Save. Middle-drag to pan the map, hover to inspect a hex, or right-click to select it. Updated button icons give consistent hover and click feedback.
+- WCC asks the selected Wesnoth executable for its version on Windows and Linux. This fixes detection for installations such as 1.19.30 that report a different version in their Windows file information.
+
+### Updating to 0.4
+
+Close WCC, extract 0.4 into a fresh writable folder and copy the complete old `Library/` and `settings.json` beside the executable. Open your campaign from its usual location with its complete hidden `.wcc/` directory. WCC reads 0.3 project metadata directly and upgrades older 0.2 metadata on open. See the [portable update instructions](docs/portable-builds.md#updating-a-portable-installation).
+
 ## 0.3
 
 ### Highlights

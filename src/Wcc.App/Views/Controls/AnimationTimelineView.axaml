@@ -21,25 +21,25 @@
   <Grid ColumnDefinitions="216,*" RowDefinitions="Auto,Auto,*" RowSpacing="0" ColumnSpacing="1" ClipToBounds="True">
     <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="4" Margin="4,0">
       <TextBlock Text="Tracks" FontWeight="SemiBold" VerticalAlignment="Center"/>
-      <Button Grid.Column="1" Classes="timeline" Content="+" IsEnabled="{Binding CanEdit}" Click="AddTrackClicked" ToolTip.Tip="Add an empty track"/>
-      <Button Grid.Column="2" Classes="timeline" Content="++" IsEnabled="{Binding CanEdit}" Click="ImportTrackClicked" ToolTip.Tip="Add a track from a file or series"/>
+      <Button Grid.Column="1" Classes="timeline" Content="+" IsVisible="{Binding !IsItemHaloTimeline}" IsEnabled="{Binding CanEdit}" Click="AddTrackClicked" ToolTip.Tip="Add an empty track"/>
+      <Button Grid.Column="2" Classes="timeline" Content="++" IsVisible="{Binding !IsItemHaloTimeline}" IsEnabled="{Binding CanEdit}" Click="ImportTrackClicked" ToolTip.Tip="Add a track from a file or series"/>
     </Grid>
     <Grid Grid.Column="1" ColumnDefinitions="*,Auto" Margin="4,1">
       <StackPanel Orientation="Horizontal" Spacing="4">
-        <Button Classes="timeline transport" controls:WccButtonIcon.IsCompact="False" x:Name="Restart" Click="RestartClicked" ToolTip.Tip="Restart animation" AutomationProperties.Name="Restart"><Image Source="/Assets/Wcc/Icons/AnimationEditor/play_startover.png"/></Button>
+        <Button Classes="timeline transport" controls:WccButtonIcon.IsCompact="False" x:Name="Restart" Click="RestartClicked" ToolTip.Tip="Restart animation" AutomationProperties.Name="Restart"><controls:WccToolbarImage Artwork="/Assets/Wcc/Icons/AnimationEditor/play_backToStart.png"/></Button>
         <Button Classes="timeline transport" controls:WccButtonIcon.IsCompact="False" Content="Previous" controls:WccButtonIcon.Action="Previous" controls:WccButtonIcon.ShowLabel="False" Click="PreviousClicked" ToolTip.Tip="Previous frame"/>
         <Button Classes="timeline transport" controls:WccButtonIcon.IsCompact="False" x:Name="PlayPause" Content="{Binding Preview.AnimationPreviewPlayPauseLabel}" controls:WccButtonIcon.ShowLabel="False"
                 Click="PlayClicked" ToolTip.Tip="{Binding Preview.AnimationPreviewPlayPauseLabel}"/>
         <Button Classes="timeline transport" controls:WccButtonIcon.IsCompact="False" Content="Next" controls:WccButtonIcon.Action="Next" controls:WccButtonIcon.ShowLabel="False" Click="NextClicked" ToolTip.Tip="Next frame"/>
-        <Button x:Name="AddVariation" Classes="timeline" Margin="8,0,0,0" VerticalAlignment="Center"
+        <Button x:Name="AddVariation" Classes="timeline" Margin="8,0,0,0" VerticalAlignment="Center" IsVisible="{Binding !IsItemHaloTimeline}"
                 Content="Create variation…" IsEnabled="{Binding CanOpenVariation}" Click="CreateVariationClicked"
                 ToolTip.Tip="Vary the selected clips, whole track, or an appearance property."/>
       </StackPanel>
       <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4">
         <Button Classes="timeline transport" controls:WccButtonIcon.IsCompact="False" Content="0" Click="CentreClicked" ToolTip.Tip="Center the timeline on zero"/>
-        <Button Classes="timeline transport" controls:WccButtonIcon.IsCompact="False" x:Name="NormalMode" Click="NormalClicked" ToolTip.Tip="Select · Shift-click extends a range in one row. Ctrl-click toggles individual elements." AutomationProperties.Name="Select"><Image Source="/Assets/Wcc/Icons/AnimationEditor/select.png"/></Button>
-        <Button Classes="timeline transport" controls:WccButtonIcon.IsCompact="False" x:Name="BoxMode" Click="BoxClicked" ToolTip.Tip="Box selection · drag to select elements on any track" AutomationProperties.Name="Box selection"><Image Source="/Assets/Wcc/Icons/AnimationEditor/select_group.png"/></Button>
-        <ToggleButton Classes="timeline transport" controls:WccButtonIcon.IsCompact="False" x:Name="MagnetMode" IsChecked="False" Click="MagnetClicked" ToolTip.Tip="Snap moves and duration changes to nearby edges" AutomationProperties.Name="Snap to edges"><Image Source="/Assets/Wcc/Icons/AnimationEditor/select_magnet.png"/></ToggleButton>
+        <Button Classes="timeline transport" controls:WccButtonIcon.IsCompact="False" x:Name="NormalMode" Click="NormalClicked" ToolTip.Tip="Select · Shift-click extends a range in one row. Ctrl-click toggles individual elements." AutomationProperties.Name="Select"><controls:WccToolbarImage Artwork="/Assets/Wcc/Icons/AnimationEditor/select_select.png"/></Button>
+        <Button Classes="timeline transport" controls:WccButtonIcon.IsCompact="False" x:Name="BoxMode" Click="BoxClicked" ToolTip.Tip="Box selection · drag to select elements on any track" AutomationProperties.Name="Box selection"><controls:WccToolbarImage Artwork="/Assets/Wcc/Icons/AnimationEditor/select_group.png"/></Button>
+        <ToggleButton Classes="timeline transport" controls:WccButtonIcon.IsCompact="False" x:Name="MagnetMode" IsChecked="False" Click="MagnetClicked" ToolTip.Tip="Snap moves and duration changes to nearby edges" AutomationProperties.Name="Snap to edges"><controls:WccToolbarImage Artwork="/Assets/Wcc/Icons/AnimationEditor/select_magnet.png"/></ToggleButton>
       </StackPanel>
     </Grid>
     <ScrollViewer x:Name="RulerScroll" Grid.Column="1" Grid.Row="1" Height="26" HorizontalContentAlignment="Left" VerticalContentAlignment="Top" HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Disabled">
@@ -56,10 +56,10 @@
                       Click="ToggleVariationsClicked" AutomationProperties.Name="{Binding DisclosureLabel}" ToolTip.Tip="{Binding DisclosureLabel}">
                 <Grid><TextBlock Text="▸" IsVisible="{Binding !IsVariationExpanded}"/><TextBlock Text="▾" IsVisible="{Binding IsVariationExpanded}"/></Grid>
               </Button>
-              <Button Grid.Column="1" Classes="timeline" Tag="{Binding}" IsVisible="{Binding !IsAnimationConditionGroup}" Click="ToggleTrackClicked" VerticalAlignment="Center" AutomationProperties.Name="Toggle track preview" ToolTip.Tip="Show or hide this layer. On a sound row, mute this WML track for the outcomes on the row.">
+              <Button Grid.Column="1" Classes="timeline" Tag="{Binding}" IsVisible="{Binding ShowTrackToggle}" Click="ToggleTrackClicked" VerticalAlignment="Center" AutomationProperties.Name="Toggle track preview" ToolTip.Tip="Show or hide this layer. On a sound row, mute this WML track for the outcomes on the row.">
                 <Grid>
-                  <Grid IsVisible="{Binding IsSound}"><Image Source="/Assets/Wcc/Icons/AnimationEditor/volume_on.png" IsVisible="{Binding IsPreviewEnabled}"/><Image Source="/Assets/Wcc/Icons/AnimationEditor/volume_off.png" IsVisible="{Binding !IsPreviewEnabled}"/></Grid>
-                  <Grid IsVisible="{Binding !IsSound}"><Image Source="/Assets/Wcc/Icons/AnimationEditor/show.png" IsVisible="{Binding IsPreviewEnabled}"/><Image Source="/Assets/Wcc/Icons/AnimationEditor/hide.png" IsVisible="{Binding !IsPreviewEnabled}"/></Grid>
+                  <Grid IsVisible="{Binding IsSound}"><controls:WccToolbarImage Artwork="/Assets/Wcc/Icons/AnimationEditor/volume_on.png" IsVisible="{Binding IsPreviewEnabled}"/><controls:WccToolbarImage Artwork="/Assets/Wcc/Icons/AnimationEditor/volume_off.png" IsVisible="{Binding !IsPreviewEnabled}"/></Grid>
+                  <Grid IsVisible="{Binding !IsSound}"><controls:WccToolbarImage Artwork="/Assets/Wcc/Icons/Buttons/visibility_show.png" IsVisible="{Binding IsPreviewEnabled}"/><controls:WccToolbarImage Artwork="/Assets/Wcc/Icons/Buttons/visibility_hide.png" IsVisible="{Binding !IsPreviewEnabled}"/></Grid>
                 </Grid>
               </Button>
               <StackPanel Grid.Column="2" VerticalAlignment="Center" ToolTip.Tip="{Binding RowDescription}">
@@ -91,8 +91,8 @@
                       controls:WccButtonIcon.Action="Settings" controls:WccButtonIcon.ShowLabel="False" ToolTip.Tip="{Binding RowDescription}"/>
               <Button Grid.Column="3" x:Name="MuteVariation" Classes="timeline" IsVisible="{Binding CanToggleVariationSound}" Tag="{Binding}"
                       VerticalAlignment="Center" Click="ToggleTrackClicked" AutomationProperties.Name="Toggle case audio" ToolTip.Tip="Mute or unmute these outcomes.">
-                <Grid><Image Source="/Assets/Wcc/Icons/AnimationEditor/volume_on.png" IsVisible="{Binding IsPreviewEnabled}"/>
-                      <Image Source="/Assets/Wcc/Icons/AnimationEditor/volume_off.png" IsVisible="{Binding !IsPreviewEnabled}"/></Grid>
+                <Grid><controls:WccToolbarImage Artwork="/Assets/Wcc/Icons/AnimationEditor/volume_on.png" IsVisible="{Binding IsPreviewEnabled}"/>
+                      <controls:WccToolbarImage Artwork="/Assets/Wcc/Icons/AnimationEditor/volume_off.png" IsVisible="{Binding !IsPreviewEnabled}"/></Grid>
               </Button>
             </Grid>
             </Grid>

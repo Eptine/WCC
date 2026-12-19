@@ -18,11 +18,14 @@
               <ItemsControl ItemsSource="{Binding Fields}">
                 <ItemsControl.ItemTemplate>
                   <DataTemplate DataType="vm:WccFieldVisibilityOptionVm">
-                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12" Margin="8,2,0,2">
-                      <CheckBox Content="{Binding Label}" IsChecked="{Binding IsShown, Mode=TwoWay}"
-                                IsEnabled="{Binding CanChangeVisibility}" ToolTip.Tip="{Binding Reason}"/>
-                      <TextBlock Grid.Column="1" Text="{Binding Key}" Opacity="0.6" VerticalAlignment="Center"/>
-                    </Grid>
+                    <CheckBox HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Margin="8,2,0,2"
+                              IsChecked="{Binding IsShown, Mode=TwoWay}" AutomationProperties.Name="{Binding Label}"
+                              IsEnabled="{Binding CanChangeVisibility}" ToolTip.Tip="{Binding Reason}">
+                      <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                        <TextBlock Text="{Binding Label}" VerticalAlignment="Center"/>
+                        <TextBlock Grid.Column="1" Text="{Binding Key}" Opacity="0.6" VerticalAlignment="Center"/>
+                      </Grid>
+                    </CheckBox>
                   </DataTemplate>
                 </ItemsControl.ItemTemplate>
               </ItemsControl>

@@ -162,7 +162,7 @@ public partial class ScenarioWindowViewModel
 
     public bool CanSaveScenarioCopyTo(string path)
     {
-        if (HasWccInlineDrafts || IsWccInlineSaveBusy || HasWccMusicScheduleDrafts || (HasWccSideFlagDrafts || HasWccEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft))
+        if (HasWccInlineDrafts || IsWccInlineSaveBusy || HasWccMusicScheduleDrafts || (HasWccSideFlagDrafts || HasMapOrEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft))
         {
             Status = "Save or discard the inline field drafts before exporting a copy.";
             return false;

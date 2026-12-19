@@ -1,4 +1,6 @@
 using System;
+using System.Linq;
+using Wcc.Core.Campaigns;
 using Wcc.App.ViewModels.Wcc;
 using Wcc.Core.References;
 
@@ -56,6 +58,26 @@ public partial class CampaignWindowViewModel
             install == _campaignPresetInstallPath, capturedSource: evaluationSource)
         { CapturedResourceContext = resources };
         return _campaignImagePreviews;
+    }
+
+    internal Func<string, ItemArtworkImport?>? CaptureItemImageImport { get; set; }
+
+    internal ScenarioMapItemArtwork CapturePresetItemArtwork(string mainPath)
+    {
+        if (PresetEventMapProvider?.Invoke()?.ItemArtwork is { } current) return current;
+        var entry = SelectedCampaignEntry;
+        var context = entry?.Plan?.Contexts.FirstOrDefault();
+        var resources = _campaignEntryCatalog is { Capture: { } capture } && entry is not null && context is not null
+            ? new Lazy<WccCapturedImageResourceContext>(() =>
+            {
+                var active = WccCampaignScenarioCatalog.ProjectContext(capture, entry, context);
+                return WccCapturedImageResourceContext.Create(capture, active.Evaluation, active.Projection);
+            }) : null;
+        return new(resources, true, mainPath, _campaignPresetInstallPath)
+        {
+            ImportImage = _campaignFieldConfiguration?.Session is { Scope: WccEditorSessionScope.Project, CanWrite: true, RootPath: { } root }
+                ? CaptureItemImageImport?.Invoke(root) : null
+        };
     }
 
     private void InvalidateCampaignImagePreviewsIfStale()

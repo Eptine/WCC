@@ -121,7 +121,13 @@
           <ItemsControl ItemsSource="{Binding Targets}" IsEnabled="{Binding CanChooseTargets}">
             <ItemsControl.ItemTemplate><DataTemplate DataType="vm:CampaignDependencyTargetViewModel">
               <Border Classes="panel" BorderThickness="1" Padding="10" Margin="0,0,0,7">
-                <StackPanel Spacing="3"><CheckBox Content="{Binding Name}" IsChecked="{Binding IsSelected, Mode=TwoWay}"/><TextBlock Text="{Binding CampaignDefine}" FontSize="11" Opacity="0.65" Margin="26,0,0,0"/></StackPanel>
+                <CheckBox HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
+                          IsChecked="{Binding IsSelected, Mode=TwoWay}" AutomationProperties.Name="{Binding Name}">
+                  <StackPanel Spacing="3">
+                    <TextBlock Text="{Binding Name}"/>
+                    <TextBlock Text="{Binding CampaignDefine}" FontSize="11" Opacity="0.65"/>
+                  </StackPanel>
+                </CheckBox>
               </Border>
             </DataTemplate></ItemsControl.ItemTemplate>
           </ItemsControl>

@@ -326,9 +326,9 @@
                       </ListBox.ItemTemplate>
                     </ListBox>
                     <WrapPanel>
-                      <Button x:Name="AddUnitAnimation" Content="{Binding AddAnimationButtonText}" icons:WccButtonIcon.Action="Add" ToolTip.Tip="{Binding AddAnimationHelp}" Click="AddAnimationClicked" IsEnabled="{Binding CanAddAnimation}" />
-                      <Button Content="Remove animation" icons:WccButtonIcon.Action="Remove" ToolTip.Tip="Remove animation" Click="RemoveSelectedAnimationClicked" IsEnabled="{Binding CanRemoveSelectedAnimation}" />
-                      <Button Content="Open Animation Editor" icons:WccButtonIcon.Action="Edit" ToolTip.Tip="Open Animation Editor" Click="OpenAnimationEditorClicked" IsEnabled="{Binding CanOpenAnimationEditor}" />
+                      <Button x:Name="AddUnitAnimation" Content="{Binding AddAnimationButtonText}" icons:WccButtonIcon.Action="AddAnimation" ToolTip.Tip="{Binding AddAnimationHelp}" Click="AddAnimationClicked" IsEnabled="{Binding CanAddAnimation}" />
+                      <Button Content="Remove animation" icons:WccButtonIcon.Action="RemoveAnimation" ToolTip.Tip="Remove animation" Click="RemoveSelectedAnimationClicked" IsEnabled="{Binding CanRemoveSelectedAnimation}" />
+                      <Button Content="Open Animation Editor" icons:WccButtonIcon.Action="EditAnimation" ToolTip.Tip="Open Animation Editor" Click="OpenAnimationEditorClicked" IsEnabled="{Binding CanOpenAnimationEditor}" />
                       <Button Content="Edit animation WML" icons:WccButtonIcon.Action="EditCode" ToolTip.Tip="Edit animation WML" Click="EditSelectedAnimationRawClicked" IsEnabled="{Binding CanEditSelectedAnimationRaw}" />
                     </WrapPanel>
                   </StackPanel>
@@ -405,7 +405,7 @@
                       </DataTemplate>
                     </ComboBox.ItemTemplate>
                   </ComboBox>
-                  <Button Content="Refresh visual previews" icons:WccButtonIcon.Action="Preview" ToolTip.Tip="Refresh visual previews" Click="RefreshVisualPreviewsClicked" Grid.Column="1" />
+                  <Button Content="Refresh visual previews" icons:WccButtonIcon.Action="Refresh" ToolTip.Tip="Refresh visual previews" Click="RefreshVisualPreviewsClicked" Grid.Column="1" />
                   <Button Content="Edit selected gender variant WML" icons:WccButtonIcon.Action="EditCode" ToolTip.Tip="Edit selected gender variant WML" Click="EditSelectedGenderVariantRawClicked" IsEnabled="{Binding CanEditSelectedVisualRaw}" Grid.Column="2" IsVisible="{Binding IsSelectedVisualOverride}" />
                 </Grid>
                 <StackPanel Spacing="3" IsVisible="{Binding IsSelectedVisualOverride}">

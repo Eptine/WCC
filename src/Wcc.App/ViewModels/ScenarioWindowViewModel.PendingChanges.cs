@@ -8,7 +8,7 @@ namespace Wcc.App.ViewModels;
 public partial class ScenarioWindowViewModel
 {
     // UI save routing only; each recipe still needs its own binding and fresh Core write proof.
-    internal bool HasWccSourceRecipeDrafts => HasWccSideFlagDrafts || HasWccEventDrafts ||
+    internal bool HasWccSourceRecipeDrafts => HasWccSideFlagDrafts || HasMapOrEventDrafts ||
         HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft;
 
     internal string GetPendingSourceChangeStamp()
@@ -53,6 +53,7 @@ public partial class ScenarioWindowViewModel
                     DiscardWccInlineDrafts();
                     DiscardWccMusicScheduleDrafts();
                     DiscardWccSideFlagDrafts();
+                    _mapItemEdits = null;
                     DiscardWccEventDrafts();
                     DiscardWccSideTopologyDrafts();
                     DiscardWccLeaderAdditionDrafts();

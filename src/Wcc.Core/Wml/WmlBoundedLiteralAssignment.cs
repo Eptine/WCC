@@ -57,7 +57,7 @@ internal sealed record WmlBoundedLiteralAssignment(string Value, string InlineCo
         block.Known[key] = entry with { Value = value, InlineCommentSuffix = previous.InlineCommentSuffix };
     }
 
-    private static bool TryReadValue(WmlEditableBlock block, string key,
+    internal static bool TryReadValue(WmlEditableBlock block, string key,
         [NotNullWhen(true)] out WmlBoundedLiteralAssignment? assignment)
     {
         assignment = null;

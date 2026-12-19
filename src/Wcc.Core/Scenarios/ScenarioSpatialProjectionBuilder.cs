@@ -8,23 +8,25 @@ namespace Wcc.Core.Scenarios;
 /// macros are expanded through the shared bounded service; the authoritative
 /// scenario block is never replaced or rewritten.
 /// </summary>
-public sealed class ScenarioSpatialProjectionBuilder(
+public sealed partial class ScenarioSpatialProjectionBuilder(
     IWmlMacroExpansionService? macroExpansionService = null)
 {
     private static readonly HashSet<string> SpatialKeys = new(
         [
             "x", "y", "x,y", "side", "id", "type", "name", "canrecruit",
-            "placement", "image", "text", "terrain", "map_file", "map_data",
-            "location_id"
+            "placement", "image", "halo", "z_order", "text", "terrain", "map_file", "map_data",
+            "location_id", "area", "time_of_day", "time_of_day_id", "owner_side",
+            "gives_income", "find_in", "radius", "formula", "lua_function"
         ],
         StringComparer.OrdinalIgnoreCase);
 
     private static readonly HashSet<string> RuntimeConditionalTags = new(
-        ["if", "then", "else", "elseif", "switch", "case"],
+        ["if", "then", "else", "elseif", "switch", "case", "for", "foreach", "repeat", "while", "do",
+            "random_placement", "option", "on_undo", "set_menu_item"],
         StringComparer.OrdinalIgnoreCase);
 
     private static readonly HashSet<string> MapChangeTags = new(
-        ["terrain", "terrain_mask", "replace_map", "capture_village", "remove_item", "remove_label"],
+        ["terrain", "terrain_mask", "replace_map", "capture_village", "remove_label"],
         StringComparer.OrdinalIgnoreCase);
 
     private readonly IWmlMacroExpansionService _macroExpansionService =
@@ -41,7 +43,7 @@ public sealed class ScenarioSpatialProjectionBuilder(
             document.EditableBlock.ToRawText(),
             localDefinitions,
             fallbackResolver,
-            new WmlMacroExpansionOptions(MaxExpansionDepth: 24, MaxExpandedLines: 65536));
+            new WmlMacroExpansionOptions(MaxExpansionDepth: 24, MaxExpandedLines: 65536, CaptureLiteralSourceLines: true));
         return Build(document, expansion);
     }
 
@@ -78,6 +80,8 @@ public sealed class ScenarioSpatialProjectionBuilder(
         bool isWesnothPreprocessed)
     {
         if (document is null) throw new ArgumentNullException(nameof(document));
+        if (!isWesnothPreprocessed && expansion.ExpandedText.Contains("#define", StringComparison.OrdinalIgnoreCase))
+            parsed = WmlProjectionTreeParser.ParseAuthored(expansion.ExpandedText);
         var scenario = parsed.Roots.FirstOrDefault(x =>
             string.Equals(x.TagName, "scenario", StringComparison.OrdinalIgnoreCase));
         if (scenario is null)
@@ -90,6 +94,7 @@ public sealed class ScenarioSpatialProjectionBuilder(
         }
 
         var entries = new List<ScenarioSpatialEntry>();
+        var itemLocations = new ItemLocations(scenario);
         var nextId = 1;
         foreach (var node in scenario.DescendantsAndSelf())
         {
@@ -137,16 +142,20 @@ public sealed class ScenarioSpatialProjectionBuilder(
                 continue;
             }
 
-            if (string.Equals(node.TagName, "item", StringComparison.OrdinalIgnoreCase))
+            if (node.TagName is "item" or "remove_item")
             {
-                AddCoordinateEntry(
-                    node,
-                    ScenarioSpatialKind.Item,
-                    BuildItemTitle,
-                    expansion,
-                    entries,
-                    ref nextId,
-                    isWesnothPreprocessed);
+                if (IsMapItemAction(node))
+                {
+                    var values = ReadItemValues(node);
+                    var kind = node.TagName == "item" ? ScenarioSpatialKind.Item : ScenarioSpatialKind.MapChange;
+                    var position = ReadPosition(values, false);
+                    var evidence = position.State == ScenarioSpatialPositionState.Unresolved
+                        ? itemLocations.Trace(node, position.RawX, position.RawY) : null;
+                    if (evidence?.Coordinate is { } location)
+                        position = position with { State = ScenarioSpatialPositionState.Exact, Coordinates = [location] };
+                    AddEntry(node, kind, "Remove item", position,
+                        expansion, entries, ref nextId, isWesnothPreprocessed, itemValues: values, locationEvidence: evidence);
+                }
                 continue;
             }
 
@@ -188,6 +197,8 @@ public sealed class ScenarioSpatialProjectionBuilder(
             }
         }
 
+        MarkTransientItems(entries);
+        if (!isWesnothPreprocessed) ScenarioItemSourceIndex.Bind(document, expansion, scenario, entries);
         var diagnostics = new List<string>();
         var issueCount = expansion.Issues
             .Select(x => x.Message)
@@ -363,10 +374,11 @@ public sealed class ScenarioSpatialProjectionBuilder(
         List<ScenarioSpatialEntry> entries,
         ref int nextId,
         bool isWesnothPreprocessed,
-        WmlProjectionNode? owningEvent = null)
+        WmlProjectionNode? owningEvent = null,
+        IReadOnlyDictionary<string, string>? itemValues = null,
+        ItemLocationEvidence? locationEvidence = null)
     {
-        owningEvent ??= node.Ancestors().FirstOrDefault(x =>
-            string.Equals(x.TagName, "event", StringComparison.OrdinalIgnoreCase));
+        owningEvent ??= node.Ancestors().FirstOrDefault(x => x.TagName is "event" or "+event");
         var eventName = owningEvent is null
             ? null
             : ReadDisplay(ReadValues(owningEvent), "name") ?? "unnamed";
@@ -377,6 +389,12 @@ public sealed class ScenarioSpatialProjectionBuilder(
             null => ScenarioSpatialPhase.ScenarioSetup,
             _ => ScenarioSpatialPhase.Event
         };
+        if (phase == ScenarioSpatialPhase.Event && itemValues is not null && eventName!.Contains(','))
+        {
+            var names = eventName.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+            if (names.Contains("prestart", StringComparer.OrdinalIgnoreCase)) phase = ScenarioSpatialPhase.Prestart;
+            else if (names.Contains("start", StringComparer.OrdinalIgnoreCase)) phase = ScenarioSpatialPhase.Start;
+        }
         var provenanceId = WmlMacroExpansionService.ReadLeadingProvenanceMarker(node.Lines);
         var provenance = expansion.FindProvenance(provenanceId);
         var conditional = node.PreprocessorConditional || node.Ancestors().Any(x =>
@@ -386,6 +404,17 @@ public sealed class ScenarioSpatialProjectionBuilder(
             : provenance is null
                 ? ScenarioSpatialSourceKind.Literal
                 : ScenarioSpatialSourceKind.MacroGenerated;
+        var item = itemValues is null ? null : ReadItem(node, itemValues, owningEvent, position, locationEvidence?.LocationId);
+        WmlMacroExpansionProvenance? invocation = null;
+        if (item is not null)
+        {
+            conditional |= item.IsFiltered;
+            if (kind == ScenarioSpatialKind.Item)
+            {
+                title = item.Name ?? ItemTitleFromArtwork(item.Image ?? item.FirstHaloFrame);
+                invocation = ScenarioEventProjection.OutermostInvocation(expansion, provenance);
+            }
+        }
         var positionText = position.State switch
         {
             ScenarioSpatialPositionState.Exact =>
@@ -393,6 +422,7 @@ public sealed class ScenarioSpatialProjectionBuilder(
             ScenarioSpatialPositionState.StartingPosition =>
                 $"starting position {position.StartingPosition}",
             ScenarioSpatialPositionState.NotApplicable => "whole map / no single coordinate",
+            _ when item?.LocationId is { } locationId => $"map location {locationId}",
             _ => $"unresolved position x={position.RawX ?? "?"}, y={position.RawY ?? "?"}"
         };
         var sourceText = isWesnothPreprocessed
@@ -400,6 +430,7 @@ public sealed class ScenarioSpatialProjectionBuilder(
             : provenance is null
                 ? "literal scenario WML"
                 : $"{{{provenance.MacroName}}} from {FormatMacroSource(provenance)}";
+        if (locationEvidence is not null) positionText += $" ({locationEvidence.Hint})";
         var conditionalText = conditional ? " · conditional" : string.Empty;
         var phaseText = phase switch
         {
@@ -432,7 +463,21 @@ public sealed class ScenarioSpatialProjectionBuilder(
                               sourceKind == ScenarioSpatialSourceKind.Literal &&
                               !conditional,
             Coordinates = position.Coordinates,
-            MacroProvenance = provenance
+            MacroProvenance = provenance,
+            ItemImage = item?.Image,
+            ItemName = item?.Name,
+            ItemHalo = item?.Halo,
+            ItemHaloFirstFrame = item?.FirstHaloFrame,
+            ItemZOrder = item?.ZOrder ?? 0,
+            ItemLocationId = item?.LocationId,
+            ItemLocationHint = locationEvidence?.Hint,
+            ItemPossibleLocationIds = locationEvidence?.PossibleLocationIds ?? [],
+            ItemRemovalSelector = item?.RemovalSelector,
+            CanApplyItemRemoval = item?.CanApplyRemoval == true,
+            ItemWml = item?.Wml,
+            ItemActionScope = item is null ? null : ItemScope(node),
+            ItemInvocationId = invocation?.Id,
+            ItemInvocation = invocation?.RawInvocation
         });
     }
 
@@ -441,6 +486,28 @@ public sealed class ScenarioSpatialProjectionBuilder(
                 new WmlBlock(node.TagName, node.RawText),
                 SpatialKeys)
             .Known;
+
+    private static IReadOnlyDictionary<string, string> ReadItemValues(WmlProjectionNode node)
+    {
+        var source = node.RawText;
+        var block = WmlEditableBlockParser.ReadPlaybackValues(new WmlBlock(node.TagName, source), SpatialKeys);
+        var lines = WmlAuthoredStructureScanner.SplitLines(source, CancellationToken.None);
+        var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        // The playback reader identifies the winning direct assignment. Read its
+        // complete token span: scalar macros can introduce physical newlines
+        // inside a quoted image or halo without ending the WML assignment.
+        foreach (var group in block.Known.Values.GroupBy(field => field.LineIndex))
+        {
+            WmlMultipleAssignmentSyntax.TryReadAt(source, lines[group.Key].StartOffset, out var assignment, out _);
+            foreach (var field in group)
+            {
+                var part = assignment?.Components.LastOrDefault(component =>
+                    string.Equals(component.Key, field.Key, StringComparison.OrdinalIgnoreCase));
+                values[field.Key] = part is null ? string.Empty : assignment!.Text.Substring(part.ValueOffset, part.ValueLength);
+            }
+        }
+        return values;
+    }
 
     private static bool HasPositionExpression(IReadOnlyDictionary<string, string> values)
         => values.ContainsKey("x,y") || values.ContainsKey("x") || values.ContainsKey("y");
@@ -543,11 +610,12 @@ public sealed class ScenarioSpatialProjectionBuilder(
            string.Equals(value, "1", StringComparison.OrdinalIgnoreCase);
 
     private static string Unquote(string value)
-        => value.Length >= 2 &&
-           ((value[0] == '"' && value[^1] == '"') ||
-            (value[0] == '\'' && value[^1] == '\''))
-            ? value[1..^1]
-            : value;
+    {
+        if (value.Length >= 4 && value.StartsWith("<<", StringComparison.Ordinal) && value.EndsWith(">>", StringComparison.Ordinal))
+            return value[2..^2];
+        return value.Length >= 2 && value[0] is '"' or '\'' && value[^1] == value[0]
+            ? value[1..^1] : value;
+    }
 
     private static string BuildUnitTitle(IReadOnlyDictionary<string, string> values)
     {
@@ -556,10 +624,103 @@ public sealed class ScenarioSpatialProjectionBuilder(
         return id is not null ? $"Unit {id}" : type is not null ? $"Unit {type}" : "Unit";
     }
 
-    private static string BuildItemTitle(IReadOnlyDictionary<string, string> values)
+    private static bool IsMapItemAction(WmlProjectionNode node)
     {
-        var image = ReadDisplay(values, "image");
-        return image is null ? "Item" : $"Item {Path.GetFileName(image)}";
+        if (node.Parent?.TagName == "scenario") return node.TagName == "item";
+        // An [item] in a WML variable, credit entry or filter is data. Event
+        // actions may live inside native flow-control and choice containers.
+        if (node.Parent?.TagName is not ("event" or "+event" or "then" or "else" or "case" or
+            "command" or "do" or "unsynced" or "on_undo")) return false;
+        var inEvent = false;
+        foreach (var owner in node.Ancestors())
+        {
+            if (owner.TagName == "scenario") return inEvent;
+            if (owner.TagName is "event" or "+event")
+            {
+                inEvent = true;
+                continue;
+            }
+            if (inEvent && owner.TagName is "side" or "unit" or "leader") continue;
+            if (!IsMapControlContainer(owner.TagName))
+                return false;
+        }
+        return false;
+    }
+
+    internal static bool IsMapControlContainer(string tag) => tag is
+        "command" or "if" or "then" or "elseif" or "else" or "switch" or "case" or "do" or "for" or "foreach" or
+        "repeat" or "while" or "option" or "message" or "object" or "role" or "set_menu_item" or "unsynced" or
+        "on_undo" or "random_placement";
+
+    internal static string? ItemScope(WmlProjectionNode node)
+    {
+        var scopes = node.Ancestors().TakeWhile(parent => parent.TagName is not ("event" or "+event"))
+            .Where(parent => IsMapControlContainer(parent.TagName)).Reverse().Select(parent => parent.StartLine);
+        var path = string.Join("/", scopes);
+        return path.Length == 0 ? null : path + "/";
+    }
+
+    private static ItemObservation ReadItem(WmlProjectionNode node, IReadOnlyDictionary<string, string> values,
+        WmlProjectionNode? owningEvent, PositionReadResult position, string? storedLocationId)
+    {
+        var lines = node.Lines;
+        // A residual whole-tag argument or preprocessor branch may supply a
+        // selector or different coordinates. Literal adjacent fields alone
+        // cannot prove that the action targets this particular stack.
+        var unresolvedContents = lines.Any(line => WmlTopLevelCodeScanner.ClassifyTrimmedLine(line.TrimStart())
+            is WmlTopLevelCodeKind.ConditionalIfStart or WmlTopLevelCodeKind.MacroInvocation);
+        var locationFilter = values.Keys.Any(key => key is "terrain" or "area" or "time_of_day" or "time_of_day_id"
+            or "owner_side" or "gives_income" or "find_in" or "radius" or "formula" or "lua_function")
+            || node.Children.Any(child => child.TagName is "filter" or "filter_owner" or "filter_radius"
+                or "filter_vision" or "filter_adjacent_location" or "and" or "or" or "not");
+        var locationId = owningEvent is null || locationFilter ? null :
+            !HasPositionExpression(values) ? ReadStaticValue(values.GetValueOrDefault("location_id")) :
+            !values.ContainsKey("location_id") ? storedLocationId : null;
+        var conditionalLocation = owningEvent is not null &&
+            (locationFilter || values.ContainsKey("location_id") && locationId is null);
+        var filtered = unresolvedContents || conditionalLocation || owningEvent is not null &&
+            (owningEvent.Parent?.TagName != "scenario" ||
+             owningEvent.Children.Any(child => child.TagName.StartsWith("filter", StringComparison.OrdinalIgnoreCase)));
+        var image = ReadStaticValue(values.GetValueOrDefault("image"));
+        if (node.TagName == "remove_item")
+        {
+            // Selecting a movement event supplies its trigger. A branch inside
+            // its actions, a runtime selector or an additional location filter
+            // still cannot establish that its removal actually ran.
+            var conditionalAction = node.PreprocessorConditional ||
+                node.Ancestors().TakeWhile(parent => parent != owningEvent).Any(parent =>
+                    parent.PreprocessorConditional || RuntimeConditionalTags.Contains(parent.TagName));
+            var exact = !unresolvedContents && !conditionalLocation && !conditionalAction && (position.State == ScenarioSpatialPositionState.Exact ||
+                locationId is not null) && (!values.ContainsKey("image") || image is not null);
+            return new(null, null, null, null, 0, locationId, filtered, image, exact, null);
+        }
+
+        var halo = ReadStaticValue(values.GetValueOrDefault("halo"));
+        var firstFrame = halo is null ? null : MapItemAppearanceDraft.FirstHaloFrame(halo);
+        var wml = string.Join("\n", lines.Where(line =>
+            !line.TrimStart().StartsWith(WmlMacroExpansionService.ProvenanceMarkerPrefix, StringComparison.Ordinal)));
+        return new(ReadStaticValue(values.GetValueOrDefault("name")), image, halo, firstFrame,
+            double.TryParse(ReadStaticValue(values.GetValueOrDefault("z_order")), NumberStyles.Float,
+                CultureInfo.InvariantCulture, out var order) && double.IsFinite(order) ? order : 0,
+            locationId, filtered, null, false, wml);
+    }
+
+    private sealed record ItemObservation(string? Name, string? Image, string? Halo, string? FirstHaloFrame,
+        double ZOrder, string? LocationId, bool IsFiltered, string? RemovalSelector, bool CanApplyRemoval, string? Wml);
+
+    private static string? ReadStaticValue(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var value = raw.Length >= 4 && raw.StartsWith("<<", StringComparison.Ordinal) && raw.EndsWith(">>", StringComparison.Ordinal)
+            ? raw[2..^2] : WmlResourceValueTextDecoder.Decode(raw).ValueText;
+        return string.IsNullOrWhiteSpace(value) || value.IndexOfAny(['{', '}', '$']) >= 0 ? null : value;
+    }
+
+    private static string ItemTitleFromArtwork(string? art)
+    {
+        if (string.IsNullOrEmpty(art)) return "Item";
+        var modifier = art.IndexOf('~');
+        return $"Item {Path.GetFileName(modifier < 0 ? art : art[..modifier])}";
     }
 
     private static string BuildLabelTitle(IReadOnlyDictionary<string, string> values)

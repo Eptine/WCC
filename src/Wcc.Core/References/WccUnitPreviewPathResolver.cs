@@ -14,7 +14,8 @@ public static class WccUnitPreviewPathResolver
         string? wesnothInstallPath = null,
         IReadOnlyList<WmlMacroDefinition>? macroDefinitions = null,
         string? sourceLabel = null,
-        bool preferTransparentPortrait = true)
+        bool preferTransparentPortrait = true,
+        string? owningPackageRoot = null)
     {
         if (kind is not (WccAssetReferenceKind.Image or WccAssetReferenceKind.Portrait))
             throw new ArgumentOutOfRangeException(nameof(kind), kind, "Only unit images and portraits are supported.");
@@ -58,7 +59,8 @@ public static class WccUnitPreviewPathResolver
             origin,
             expanded,
             wesnothInstallPath,
-            preferTransparentPortrait);
+            preferTransparentPortrait,
+            owningPackageRoot);
         return new WccUnitPreviewResolution
         {
             ResolvedAbsolutePath = resolution.ResolvedAbsolutePath,

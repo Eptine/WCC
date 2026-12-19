@@ -59,7 +59,7 @@ public partial class EventNodeGraphWindow
         foreach (var (region, visual) in _regionVisuals.OrderByDescending(pair => pair.Key.Width * pair.Key.Height))
         {
             visual.Frame.ZIndex = layer++;
-            Canvas.SetLeft(visual.Frame, region.X); Canvas.SetTop(visual.Frame, region.Y);
+            Canvas.SetLeft(visual.Frame, region.X - CanvasOrigin.X); Canvas.SetTop(visual.Frame, region.Y - CanvasOrigin.Y);
             visual.Frame.Width = region.Width; visual.Frame.Height = region.Height; visual.Title.Text = region.Label;
             visual.Frame.BorderBrush = Brush(region.IsSelected ? "#D9BF85" : "#668B95");
             visual.Delete.IsVisible = region.IsSelected; visual.Delete.IsEnabled = _model?.CanEdit == true;
@@ -73,23 +73,16 @@ public partial class EventNodeGraphWindow
             !args.GetCurrentPoint(control).Properties.IsLeftButtonPressed ||
             args.Source is Visual source && (source is Button || source.GetVisualAncestors().OfType<Button>().Any())) return;
         model.SelectedRegion = region; EventGraphCanvas.Focus(); _dragNode = null; _dragRegion = region; _resizingRegion = resize;
-        _dragPointer = args.GetPosition(EventGraphCanvas); _regionDragBounds = new(region.X, region.Y, region.Width, region.Height);
+        _dragPointer = args.GetPosition(EventGraphCanvas) + CanvasOrigin; _regionDragBounds = new(region.X, region.Y, region.Width, region.Height);
         args.Pointer.Capture(EventGraphCanvas); args.Handled = true;
     }
     private bool MoveDraggedRegion(PointerEventArgs args)
     {
         if (_dragRegion is not { } region || _model is not { } model) return false;
-        var delta = args.GetPosition(EventGraphCanvas) - _dragPointer;
+        var delta = args.GetPosition(EventGraphCanvas) + CanvasOrigin - _dragPointer;
         if (_resizingRegion) model.ResizeDifficultyRegion(region, _regionDragBounds.Width + delta.X, _regionDragBounds.Height + delta.Y);
         else model.MoveDifficultyRegion(region, _regionDragBounds.X + delta.X, _regionDragBounds.Y + delta.Y);
         args.Handled = true; return true;
-    }
-    private void AddDifficultyRegionClicked(object? sender, RoutedEventArgs args)
-    {
-        if (_model is not { CanAddDifficultyRegion: true } model) return;
-        var x = (EventGraphScroll.Offset.X + EventGraphScroll.Viewport.Width / 2) / model.Zoom - 120;
-        var y = (EventGraphScroll.Offset.Y + EventGraphScroll.Viewport.Height / 2) / model.Zoom - 80;
-        model.AddDifficultyRegion(x, y);
     }
     private void DeleteRegionClicked(object? sender, RoutedEventArgs args)
     {

@@ -51,7 +51,7 @@ public partial class ScenarioWindowViewModel
     private int _musicDraftUiViewingDepth;
 
     private bool IsMusicDraftUiHydration(string propertyName) =>
-        _musicDraftUiViewingDepth > 0 && (HasWccMusicScheduleDrafts || (HasWccSideFlagDrafts || HasWccEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft)) && IsSynchronizingUi &&
+        _musicDraftUiViewingDepth > 0 && (HasWccMusicScheduleDrafts || (HasWccSideFlagDrafts || HasMapOrEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft)) && IsSynchronizingUi &&
         AuthoredMutationPropertyNames.Contains(propertyName) &&
         (propertyName.StartsWith("Side", StringComparison.Ordinal) ||
          propertyName.StartsWith("Leader", StringComparison.Ordinal));

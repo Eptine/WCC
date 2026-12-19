@@ -1,5 +1,5 @@
 <Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        xmlns:vm="using:Wcc.App.ViewModels" xmlns:wccvm="using:Wcc.App.ViewModels.Wcc" xmlns:wml="using:Wcc.Core.Wml" xmlns:local="using:Wcc.App.Views.Controls"
+        xmlns:views="using:Wcc.App.Views" xmlns:vm="using:Wcc.App.ViewModels" xmlns:wccvm="using:Wcc.App.ViewModels.Wcc" xmlns:wml="using:Wcc.Core.Wml" xmlns:local="using:Wcc.App.Views.Controls"
         x:Class="Wcc.App.Views.CampaignPresetCreationWindow" x:DataType="vm:CampaignPresetCreationForm"
         Title="{Binding WindowTitle}" Classes="wccShell" Width="1120" Height="780" MinWidth="720" MinHeight="440" WindowStartupLocation="CenterOwner">
   <DockPanel Margin="14">
@@ -7,7 +7,7 @@
       <TextBlock Text="{Binding Introduction}" TextWrapping="Wrap"/>
       <Grid ColumnDefinitions="Auto,*,Auto,*" ColumnSpacing="10">
         <TextBlock Text="Macro name" VerticalAlignment="Center"/>
-        <TextBox Grid.Column="1" Text="{Binding Name, Mode=TwoWay}" IsReadOnly="{Binding IsNameReadOnly}"/>
+        <TextBox Grid.Column="1" ToolTip.Tip="Wesnoth uses this name in braces to call the preset." Text="{Binding Name, Mode=TwoWay}" IsReadOnly="{Binding IsNameReadOnly}"/>
         <TextBlock IsVisible="{Binding HasScalarFields}" Grid.Column="2" Text="Difficulty" VerticalAlignment="Center"/>
         <ComboBox IsVisible="{Binding HasScalarFields}" Grid.Column="3" ItemsSource="{Binding ScalarFields.Contexts}" SelectedItem="{Binding ScalarFields.SelectedContext, Mode=TwoWay}">
           <ComboBox.ItemTemplate><DataTemplate DataType="wml:WmlEvaluationContext"><TextBlock Text="{Binding DifficultyDefine}"/></DataTemplate></ComboBox.ItemTemplate>
@@ -24,12 +24,13 @@
       <Button Grid.Column="3" Content="Cancel" Click="CancelClicked"/>
     </Grid>
     <Grid>
-    <StackPanel IsVisible="{Binding !HasScalarFields}" Spacing="14" Margin="0,12">
+    <StackPanel IsVisible="{Binding IsEventPreset}" Spacing="14" Margin="0,12">
       <TextBlock Text="{Binding ContentGuidance}" TextWrapping="Wrap"/>
-      <Button x:Name="ConfigureUnitPresetButton" Content="Configure unit" local:WccButtonIcon.Action="Edit" local:WccButtonIcon.ShowLabel="True" IsVisible="{Binding IsUnitPreset}" IsEnabled="{Binding CanConfigureContent}" Click="ConfigureUnitClicked" HorizontalAlignment="Left"/>
-      <Button x:Name="ConfigureEventPresetButton" Content="Open event editor" local:WccButtonIcon.Action="Edit" local:WccButtonIcon.ShowLabel="True" IsVisible="{Binding IsEventPreset}" IsEnabled="{Binding CanConfigureContent}" Click="ConfigureEventClicked" HorizontalAlignment="Left"/>
+      <Button x:Name="ConfigureEventPresetButton" Content="Open event editor" local:WccButtonIcon.Action="EditEvent" local:WccButtonIcon.ShowLabel="True" IsVisible="{Binding IsEventPreset}" IsEnabled="{Binding CanConfigureContent}" Click="ConfigureEventClicked" HorizontalAlignment="Left"/>
       <TextBlock x:Name="PresetContentSummary" Text="{Binding ContentSummary}" TextWrapping="Wrap"/>
     </StackPanel>
+    <ContentControl Name="InlineFields" IsVisible="False"/>
+    <views:WmlEditorWorkspaceView Name="MacroCode" DataContext="{Binding WmlEditor}" IsVisible="{Binding $parent[Window].((vm:CampaignPresetCreationForm)DataContext).IsWmlPreset}"/>
     <ScrollViewer IsVisible="{Binding HasScalarFields}">
       <Grid ColumnDefinitions="*,*" ColumnSpacing="18">
         <ItemsControl Grid.Column="0" ItemsSource="{Binding ScalarFields.SideGroups}" IsVisible="{Binding ScalarFields.IsSide}">

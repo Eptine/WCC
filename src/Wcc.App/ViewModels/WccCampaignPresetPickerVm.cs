@@ -54,10 +54,13 @@ public sealed class WccCampaignPresetPickerVm : CatalogPickerWindowViewModel
         ? "Leave empty to reuse the preset's character ID across scenarios. A second copy in the same scenario needs a distinct ID."
         : "Leave empty to reuse the preset's save_id or first leader ID for carryover. Nested leader IDs are retained; duplicating them needs another preset or RAW.";
     public WccCampaignPresetPickerVm(WccCampaignPresetSelectionBinding binding)
-        : base(binding.Entries.Select(entry => new CatalogPickerOptionVm { ValueId = entry.Id.ToString("N"),
+        : this(binding, "Saved definitions from the current campaign. Selection creates a local invocation; the shared definition is unchanged. Save before editing local overrides.",
+            entry => new CatalogPickerOptionVm { ValueId = entry.Id.ToString("N"),
             DisplayName = entry.Name, EmissionKind = CatalogPickerEmissionKind.MacroInvocation,
-            ResourceSourceLabel = "Campaign", ResourceSourceHint = entry.SourcePath }), null, false,
-            "Choose " + binding.Role + " preset", "Saved definitions from the current campaign. Selection creates a local invocation; the shared definition is unchanged. Save before editing local overrides.")
+            ResourceSourceLabel = "Campaign", ResourceSourceHint = entry.SourcePath }) { }
+    internal WccCampaignPresetPickerVm(WccCampaignPresetSelectionBinding binding, string guidance,
+        Func<WccCampaignLocalPresetEntry, CatalogPickerOptionVm> option, IEnumerable<CatalogPickerOptionVm>? additional = null)
+        : base(binding.Entries.Select(option).Concat(additional ?? []), null, false, "Choose " + binding.Role + " preset", guidance)
     { Binding = binding; }
     public WccCampaignPresetSelection? GetPresetSelection()
     {

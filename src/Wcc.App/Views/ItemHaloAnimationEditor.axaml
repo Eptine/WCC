@@ -1,0 +1,40 @@
+<Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:controls="using:Wcc.App.Views.Controls" x:Class="Wcc.App.Views.ItemHaloAnimationEditor"
+        x:CompileBindings="False" Title="Item halo animation" Classes="wccShell" Width="980" Height="560"
+        MinWidth="780" MinHeight="460" WindowStartupLocation="CenterOwner">
+  <Grid Margin="14" RowDefinitions="*,150,Auto" ColumnDefinitions="*,310" ColumnSpacing="16" RowSpacing="10">
+    <Border BorderBrush="#655D4B" BorderThickness="1" CornerRadius="5" Background="#1B242F" ClipToBounds="True">
+      <Viewbox Stretch="Uniform" MaxWidth="440" MaxHeight="370" Margin="8">
+        <Grid MinWidth="145" MinHeight="145">
+          <Image x:Name="ItemBasePreview" HorizontalAlignment="Center" VerticalAlignment="Center" Stretch="None"/>
+          <Image Source="{Binding Preview.AnimationPreviewBitmap}" HorizontalAlignment="Center" VerticalAlignment="Center" Stretch="None"/>
+        </Grid>
+      </Viewbox>
+    </Border>
+    <StackPanel Grid.Column="1" Spacing="8">
+      <TextBlock Text="Halo frame" FontSize="17" FontWeight="SemiBold"/>
+      <TextBlock Text="Image"/>
+      <Grid ColumnDefinitions="*,Auto" ColumnSpacing="4">
+        <TextBox x:Name="HaloFrameImage" Text="{Binding FrameImage, Mode=TwoWay}" IsEnabled="{Binding HasSourceFrame}" LostFocus="FrameFieldLostFocus"/>
+        <Button Grid.Column="1" x:Name="PickHaloFrame" Content="Pick…" IsEnabled="{Binding HasSourceFrame}" Click="PickClicked"/>
+      </Grid>
+      <StackPanel Orientation="Horizontal" Spacing="8">
+        <TextBlock Text="Duration (ms)" VerticalAlignment="Center"/>
+        <TextBox x:Name="HaloFrameDuration" Width="82" Text="{Binding FrameDuration, Mode=TwoWay}" IsEnabled="{Binding HasSourceFrame}" LostFocus="FrameFieldLostFocus"/>
+      </StackPanel>
+      <WrapPanel x:Name="FrameActions">
+        <Button x:Name="AddHaloFrame" Content="Add frame" Click="AddClicked" Margin="0,3,5,0"/>
+        <Button Content="Duplicate" IsEnabled="{Binding HasSourceFrame}" Click="DuplicateClicked" Margin="0,3,5,0"/>
+        <Button Content="Remove" IsEnabled="{Binding HasSourceFrame}" Click="RemoveClicked" Margin="0,3,5,0"/>
+        <Button Content="Earlier" IsEnabled="{Binding HasSourceFrame}" Click="EarlierClicked" Margin="0,3,5,0"/>
+        <Button Content="Later" IsEnabled="{Binding HasSourceFrame}" Click="LaterClicked" Margin="0,3,5,0"/>
+      </WrapPanel>
+    </StackPanel>
+    <controls:AnimationTimelineView x:Name="ItemHaloTimeline" Grid.ColumnSpan="2" Grid.Row="1"/>
+    <Grid Grid.Row="2" Grid.ColumnSpan="2" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+      <TextBlock Text="{Binding Status}" TextWrapping="Wrap" VerticalAlignment="Center"/>
+      <Button x:Name="CancelHaloAnimation" Grid.Column="1" Content="Cancel" Click="CancelClicked"/>
+      <Button x:Name="ApplyHaloAnimation" Grid.Column="2" Content="Apply" Click="ApplyClicked"/>
+    </Grid>
+  </Grid>
+</Window>

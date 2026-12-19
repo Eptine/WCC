@@ -94,7 +94,7 @@ public static partial class WccCampaignLocalPresetStoragePlanner
             if (row.Replacement is { } payload)
             {
                 if (payload.Role != entry.Role) throw new ArgumentException("A structured edit must retain the preset role, name and durable identity.");
-                ValidateEventUnitReferences(snapshot, payload, entry.Scope);
+                ValidatePresetReferences(snapshot, payload, entry.Scope, entry.Id);
                 if (payload.Values.GetValueOrDefault("id") != entry.Payload!.Values.GetValueOrDefault("id")
                     || payload.Leaders.Take(Math.Min(payload.Leaders.Count, entry.Payload.Leaders.Count)).Select((leader, index) =>
                         leader.Values.GetValueOrDefault("id") != entry.Payload.Leaders[index].Values.GetValueOrDefault("id")).Any(changed => changed))
@@ -118,6 +118,8 @@ public static partial class WccCampaignLocalPresetStoragePlanner
         // Validate every typed slot even when only one existing literal changes.
         var rendered = RenderNewDefinition(new(row.Target.Id, row.Target.Name, row.Replacement) { Scope = row.Target.Scope }, plan, row.Target.HasContentReceipt);
         if (row.Target.Role is WccCampaignLocalPresetRole.Side or WccCampaignLocalPresetRole.Leader && SameMutationShape(row.Target.Payload!, row.Replacement)) return RenderMutationValues(row, plan);
+        if (row.Target.Role is WccCampaignLocalPresetRole.Item or WccCampaignLocalPresetRole.WML)
+            return rendered.ReplaceLineEndings(row.Target.DefinitionRange.Text.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n");
         if (row.Target.Role == WccCampaignLocalPresetRole.Event)
         {
             var marker = row.Target.HasContentReceipt ? "" : "    " + WccCampaignLocalPresetCatalog.Marker(row.Target.Role, row.Target.Id) + "\n";
@@ -139,7 +141,7 @@ public static partial class WccCampaignLocalPresetStoragePlanner
         WmlCampaignEvaluationPlan? plan)
     {
         var before = row.Target.DefinitionRange; var after = RenderMutation(row, plan);
-        if (row.IsDeletion || row.Target.Role is WccCampaignLocalPresetRole.Unit or WccCampaignLocalPresetRole.Event || row.Target.Payload!.Leaders.Count != row.Replacement!.Leaders.Count)
+        if (row.IsDeletion || row.Target.Role is WccCampaignLocalPresetRole.Unit or WccCampaignLocalPresetRole.Event or WccCampaignLocalPresetRole.Item or WccCampaignLocalPresetRole.WML || row.Target.Payload!.Leaders.Count != row.Replacement!.Leaders.Count)
             return [new(before.StartOffset, before.Length, after)];
         var oldTags = WmlEditorAnalysis.Build(before.Text).TagOccurrences.ToArray();
         var newTags = WmlEditorAnalysis.Build(after).TagOccurrences.ToArray();

@@ -68,7 +68,7 @@ public partial class ScenarioWindowViewModel
 
     public bool CanEditWccScenarioContent => BeginWccScenarioSourceRawEdit() is not null;
     public bool HasWccScenarioSource => SelectedScenario is not null;
-    public string WccScenarioContentGuidance => HasWccInlineDrafts || IsWccInlineSaveBusy || HasWccMusicScheduleDrafts || (HasWccSideFlagDrafts || HasWccEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft)
+    public string WccScenarioContentGuidance => HasWccInlineDrafts || IsWccInlineSaveBusy || HasWccMusicScheduleDrafts || (HasWccSideFlagDrafts || HasMapOrEventDrafts || HasWccSideTopologyDrafts || HasWccLeaderAdditionDrafts || HasWccInitialUnitDrafts || HasWccStoryDraft)
         ? "Save or discard field, music, schedule, flag and event drafts before editing source blocks."
         : _hasAuthoredSourceChanges
             ? "Save or reload source changes before editing another source block or typed field."
